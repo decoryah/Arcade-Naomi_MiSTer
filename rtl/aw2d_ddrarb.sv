@@ -1,0 +1,235 @@
+// DDR3 arbiter (gaelco3d-mister's g3d_ddrarb.sv, the same owner, made for N masters): N Avalon masters (64-bit beats, the core's 256 MB window at byte 0x30000000) onto the framework's port, fixed
+// priority (master 0 first: the scan-out). Reads are pipelined: a read command is taken while earlier reads' data are still
+// coming back (up to 8 outstanding); a FIFO of (master, beats) routes the returning beats. A write burst waits until no read is
+// outstanding and then has the port to itself. A master that is not being served sees `busy`.
+// A master held in reset (`flush`) may leave a write burst unfinished: the arbiter then ends it itself with beats that write
+// nothing, so the port is never left waiting. `quiet` says a master has nothing in flight (no burst, no read data to come):
+// its reset should last until then, so no stale read data reaches it afterwards.
+// The port's inputs come from a command register, loaded when it is empty or the port takes what it holds: the choice of
+// master straight into the HPS's port missed 96 MHz (-0.73 ns, 20261030), and the port then took a command other than the
+// one booked: a master left waiting for read data forever (Surf Planet's scan-out), or reads booked as outstanding with
+// none (writes held off for good). Behind it a skid register: a command is accepted while the skid is empty, so the port's
+// busy goes only to the two registers' enables, not through the choice of master into the masters (-0.66 ns, 20261031b).
+// The write data and byte enables follow the write's master alone (not the read-or-write choice), and the read data come
+// a clock after the port gives them (straight into the masters' RAMs they missed 96 MHz).
+`default_nettype none
+module aw2d_ddrarb #(
+	parameter int N = 5,
+	parameter int AW = 25,                   // master address width (64-bit words)
+	parameter logic [28:0] BASE = 29'h600_0000  // the window's first word on the port (byte 0x30000000)
+) (
+	input  logic        clk,
+	input  logic        rst,
+
+	input  logic [N-1:0]       flush,
+	output logic [N-1:0]       quiet,
+	input  logic [N-1:0]       m_rd,
+	input  logic [N-1:0]       m_we,
+	input  logic [N-1:0][AW-1:0] m_addr,
+	input  logic [N-1:0][7:0]  m_burst,
+	input  logic [N-1:0][63:0] m_wdata,
+	input  logic [N-1:0][7:0]  m_be,
+	output logic [N-1:0]       m_busy,
+	output logic [N-1:0]       m_rvalid,
+	output logic [63:0]      m_rdata,
+
+	input  logic        ddr_busy,
+	output logic [7:0]  ddr_burst,
+	output logic [28:0] ddr_addr,
+	input  logic [63:0] ddr_dout,
+	input  logic        ddr_dout_ready,
+	output logic        ddr_rd,
+	output logic [63:0] ddr_din,
+	output logic [7:0]  ddr_be,
+	output logic        ddr_we,
+	output logic        w_take,         // a write beat taken this clock (a flushed master's too) ...
+	output logic [N-1:0] w_own,         // ... and its master, one-hot, from registers (valid with w_take): for followers of
+	                                    // the port's writes, without every master's request through the choice into busy
+	output logic [15:0] dbg             // the diagnostic overlay: busy, reads outstanding / full, a write burst and its owner,
+	                                    // a write starved, a write offered, the read FIFO's pointers
+);
+	// outstanding reads
+	(* ramstyle = "logic" *) logic [N-1:0] of_own [0:7];   // one-hot, in registers: the returning beat's owner a bit
+	logic       of_ne;                  // reads outstanding (a register)
+	logic [7:0] of_n   [0:7];
+	logic [3:0] of_wp, of_rp;
+	logic [7:0] rcnt;                       // beats of the head entry received
+	logic [N-1:0] h_own;                      // of_own[of_rp] in a register: the 8-way choice ahead of the masters' read
+	                                        // enables (of_ne -> the band RAMs' write enables -0.72 ns, 20261101)
+	logic       of_empty, of_full;      // of_full a register (as of_ne): the pointers' compare was a 96 MHz path into m_busy
+	assign of_empty = (of_wp == of_rp);
+
+	typedef enum logic { A_IDLE, A_WR } ast_t;
+	ast_t       ast;
+	localparam int MW = (N > 1) ? $clog2(N) : 1;
+	logic [MW-1:0] own, sel;
+	logic [7:0] wcnt;
+	logic       any_rd, any_we;
+	logic [MW-1:0] rsel, wsel;
+	logic [MW-1:0] wsel_r;                // the write's master chosen a clock ahead (a master asking stays asking until it
+	                                      // is served): the masters' requests went through the choice into the 64-bit data
+	                                      // mux and missed 81 MHz (-0.29 ns, 20261125)
+	always_ff @(posedge clk) wsel_r <= wsel;
+
+	always_comb
+	begin
+		any_rd = 1'b0; rsel = '0;
+		any_we = 1'b0; wsel = '0;
+		for (int i = N - 1; i >= 0; i--)
+		begin
+			if (m_rd[i]) begin any_rd = 1'b1; rsel = MW'(i); end
+			if (m_we[i]) begin any_we = 1'b1; wsel = MW'(i); end
+		end
+	end
+
+	// the command register (the port's inputs)
+	logic        o_rd, o_we;
+	logic [AW-1:0] o_addr;
+	logic [7:0]  o_burst, o_be;
+	logic [63:0] o_din;
+	logic        s_v, s_rd, s_we;       // the skid register
+	logic [AW-1:0] s_addr;
+	logic [7:0]  s_burst, s_be;
+	logic [63:0] s_din;
+	logic        free;                  // a command or a beat is accepted this clock (the skid is empty)
+	logic        o_go;                  // the command register is empty or the port takes it this clock
+	assign free = !s_v;
+	assign o_go = !(o_rd || o_we) || !ddr_busy;
+	logic [MW-1:0] wown;                  // the write's master (a burst's owner, else the one asking)
+	logic        r_ready;               // the read data, registered
+	logic [63:0] r_dout;
+	always_ff @(posedge clk) begin r_ready <= ddr_dout_ready && !rst; r_dout <= ddr_dout; end
+
+	// a read goes first if one is asked for and there is room; a write only with nothing outstanding. A write that has waited
+	// 32 clocks stops new reads until the outstanding ones are back and it has gone (the rasterizer reads all but
+	// continuously in a heavy frame: the display-list writer's writes waited, the TMS's render FIFO filled, the TMS stalled
+	// and its frame ran past the vblank). do_wb: a later beat of a write burst (or one the arbiter makes for a flushed master)
+	logic do_rd, do_wr, do_wb;
+	logic [5:0] wwait;
+	always_ff @(posedge clk)
+		wwait <= (rst || do_wr || !any_we) ? 6'd0 : (wwait[5] ? wwait : wwait + 6'd1);
+	always_comb
+	begin
+		do_rd = free && (ast == A_IDLE) && any_rd && !of_full && !wwait[5];
+		do_wr = free && (ast == A_IDLE) && !do_rd && m_we[wsel_r] && !of_ne;
+		do_wb = free && (ast == A_WR) && (m_we[own] || flush[own]);
+		sel = do_rd ? rsel : (ast == A_WR) ? own : wsel_r;
+		wown = (ast == A_WR) ? own : wsel_r;
+
+		ddr_rd = o_rd;
+		ddr_we = o_we;
+		ddr_addr = BASE | 29'(o_addr);
+		ddr_burst = o_burst;
+		ddr_din = o_din;
+		ddr_be = o_be;
+		m_busy = '1;
+		if (do_rd || do_wr || do_wb)
+			m_busy[sel] = 1'b0;
+		w_take = do_wr || do_wb;
+		w_own = N'(1) << wown;
+
+		m_rdata = r_dout;
+		m_rvalid = (of_ne && r_ready) ? h_own : '0;
+	end
+
+	assign dbg = {ddr_busy, of_ne, of_full, ast == A_WR, 2'(own), wwait[5], do_wr, of_wp, of_rp};
+
+	// what each master has in flight
+	always_comb
+	begin
+		logic [3:0] cnt;
+		cnt = of_wp - of_rp;
+		for (int i = 0; i < N; i++)
+			quiet[i] = !((ast == A_WR) && (own == MW'(i)));
+		for (int k = 0; k < 8; k++)
+			if ({1'b0, 3'(3'(k) - of_rp[2:0])} < cnt)
+				quiet = quiet & ~of_own[k];
+	end
+
+	always_ff @(posedge clk)
+	begin
+		// the command register and the skid: the port takes them in order
+		begin
+			logic [7:0] c_be;
+			c_be = (ast == A_WR && !m_we[own]) ? 8'h00 : m_be[wown];
+			if (o_go)
+			begin
+				if (s_v)
+				begin
+					o_rd <= s_rd; o_we <= s_we; o_addr <= s_addr; o_burst <= s_burst; o_din <= s_din; o_be <= s_be;
+					s_v <= 1'b0;
+				end
+				else
+				begin
+					o_rd <= do_rd; o_we <= do_wr || do_wb;
+					o_addr <= m_addr[sel]; o_burst <= m_burst[sel]; o_din <= m_wdata[wown]; o_be <= c_be;
+				end
+			end
+			else if (do_rd || do_wr || do_wb)
+			begin
+				s_v <= 1'b1;
+				s_rd <= do_rd; s_we <= do_wr || do_wb;
+				s_addr <= m_addr[sel]; s_burst <= m_burst[sel]; s_din <= m_wdata[wown]; s_be <= c_be;
+			end
+		end
+		// read commands (booked as they go into the register: the port gives their data in order, after it takes them)
+		if (do_rd)
+		begin
+			of_own[of_wp[2:0]] <= N'(1) << rsel;
+			of_n[of_wp[2:0]] <= m_burst[rsel];
+			of_wp <= of_wp + 4'd1;
+		end
+		// read data
+		if (r_ready && of_ne)
+		begin
+			if (rcnt + 8'd1 == of_n[of_rp[2:0]])
+			begin
+				rcnt <= 8'd0;
+				of_rp <= of_rp + 4'd1;
+			end
+			else
+				rcnt <= rcnt + 8'd1;
+		end
+		// write bursts
+		case (ast)
+			A_IDLE:
+				if (do_wr && m_burst[wsel_r] != 8'd1)
+				begin
+					own <= wsel_r;
+					wcnt <= m_burst[wsel_r] - 8'd1;
+					ast <= A_WR;
+				end
+			A_WR:
+				if (do_wb)
+				begin
+					wcnt <= wcnt - 8'd1;
+					if (wcnt == 8'd1)
+						ast <= A_IDLE;
+				end
+			default: ast <= A_IDLE;
+		endcase
+		// outstanding after this clock
+		begin
+			logic [3:0] wp_n, rp_n;
+			wp_n = of_wp + 4'(do_rd);
+			rp_n = of_rp + 4'(r_ready && of_ne && (rcnt + 8'd1 == of_n[of_rp[2:0]]));
+			of_ne <= (wp_n != rp_n);
+			of_full <= (wp_n[2:0] == rp_n[2:0]) && (wp_n[3] != rp_n[3]);
+			// the head after this clock: the entry booked now if it is that one, else the one stored there
+			h_own <= (do_rd && (of_wp[2:0] == rp_n[2:0])) ? N'(1) << rsel : of_own[rp_n[2:0]];
+		end
+		if (rst)
+		begin
+			o_rd <= 1'b0;
+			o_we <= 1'b0;
+			s_v <= 1'b0;
+			of_ne <= 1'b0;
+			of_full <= 1'b0;
+			ast <= A_IDLE;
+			of_wp <= 4'd0;
+			of_rp <= 4'd0;
+			rcnt <= 8'd0;
+		end
+	end
+endmodule
+`default_nettype wire

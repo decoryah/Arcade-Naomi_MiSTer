@@ -1,0 +1,70 @@
+set_global_assignment -name SYSTEMVERILOG_FILE Naomi.sv
+set_global_assignment -name SDC_FILE Naomi.sdc
+set_global_assignment -name QIP_FILE rtl/pll.qip
+set_global_assignment -name SEARCH_PATH rtl
+
+# the machine
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_nvram.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_sys.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu_clk.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_bus.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/afifo.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_l2.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu_bridge.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fsca_unit.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/naomi_cart.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2crypt.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/x76f100.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_ddrarb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram_main.sv
+
+# the SH-4 (HS3-derived, BSD-2-Clause: rtl/sh4/LICENSE.HS3)
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fpu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fvec.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cpu_bus_if.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/agu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/ctrl_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/exc_handler.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_fpr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/lbus_merge.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cache_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cpu_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_periph.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cpu.sv
+
+# Holly: system block, DMA engines; the PowerVR2 glue and the 2D renderer
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_sb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_ch2.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/naomi_mie.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/naomi_maple.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_g2dma.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/bg_bias.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_pvr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/vram_snap.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/dbg_log.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_lb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_wcomb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_tex.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_fbw.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_rttw.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_scanout.sv
+
+# the AICA
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/bram_be.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_wcache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_top.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_arm.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_intc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_voices.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_vdp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_vstep.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_vregs.sv

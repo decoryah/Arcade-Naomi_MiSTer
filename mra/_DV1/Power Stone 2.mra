@@ -1,0 +1,40 @@
+<misterromdescription>
+  <name>Power Stone 2</name>
+  <setname>pstone2</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Attack,Jump,Action,-,-,-,Start,Coin,Test,Service" default="Y,B,A,-,-,-,Start,Select,-,-" count="3"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (pstone2.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="pstone2.zip" md5="none" address="0x24400000">
+    <part name="epr-23127.ic22" crc="185761d6"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-23118.ic1" crc="c69f3c3c"/>
+    <part name="mpr-23119.ic2" crc="a80d444d"/>
+    <part name="mpr-23120.ic3" crc="c285dd64"/>
+  </rom>
+  <rom index="2" zip="pstone2.zip" md5="none" address="0x26400000">
+    <part name="mpr-23121.ic4" crc="1f3f6505"/>
+    <part name="mpr-23122.ic5" crc="5e403a12"/>
+    <part name="mpr-23123.ic6" crc="4b71078b"/>
+    <part name="mpr-23124.ic7" crc="508c0207"/>
+  </rom>
+  <rom index="2" zip="pstone2.zip" md5="none" address="0x28400000">
+    <part name="mpr-23125.ic8" crc="b9938bbc"/>
+    <part name="mpr-23126.ic9" crc="fbb0325b"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|pstone2.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 05 C0 8D 0B 00 70 73 74 6F 6E 65 32 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>E7 49 10 42 42 4A 30 09 10 0B 01 01 01 00 11 11 11 11 E7 49 10 42 42 4A 30 09 10 0B 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

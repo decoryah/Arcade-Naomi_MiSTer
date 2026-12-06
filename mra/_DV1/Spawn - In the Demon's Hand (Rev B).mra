@@ -1,0 +1,41 @@
+<misterromdescription>
+  <name>Spawn - In the Demon's Hand (Rev B)</name>
+  <setname>spawn</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Attack,Jump,Weapon Change,View,-,-,Start,Coin,Test,Service" default="Y,B,X,A,-,-,Start,Select,-,-" count="4"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (spawn.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="spawn.zip" md5="none" address="0x24400000">
+    <part name="epr-22977b.ic22" crc="814ff5d1"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22967.ic1" crc="78c7d914"/>
+    <part name="mpr-22968.ic2" crc="8c4ae1bb"/>
+    <part name="mpr-22969.ic3" crc="2928627c"/>
+  </rom>
+  <rom index="2" zip="spawn.zip" md5="none" address="0x26400000">
+    <part name="mpr-22970.ic4" crc="12e27ffd"/>
+    <part name="mpr-22971.ic5" crc="993d2bce"/>
+    <part name="mpr-22972.ic6" crc="e0f75067"/>
+    <part name="mpr-22973.ic7" crc="698498ca"/>
+  </rom>
+  <rom index="2" zip="spawn.zip" md5="none" address="0x28400000">
+    <part name="mpr-22974.ic8" crc="20983c51"/>
+    <part name="mpr-22975.ic9" crc="0d3c70d1"/>
+    <part name="mpr-22976.ic10" crc="092d8063"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|spawn.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 80 05 01 8D 07 00 73 70 61 77 6E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>D7 43 10 42 41 56 35 09 10 0B 01 01 01 00 11 11 11 11 D7 43 10 42 41 56 35 09 10 0B 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

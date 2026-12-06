@@ -1,0 +1,58 @@
+<misterromdescription>
+  <name>Virtua NBA (USA)</name>
+  <setname>virnba</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Pass,Shoot,-,-,-,-,Start,Coin,Test,Service" default="B,A,-,-,-,-,Start,Select,-,-" count="2"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (virnba.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x24400000">
+    <part name="epr-23073.ic22" crc="ce5c3d28"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22928.ic1" crc="63245c98"/>
+    <part name="mpr-22929.ic2" crc="eea89d21"/>
+    <part name="mpr-22930.ic3" crc="2fbefa9a"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x26400000">
+    <part name="mpr-22931.ic4" crc="7332e559"/>
+    <part name="mpr-22932.ic5" crc="ef80e18c"/>
+    <part name="mpr-22933.ic6" crc="6a374076"/>
+    <part name="mpr-22934.ic7" crc="72f3ee15"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x28400000">
+    <part name="mpr-22935.ic8" crc="35fda6e9"/>
+    <part name="mpr-22936.ic9" crc="b26df107"/>
+    <part name="mpr-22937.ic10" crc="477a374b"/>
+    <part name="mpr-22938.ic11" crc="d59431a4"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2A400000">
+    <part name="mpr-22939.ic12s" crc="b31d3e6d"/>
+    <part name="mpr-22940.ic13s" crc="90a81fbf"/>
+    <part name="mpr-22941.ic14s" crc="8a72a77d"/>
+    <part name="mpr-22942.ic15s" crc="710f709f"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2C400000">
+    <part name="mpr-22943.ic16s" crc="c544f593"/>
+    <part name="mpr-22944.ic17s" crc="cb096baa"/>
+    <part name="mpr-22945.ic18s" crc="f2f914e8"/>
+    <part name="mpr-22946.ic19s" crc="c79696c5"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2E400000">
+    <part name="mpr-22947.ic20s" crc="5e5eb595"/>
+    <part name="mpr-22948.ic21s" crc="1b0de917"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|virnba.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 0B 00 00 00 00 76 69 72 6E 62 61 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>8A 01 10 42 42 46 30 09 10 00 01 01 01 00 11 11 11 11 8A 01 10 42 42 46 30 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

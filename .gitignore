@@ -1,0 +1,65 @@
+# ROMs, ROM images and anything else made from them: never commit
+*.zip
+*.7z
+*.rom
+*.nv
+*.nvm
+
+# Quartus
+output_files/
+db/
+incremental_db/
+qdb/
+greybox_tmp/
+*.rpt
+*.summary
+*.done
+*.pin
+*.jdi
+*.sof
+*.srf
+*.qws
+build_id.v
+c5_pin_model_dump.txt
+jtag.cdf
+PLLJ_PLLSPE_INFO.txt
+
+# the tested release's fitter and timing summaries stay with its RBF
+!releases/*.summary
+
+# the release zips (attach them to the GitHub release)
+dist/
+
+# simulation build products and waveforms (the benches build in WSL's ~/build)
+sim/obj_*/
+sim/*.log
+artifacts/
+*.ppm
+*.hex
+!rtl/*.hex
+*.rgb
+*.vcd
+*.fst
+
+# profiler output if a run writes here instead of WSL's ~/awprof (it belongs in ../work/awprof)
+tools/awprof/results/
+tools/awprof/build/
+
+# scratch: captures, dumps and ROM images (work/, next to the repository, not in it) and the reference sources (ref/)
+/work/
+/ref/
+
+# Python
+__pycache__/
+*.pyc
+
+# frame images for the 2D renderer player hold the games graphics: never commit
+*.awp
+compile.log
+# ARM and AICA traces (tools/awprof, AWPROF_ARM_TRACE, AWPROF_AICA_TRACE) hold the games' sound RAM: never commit
+*.armtrace.bin
+*.aicatrace.bin
+# SH-4 traces (tools/awprof, AWPROF_SH4_TRACE) hold the games RAM and BIOS: never commit
+*.sh4trace.bin
+# the FSCA table (tools/sh4_fsca/mkfsca.py) comes from Flycast's GPL source: built locally, never committed
+fsca.bin

@@ -1,0 +1,58 @@
+<misterromdescription>
+  <name>Dead or Alive 2 Millennium</name>
+  <setname>doa2m</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Free,Punch,Kick,-,-,-,Start,Coin,Test,Service" default="Y,B,A,-,-,-,Start,Select,-,-" count="3"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (doa2m.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x24400000">
+    <part name="doa2verm.ic22" crc="94b16f08"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22100.ic1" crc="92a53e5e"/>
+    <part name="mpr-22101.ic2" crc="14cd7dce"/>
+    <part name="mpr-22102.ic3" crc="34e778b1"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x26400000">
+    <part name="mpr-22103.ic4" crc="6f3db8df"/>
+    <part name="mpr-22104.ic5" crc="fcc2787f"/>
+    <part name="mpr-22105.ic6" crc="3e2da942"/>
+    <part name="mpr-22106.ic7" crc="03aceaaf"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x28400000">
+    <part name="mpr-22107.ic8" crc="6f1705e4"/>
+    <part name="mpr-22108.ic9" crc="d34d3d8a"/>
+    <part name="mpr-22109.ic10" crc="00ef44dd"/>
+    <part name="mpr-22110.ic11" crc="a193b577"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x2A400000">
+    <part name="mpr-22111.ic12s" crc="55dddebf"/>
+    <part name="mpr-22112.ic13s" crc="c5ffe564"/>
+    <part name="mpr-22113.ic14s" crc="12e7adf0"/>
+    <part name="mpr-22114.ic15s" crc="d181d0a0"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x2C400000">
+    <part name="mpr-22115.ic16s" crc="ee2c842d"/>
+    <part name="mpr-22116.ic17s" crc="224ab770"/>
+    <part name="mpr-22117.ic18s" crc="884a45a9"/>
+    <part name="mpr-22118.ic19s" crc="8d631cbf"/>
+  </rom>
+  <rom index="2" zip="doa2m.zip" md5="none" address="0x2E400000">
+    <part name="mpr-22119.ic20s" crc="d608fa86"/>
+    <part name="mpr-22120.ic21s" crc="a30facb4"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|doa2m.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 0B 01 AD 08 00 64 6F 61 32 6D 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>24 8A 10 42 41 4C 31 09 10 00 01 01 01 00 11 11 11 11 24 8A 10 42 41 4C 31 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="841-0003.sf" crc="3a119a17"/>
+  </rom>
+</misterromdescription>

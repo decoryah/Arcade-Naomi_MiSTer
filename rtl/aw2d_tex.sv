@@ -1,0 +1,573 @@
+// aw2d_tex.sv: texture unit of the 2D tile renderer. One pixel a clock, point sampled or bilinear filtered, with
+// the texture memory's delay hidden behind a queue of pixels.
+//
+// Texels come out of an 8 MB texture memory through a direct-mapped cache of 1024 lines of 32 bytes. The unit has
+// two halves with a queue between them:
+//   front  takes a pixel from the walker and wraps its coordinates (F0), works out the addresses of its four
+//          texels, puts the pixel in the queue, and asks for each cache line the cache neither holds nor is waiting
+//          for, one a clock (the walker waits when a pixel needs more than one);
+//   back   takes pixels out of the queue in order, reads the cache, and hands the colour on. It keeps each of the
+//          pixel's texels as soon as its line is there and waits for the others, asking for a line itself if nobody
+//          has (a line that was pushed out again). Two texels whose lines share a cache place push each other out:
+//          each is kept while its line is there, so the pixel does not wait for both at once.
+// So the walker keeps going while lines are on their way, several at a time: the memory answers requests in the
+// order they were made.
+//
+// Bilinear filtering takes the four texels around the sample point, (u0, v0), (u1, v0), (u0, v1), (u1, v1), and
+// weighs them by the fractions of u and v (8 bits each). The walker's coordinates are already half a texel back
+// (the list builder does that), so u0 is the integer part and the fraction is the weight of u1. A pixel that is
+// point sampled, or whose fraction is zero, uses texel 0 alone (u1 = u0), so the other three cost nothing.
+// The cache is four lanes, each holding 16 bits of every 64-bit word. In a twiddled texture the four texels of a
+// footprint always lie in different lanes, or share a lane's word, so they are read in one clock. In a texture in
+// scan order, texels one line apart need one lane at two words: such a pixel takes a clock more.
+//
+// A VQ texture's codebook (256 entries of four texels, 2 KB) is not cached by lines: the last sixteen codebooks used
+// are kept whole in their own memory, again in four lanes, one for each texel of an entry. The core says which
+// codebook the primitive about to be drawn needs (cb_need) and waits for cb_ready; it can also name the next
+// primitive's (cb_hint), which is then loaded meanwhile.
+//
+// Formats: ARGB1555, RGB565, ARGB4444, 4- and 8-bit palette indices, each plain or VQ compressed; twiddled or in
+// scan order, and stride textures (scan order, TCW bit 25: a line is TEXT_CONTROL's stride x 32 texels long, not the
+// width; 2026-12-05, Virtua Tennis's full-screen 640 x 480 textures, read 1024 texels a line: a band of garbage over
+// the screen's lower part). Not here: mip levels (the base level only), YUV and bump maps.
+//
+// The primitive's texture settings (c_*) must not change while one of its pixels is inside (busy).
+//
+// Back stages (a register at the end of each):
+//   B1 the pixel out of the queue      B2 cache read, hit test; the texels, or for VQ the codes
+//   B3 codebook read                   B4 the texels; palette addresses
+//   B5 palette read                    B6 expand to ARGB8888
+//   B7 filter across u                 B8 filter across v
+module aw2d_tex #(
+    parameter SBW = 42,             // bits carried beside every pixel
+    parameter QB  = 6,              // the queue holds 2 ** QB pixels
+    parameter TB  = 23              // texture memory's byte address bits: 23 (8 MB), 24 for the NAOMI's 16 MB
+) (
+    input             clk,
+    input             rst,
+    input             flush,        // one clock, while idle: forget every cached line and codebook
+    // front
+    output            i_ready,      // the walker advances
+    input             i_valid,      // a pixel enters (taken when i_ready)
+    input             i_tex,        // it is textured
+    input      [23:0] i_u,          // texel coordinates, signed, 8 fraction bits
+    input      [23:0] i_v,
+    input   [SBW-1:0] i_sb,
+    // the primitive's texture
+    input      [20:0] c_addr,       // texture address in units of 8 bytes
+    input       [2:0] c_fmt,        // 0 ARGB1555, 1 RGB565, 2 ARGB4444, 5 palette 4 bits, 6 palette 8 bits
+    input             c_vq,
+    input             c_vqmip,      // VQ and mipmapped: the largest level's codes follow the smaller levels'
+    input             c_twid,
+    input             c_stride,     // a stride texture (in scan order, not VQ): a line is c_tstride x 32 texels
+    input       [4:0] c_tstride,    // TEXT_CONTROL's stride
+    input       [2:0] c_su,         // width  = 8 << c_su
+    input       [2:0] c_sv,         // height = 8 << c_sv
+    input             c_clampu,
+    input             c_clampv,
+    input             c_flipu,
+    input             c_flipv,
+    input       [5:0] c_palsel,
+    input             c_bilu,       // filtering across u
+    input             c_bilv,       // filtering across v
+    input             c_fill,       // a texel with alpha 0 takes the colour of its partner across v
+    // codebooks
+    input             cb_need,      // the primitive at c_addr is VQ and about to be drawn (held until cb_ready)
+    output            cb_ready,     // its codebook is loaded
+    input             cb_hint,      // the next primitive is VQ: load its codebook meanwhile
+    input      [20:0] cb_hint_addr,
+    // back
+    input             hold,         // the back holds its pixel (the core's tile buffer: a write to its place is owed)
+    output            o_en,         // the stages that follow advance (the last pixel out of the unit moves on)
+    output            o_en_lo,      // the stages after the core's tile buffer read advance (with hold: a bubble in)
+    output            o_valid,
+    output reg [31:0] o_argb,       // white for a pixel without texture
+    output  [SBW-1:0] o_sb,
+    output            busy,         // a pixel is inside
+    output            fetching,     // a line or a codebook is on its way
+    input       [1:0] pal_ctrl,     // palette entry format: 0 ARGB1555, 1 RGB565, 2 ARGB4444, 3 ARGB8888
+    input             pal_we,
+    input       [9:0] pal_waddr,
+    input      [31:0] pal_wdata,
+    output            tx_req,       // read tx_beats words of 64 bits from word tx_addr: held until tx_ack. Requests
+    output   [TB-4:0] tx_addr,      // may overlap.
+    output      [8:0] tx_beats,     // 4 (a cache line) or 256 (a codebook)
+    input             tx_ack,
+    input             tx_valid,     // the words, in the order of the requests
+    input      [63:0] tx_data
+);
+    genvar gj;
+
+
+    // ---------------------------------------------------------------- address
+    function automatic [9:0] wrap(input [15:0] c, input [2:0] s, input clamp, input flip);
+        reg [10:0] size;
+        reg [9:0]  mask, t;
+        begin
+            size = 11'd8 << s;
+            mask = size[9:0] - 10'd1;
+            if (clamp) begin
+                if (c[15])                        t = 10'd0;
+                else if (c[14:0] >= {4'd0, size}) t = mask;
+                else                              t = c[9:0];
+            end else begin
+                t = c[9:0] & mask;
+                if (flip && c[s + 3]) t = ~c[9:0] & mask;
+            end
+            wrap = t;
+        end
+    endfunction
+
+    // Twiddled index: the bits of u and v interleaved (v in the even places) up to the smaller size; the larger
+    // coordinate's remaining bits follow above. A VQ code's index is the twiddled index of its texels / 4.
+    function automatic [19:0] twiddle(input [9:0] u, input [9:0] v, input [3:0] nu, input [3:0] nv);
+        reg [19:0] r;
+        reg [3:0]  m;
+        integer k;
+        begin
+            r = 20'd0;
+            m = (nu < nv) ? nu : nv;
+            for (k = 0; k < 10; k = k + 1) begin
+                if (k < m) begin
+                    r[2 * k]     = v[k];
+                    r[2 * k + 1] = u[k];
+                end else if (k < nu) r[m + k] = u[k];
+                else if (k < nv)     r[m + k] = v[k];
+            end
+            twiddle = r;
+        end
+    endfunction
+
+    // F0: the walker's pixel, its four texels' coordinates wrapped
+    wire  [7:0] fu_w = c_bilu ? i_u[7:0] : 8'd0;
+    wire  [7:0] fv_w = c_bilv ? i_v[7:0] : 8'd0;
+    wire [15:0] iu0  = i_u[23:8];
+    wire [15:0] iv0  = i_v[23:8];
+    wire [15:0] iu1  = (fu_w != 8'd0) ? iu0 + 16'd1 : iu0;
+    wire [15:0] iv1  = (fv_w != 8'd0) ? iv0 + 16'd1 : iv0;
+    wire  [9:0] tv0_w = wrap(iv0, c_sv, c_clampv, c_flipv);
+    wire  [9:0] tv1_w = wrap(iv1, c_sv, c_clampv, c_flipv);
+    reg         f0_v, f0_tex;
+    reg   [7:0] fu, fv;
+    reg   [9:0] tu0, tu1, tv0, tv1;
+    reg  [14:0] sv0, sv1;           // a stride texture's rows v0 and v1 x the stride (in 32 texels)
+    reg [SBW-1:0] f0_sb;
+    always_ff @(posedge clk) begin
+        if (i_ready) begin
+            f0_tex <= i_tex; f0_sb <= i_sb; fu <= fu_w; fv <= fv_w;
+            tu0 <= wrap(iu0, c_su, c_clampu, c_flipu);
+            tu1 <= wrap(iu1, c_su, c_clampu, c_flipu);
+            tv0 <= tv0_w;
+            tv1 <= tv1_w;
+            sv0 <= tv0_w * c_tstride;
+            sv1 <= tv1_w * c_tstride;
+        end
+        if (rst) f0_v <= 1'b0;
+        else if (i_ready) f0_v <= i_valid;
+    end
+    // F1: the addresses
+    wire  [3:0] nu   = {1'b0, c_su} + 4'd3;
+    wire  [3:0] nv   = {1'b0, c_sv} + 4'd3;
+    wire        pal4 = c_fmt == 3'd5;
+    wire        pal8 = c_fmt == 3'd6;
+    wire [TB-1:0] base = {c_addr[TB-4:0], 3'd0};
+    // a VQ texture's codes: after its codebook (2 KB), and in a mipmapped one after the smaller levels' (1x1, 2x2, 4x4
+    // ... texels; MAME's offsets in bytes); a constant for the primitive
+    reg  [16:0] vq_lv;
+    always @(*) begin
+        case (c_su)
+            3'd0: vq_lv = 17'h00006; 3'd1: vq_lv = 17'h00016; 3'd2: vq_lv = 17'h00056; 3'd3: vq_lv = 17'h00156;
+            3'd4: vq_lv = 17'h00556; 3'd5: vq_lv = 17'h01556; 3'd6: vq_lv = 17'h05556; default: vq_lv = 17'h15556;
+        endcase
+        if (!c_vqmip) vq_lv = 17'd0;
+    end
+    wire [TB-1:0] vq_ofs = TB'(2048) + TB'(vq_lv);
+    // texel j = (u0 or u1 by bit 0, v0 or v1 by bit 1): byte address of the texel or of its VQ code, nibble, place
+    // in the VQ entry
+    wire [TB-1:0] a0 [0:3];
+    wire  [3:0] nib0;
+    wire  [7:0] quad0;
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_addr
+        wire  [9:0] u   = (gj & 1) ? tu1 : tu0;
+        wire  [9:0] v   = (gj & 2) ? tv1 : tv0;
+        wire [19:0] itw = twiddle(u, v, nu, nv);
+        wire [19:0] ilin = c_stride ? {((gj & 2) ? sv1 : sv0), 5'd0} + {10'd0, u} : ({10'd0, v} << nu) | {10'd0, u};
+        wire [19:0] ix  = c_twid ? itw : ilin;
+        wire [TB-1:0] off = c_vq ? vq_ofs + TB'(itw[19:2]) :
+                          pal4 ? {4'd0, ix[19:1]} :
+                          pal8 ? {3'd0, ix} : {2'd0, ix, 1'b0};
+        assign a0[gj] = base + off;
+        assign nib0[gj] = ix[0];
+        assign quad0[2 * gj +: 2] = {u[0], v[0]};
+    end endgenerate
+
+    // ---------------------------------------------------------------- the cache's tags and the fetches
+    // A tag entry is {valid, pending, tag[7:0]}: pending from the moment the line is asked for until its last beat.
+    // Eight copies, four for the front and four for the back (one per texel), written together.
+    reg         clr;                // sweeping the tags
+    reg   [9:0] clr_i;
+
+    // what was asked for, oldest first, {codebook, word address}: [rq_rp, rq_tp) is requested from the memory,
+    // [rq_tp, rq_wp) not yet
+    reg  [TB-3:0] rq [0:7];
+    reg   [3:0] rq_wp, rq_tp, rq_rp;
+    reg   [7:0] beat;
+    wire        rq_full    = rq_wp - rq_rp == 4'd8;
+    wire [TB-3:0] fl       = rq[rq_rp[2:0]];    // what is arriving now
+    wire        fl_cb      = fl[TB-3];
+    wire [TB-6:0] fl_line  = fl[TB-4:2];
+    wire        fill_first = tx_valid && !fl_cb && beat[1:0] == 2'd0;
+    wire        fill_done  = tx_valid && !fl_cb && beat[1:0] == 2'd3;
+    wire        cb_last    = tx_valid && fl_cb && beat == 8'd255;
+    wire        can_alloc  = !rq_full && !fill_first && !fill_done && !clr;
+    assign      tx_req     = rq_tp != rq_wp;
+    assign      tx_addr    = rq[rq_tp[2:0]][TB-4:0];
+    assign      tx_beats   = rq[rq_tp[2:0]][TB-3] ? 9'd256 : 9'd4;
+    assign      fetching   = rq_wp != rq_rp;
+
+    wire        d_req;              // the back asks for a line
+    wire [TB-6:0] d_line;
+    wire        f_miss;             // the front asks for a line
+    wire [TB-6:0] f_line;
+    wire        cb_start;           // a codebook is to be loaded
+    wire [20:0] w_addr;
+    // One request a clock: the back's line first, then the front's, then a codebook. The codebook comes last so that
+    // its lookup (sixteen tag compares) is not on the path of the line requests or of the walker's i_ready.
+    wire        d_grant  = d_req && can_alloc;
+    wire        f_grant  = f_miss && can_alloc && !d_req;
+    wire        alloc    = d_grant || f_grant;
+    wire        cb_grant = cb_start && !rq_full && !alloc;
+    wire [TB-6:0] al     = d_req ? d_line : f_line;
+
+    // A line's first beat marks its place in the cache as pending for it again, and its last beat as valid. A line
+    // asked for and then pushed out by a later request for the same place still arrives: between its last beat and
+    // the later line's first beat the place holds it whole, and whoever waits for it reads it in that time.
+    wire        tw      = clr || fill_first || fill_done || alloc;
+    wire  [9:0] tw_addr = clr ? clr_i : (fill_first || fill_done) ? fl_line[9:0] : al[9:0];
+    wire [TB-14:0] tw_data = clr ? '0 : fill_done ? {2'b10, fl_line[TB-6:10]} : fill_first ? {2'b01, fl_line[TB-6:10]}
+                                                                             : {2'b01, al[TB-6:10]};
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            clr <= 1'b1; clr_i <= 10'd0; rq_wp <= 4'd0; rq_tp <= 4'd0; rq_rp <= 4'd0; beat <= 8'd0;
+        end else begin
+            if (flush) begin clr <= 1'b1; clr_i <= 10'd0; end
+            else if (clr) begin
+                clr_i <= clr_i + 10'd1;
+                if (clr_i == 10'd1023) clr <= 1'b0;
+            end
+            if (alloc)         begin rq[rq_wp[2:0]] <= {1'b0, al, 2'b00};    rq_wp <= rq_wp + 4'd1; end
+            else if (cb_grant) begin rq[rq_wp[2:0]] <= {1'b1, w_addr[TB-4:0]}; rq_wp <= rq_wp + 4'd1; end
+            if (tx_req && tx_ack) rq_tp <= rq_tp + 4'd1;
+            if (tx_valid) begin
+                beat <= beat + 8'd1;
+                if (fill_done || cb_last) begin beat <= 8'd0; rq_rp <= rq_rp + 4'd1; end
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- codebooks
+    // Sixteen whole codebooks, the one loaded longest ago replaced first (never the one of the primitive being drawn).
+    reg  [20:0] cb_tag [0:15];
+    reg  [15:0] cb_ok;
+    reg         cb_loading;
+    reg   [3:0] cb_next, cb_cur, cb_ld;
+    assign      w_addr = cb_need ? c_addr : cb_hint_addr;
+    reg         w_hit;
+    reg   [3:0] w_slot;
+    always_comb begin
+        w_hit  = 1'b0;
+        w_slot = 4'd0;
+        for (int i = 0; i < 16; i = i + 1)
+            if (cb_ok[i] && cb_tag[i] == w_addr) begin w_hit = 1'b1; w_slot = i[3:0]; end
+    end
+    assign      cb_ready = cb_need && w_hit;
+    assign      cb_start = (cb_need || cb_hint) && !w_hit && !cb_loading && !clr;
+    wire  [3:0] victim   = cb_next == cb_cur ? cb_next + 4'd1 : cb_next;
+    always_ff @(posedge clk) begin
+        if (rst || flush) begin
+            cb_ok <= 16'd0; cb_loading <= 1'b0; cb_next <= 4'd0; cb_cur <= 4'd0;
+        end else begin
+            if (cb_grant) begin
+                cb_tag[victim] <= w_addr; cb_ok[victim] <= 1'b0; cb_ld <= victim; cb_loading <= 1'b1;
+                cb_next <= victim + 4'd1;
+            end
+            if (cb_last) begin cb_ok[cb_ld] <= 1'b1; cb_loading <= 1'b0; end
+            if (cb_ready) cb_cur <= w_slot;
+        end
+    end
+
+    // ---------------------------------------------------------------- front and the queue
+    // a queue entry: {textured, fu, fv, quad[3:0], nib[3:0], address[3:0], side band}
+    localparam QW = SBW + 4 * TB + 29;
+    reg  [QW-1:0] q [0:(1 << QB) - 1];
+    reg    [QB:0] q_wp, q_rp;
+    wire   [QB:0] q_n     = q_wp - q_rp;
+    wire          q_full  = q_n >= (1 << QB) - 2;
+    wire          q_empty = q_n == 0;
+    reg           f_v;              // f_a holds a textured pixel's addresses
+    reg  [TB-1:0] f_a [0:3];
+    reg     [3:0] f_done;           // its lines asked for already
+    reg           last_v;           // the line the front asked for last: its tag may not be written yet
+    reg  [TB-6:0] last_line;
+    wire [TB-14:0] ftq [0:3];
+    wire    [3:0] f_have, f_dup;
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_ftag
+        reg [TB-14:0] mem [0:1023];
+        reg [TB-14:0] q;
+        always_ff @(posedge clk) begin
+            if (tw) mem[tw_addr] <= tw_data;
+            if (i_ready) q <= mem[a0[gj][14:5]];
+        end
+        assign ftq[gj] = q;
+        assign f_have[gj] = (ftq[gj][TB-16:0] == f_a[gj][TB-1:15] && (ftq[gj][TB-14] || ftq[gj][TB-15])) ||
+                            (last_v && last_line == f_a[gj][TB-1:5]);
+    end endgenerate
+    assign f_dup[0] = 1'b0;
+    assign f_dup[1] = f_a[1][TB-1:5] == f_a[0][TB-1:5];
+    assign f_dup[2] = f_a[2][TB-1:5] == f_a[0][TB-1:5] || f_a[2][TB-1:5] == f_a[1][TB-1:5];
+    assign f_dup[3] = f_a[3][TB-1:5] == f_a[0][TB-1:5] || f_a[3][TB-1:5] == f_a[1][TB-1:5] || f_a[3][TB-1:5] == f_a[2][TB-1:5];
+    wire    [3:0] f_m     = {4{f_v}} & ~f_have & ~f_dup & ~f_done;      // lines still to ask for
+    wire    [3:0] f_first = f_m & (~f_m + 4'd1);
+    assign        f_line  = f_first[0] ? f_a[0][TB-1:5] : f_first[1] ? f_a[1][TB-1:5] :
+                            f_first[2] ? f_a[2][TB-1:5] : f_a[3][TB-1:5];
+    assign        f_miss  = f_m != 4'd0;
+    assign        i_ready = !q_full && !clr && (!f_miss || (f_grant && (f_m & ~f_first) == 4'd0));
+
+    always_ff @(posedge clk) begin
+        if (i_ready) begin
+            f_v <= f0_v && f0_tex;
+            for (int i = 0; i < 4; i = i + 1) f_a[i] <= a0[i];
+            if (f0_v) q[q_wp[QB-1:0]] <= {f0_tex, fu, fv, quad0, nib0, a0[3], a0[2], a0[1], a0[0], f0_sb};
+        end
+        if (rst) begin q_wp <= '0; f_v <= 1'b0; last_v <= 1'b0; f_done <= 4'd0; end
+        else begin
+            if (i_ready && f0_v) q_wp <= q_wp + 1'b1;
+            if (i_ready) f_done <= 4'd0;
+            else if (f_grant) f_done <= f_done | f_first;
+            if (f_grant) begin last_v <= 1'b1; last_line <= f_line; end
+            if (d_grant || flush) last_v <= 1'b0;
+        end
+    end
+
+    // ---------------------------------------------------------------- back
+    reg  [QW-1:0] q1;
+    reg         v1, v2, v3, v4, v5, v6, v7, v8;
+    reg         t2, t3, t4, t5;                     // textured
+    reg   [3:0] got;                                // B2: texels kept
+    reg  [15:0] gv [0:3];                           // and their lane words
+    reg  [11:0] laq [0:3];                          // the lane addresses read at the last edge
+    reg  [TB-1:0] a2 [0:3];
+    reg   [3:0] nib2, nib3, nib4;
+    reg   [7:0] quad2, quad3, quad4;
+    reg   [7:0] fu2, fu3, fu4, fu5, fu6, fv2, fv3, fv4, fv5, fv6, fv7;
+    reg   [8:0] fvc7;                               // 256 - fv7
+    reg  [15:0] d3 [0:3], d4 [0:3], d5 [0:3];      // texels or palette indices
+    reg  [11:0] cba [0:3];                          // the codebook lanes' addresses
+    reg  [31:0] c6 [0:3];
+    reg  [15:0] h0 [0:3], h1 [0:3];                 // per channel, filtered across u: row 0, row 1
+    reg  [SBW-1:0] sb2, sb3, sb4, sb5, sb6, sb7, sb8;
+    wire [TB-1:0] a1 [0:3];
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_a1
+        assign a1[gj] = q1[SBW + TB * gj +: TB];
+    end endgenerate
+
+    // the tags of the four texels' lines, and the hit test: a texel is there when its line is and its lane was read
+    // at its word
+    wire  [9:0] ta [0:3];
+    wire  [3:0] a_hit, a_pnd, avail;
+    wire  [3:0] have   = got | avail;
+    wire        a_miss = v2 && t2 && have != 4'hf;
+    wire        ben_lo = !a_miss && !clr;
+    wire        ben    = ben_lo && !hold;
+    reg   [1:0] d_hold;             // a request just granted: its tag is not readable yet
+    wire  [3:0] dm     = {4{v2 && t2}} & ~got & ~a_hit & ~a_pnd;
+    assign      d_req  = d_hold == 2'd0 && !clr && dm != 4'd0;
+    assign      d_line = dm[0] ? a2[0][TB-1:5] : dm[1] ? a2[1][TB-1:5] : dm[2] ? a2[2][TB-1:5] : a2[3][TB-1:5];
+    assign      o_en   = ben;
+    assign      o_en_lo = ben_lo;
+    assign      o_valid = v8;
+    assign      o_sb   = sb8;
+    assign      busy   = f0_v || !q_empty || v1 || v2 || v3 || v4 || v5 || v6 || v7 || v8;
+
+    // What is read: the pixel coming into B2, or while B2 waits, the one in B2. A lane is read at the word of the
+    // first texel that still needs it.
+    // Both pixels' lane addresses are made side by side (the one coming in, every texel; the one in B2, the texels it
+    // still needs) and the stall (src2) picks between them at the lanes' address: it no longer comes before the
+    // texel-to-lane choice (the system clock's tightest path ran ben -> src2 -> that choice -> the lanes' address)
+    wire        src2 = !ben;
+    reg  [11:0] la [0:3];           // lane addresses
+    reg  [11:0] la1 [0:3], la2 [0:3];
+    reg  [TB-1:0] as_ [0:3];
+    always_comb begin
+        for (int i = 0; i < 4; i = i + 1) as_[i] = src2 ? a2[i] : a1[i];
+        for (int i = 0; i < 4; i = i + 1) begin
+            la1[i] = a1[0][14:3];
+            la2[i] = a2[0][14:3];
+            for (int j = 3; j >= 0; j = j - 1) begin
+                if (a1[j][2:1] == i[1:0]) la1[i] = a1[j][14:3];
+                if (!have[j] && a2[j][2:1] == i[1:0]) la2[i] = a2[j][14:3];
+            end
+            la[i] = src2 ? la2[i] : la1[i];
+        end
+    end
+
+    wire [63:0] lq;                 // the four lanes, read
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_lane
+        reg [15:0] mem [0:4095];
+        reg [15:0] q;
+        always_ff @(posedge clk) begin
+            if (tx_valid && !fl_cb) mem[{fl_line[9:0], beat[1:0]}] <= tx_data[16 * gj +: 16];
+            q <= mem[la[gj]];
+            laq[gj] <= la[gj];
+        end
+        assign lq[16 * gj +: 16] = q;
+    end endgenerate
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_btag
+        reg [TB-14:0] mem [0:1023];
+        reg [TB-14:0] q;
+        always_ff @(posedge clk) begin
+            if (tw) mem[tw_addr] <= tw_data;
+            q <= mem[as_[gj][14:5]];
+        end
+        assign ta[gj]    = q[9:0];
+        assign a_hit[gj] = q[TB-14] && q[TB-16:0] == a2[gj][TB-1:15];
+        assign a_pnd[gj] = q[TB-15] && q[TB-16:0] == a2[gj][TB-1:15];
+        assign avail[gj] = a_hit[gj] && laq[a2[gj][2:1]] == a2[gj][14:3];
+    end endgenerate
+
+    // the texels (or VQ codes): kept, or out of their lanes now
+    wire [15:0] wl [0:3];
+    wire [15:0] wa [0:3];
+    wire  [7:0] ba [0:3];
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_tx
+        assign wl[gj] = lq[{a2[gj][2:1], 4'd0} +: 16];
+        assign wa[gj] = got[gj] ? gv[gj] : wl[gj];
+        assign ba[gj] = a2[gj][0] ? wa[gj][15:8] : wa[gj][7:0];
+    end endgenerate
+    // for the bench: pixels that took more than a clock in B2 with all their lines there (lanes shared at two words)
+    wire        clash = v2 && t2 && a_hit == 4'hf && avail != 4'hf && got == 4'd0;
+
+    // codebooks in four lanes: lane m holds texel m of every entry; it is read for the first texel in that place
+    reg   [7:0] cbc [0:3];
+    always_comb begin
+        for (int i = 0; i < 4; i = i + 1) begin
+            cbc[i] = ba[0];
+            for (int j = 3; j >= 0; j = j - 1)
+                if (quad2[2 * j +: 2] == i[1:0]) cbc[i] = ba[j];
+        end
+    end
+    wire [63:0] cq;
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_cb
+        reg [15:0] mem [0:4095];
+        reg [15:0] q;
+        always_ff @(posedge clk) begin
+            if (tx_valid && fl_cb) mem[{cb_ld, beat}] <= tx_data[16 * gj +: 16];
+            if (ben) q <= mem[cba[gj]];
+        end
+        assign cq[16 * gj +: 16] = q;
+    end endgenerate
+
+    function automatic [31:0] expand(input [15:0] t, input [1:0] f);
+        begin
+            case (f)
+                2'd0:    expand = {{8{t[15]}}, t[14:10], t[14:12], t[9:5], t[9:7], t[4:0], t[4:2]};
+                2'd1:    expand = {8'hff, t[15:11], t[15:13], t[10:5], t[10:9], t[4:0], t[4:2]};
+                default: expand = {t[15:12], t[15:12], t[11:8], t[11:8], t[7:4], t[7:4], t[3:0], t[3:0]};
+            endcase
+        end
+    endfunction
+
+    // the palette, four copies; the address is made in B4 so that the entry is there in B6
+    wire        ispal = pal4 || pal8;
+    wire [15:0] t4d [0:3];
+    wire [31:0] pq_x [0:3];
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_pal
+        assign t4d[gj] = c_vq ? cq[{quad4[2 * gj +: 2], 4'd0} +: 16] : d4[gj];
+        wire  [3:0] t4n = nib4[gj] ? t4d[gj][7:4] : t4d[gj][3:0];
+        wire  [9:0] ra  = pal4 ? {c_palsel, t4n} : {c_palsel[5:4], t4d[gj][7:0]};
+        reg  [31:0] mem [0:1023];
+        reg  [31:0] q;
+        always_ff @(posedge clk) begin
+            if (pal_we) mem[pal_waddr] <= pal_wdata;
+            if (ben) q <= mem[ra];
+        end
+        assign pq_x[gj] = pal_ctrl == 2'd3 ? q : expand(q[15:0], pal_ctrl);
+    end endgenerate
+
+    // the texels expanded (B5); with c_fill a texel with alpha 0 takes the colour of its partner across v (0 and 2,
+    // 1 and 3) unless that one is transparent too
+    wire [31:0] c5e [0:3];
+    wire [31:0] c5f [0:3];
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_exp
+        assign c5e[gj] = !t5 ? 32'hffffffff : ispal ? pq_x[gj] : expand(d5[gj], c_fmt[1:0]);
+    end endgenerate
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_fill
+        wire [31:0] mate = c5e[gj ^ 2];
+        assign c5f[gj] = (c_fill && c5e[gj][31:24] == 8'd0 && mate[31:24] != 8'd0) ? {8'd0, mate[23:0]} : c5e[gj];
+    end endgenerate
+
+    // the filter: per channel, row 0 and row 1 across u, then across v, rounded once
+    //   h = c(u0) * (256 - fu) + c(u1) * fu,   out = (h0 * (256 - fv) + h1 * fv + 32768) >> 16
+    // (across v as the two products summed, no subtraction in front of the multiplier: one DSP block's sum of two, the
+    // registers h0, h1, fv7 and fvc7 straight into it; the same value as h0 * 256 + (h1 - h0) * fv to the bit)
+    wire [15:0] h0n [0:3], h1n [0:3];
+    wire  [7:0] outn [0:3];
+    generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_filt
+        wire  [7:0] ca = c6[0][8 * gj +: 8], cb = c6[1][8 * gj +: 8], cc = c6[2][8 * gj +: 8], cd = c6[3][8 * gj +: 8];
+        wire signed [8:0]  dab = $signed({1'b0, cb}) - $signed({1'b0, ca});
+        wire signed [8:0]  dcd = $signed({1'b0, cd}) - $signed({1'b0, cc});
+        wire signed [18:0] p0  = $signed({3'b0, ca, 8'd0}) + dab * $signed({1'b0, fu6});
+        wire signed [18:0] p1  = $signed({3'b0, cc, 8'd0}) + dcd * $signed({1'b0, fu6});
+        assign h0n[gj] = p0[15:0];
+        assign h1n[gj] = p1[15:0];
+        wire [24:0] s = 25'(h0[gj]) * 25'(fvc7) + 25'(h1[gj]) * 25'(fv7) + 25'd32768;
+        assign outn[gj] = s[23:16];
+    end endgenerate
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            q_rp <= '0; v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0; v6 <= 1'b0; v7 <= 1'b0; v8 <= 1'b0;
+            d_hold <= 2'd0; got <= 4'd0;
+        end else begin
+            if (d_grant) d_hold <= 2'd2;
+            else if (d_hold != 2'd0) d_hold <= d_hold - 2'd1;
+            // B2 keeps what it can of a pixel that waits
+            if (!ben && v2 && t2)
+                for (int i = 0; i < 4; i = i + 1)
+                    if (avail[i] && !got[i]) begin got[i] <= 1'b1; gv[i] <= wl[i]; end
+            if (ben) begin
+                // the queue -> B1
+                v1 <= !q_empty;
+                if (!q_empty) q_rp <= q_rp + 1'b1;
+                // B1 -> B2
+                v2 <= v1; t2 <= v1 && q1[SBW + 4 * TB + 28]; got <= 4'd0;
+                for (int i = 0; i < 4; i = i + 1) a2[i] <= a1[i];
+                nib2 <= q1[SBW + 4 * TB +: 4]; quad2 <= q1[SBW + 4 * TB + 4 +: 8];
+                fv2 <= q1[SBW + 4 * TB + 12 +: 8]; fu2 <= q1[SBW + 4 * TB + 20 +: 8]; sb2 <= q1[SBW-1:0];
+                // B2 -> B3
+                v3 <= v2; t3 <= t2; nib3 <= nib2; quad3 <= quad2; fu3 <= fu2; fv3 <= fv2; sb3 <= sb2;
+                for (int i = 0; i < 4; i = i + 1) begin
+                    d3[i]  <= ispal ? {8'd0, ba[i]} : wa[i];
+                    cba[i] <= {cb_cur, cbc[i]};
+                end
+                // B3 -> B4
+                v4 <= v3; t4 <= t3; nib4 <= nib3; quad4 <= quad3; fu4 <= fu3; fv4 <= fv3; sb4 <= sb3;
+                for (int i = 0; i < 4; i = i + 1) d4[i] <= d3[i];
+                // B4 -> B5
+                v5 <= v4; t5 <= t4; fu5 <= fu4; fv5 <= fv4; sb5 <= sb4;
+                for (int i = 0; i < 4; i = i + 1) d5[i] <= t4d[i];
+                // B5 -> B6
+                v6 <= v5; fu6 <= fu5; fv6 <= fv5; sb6 <= sb5;
+                for (int i = 0; i < 4; i = i + 1) c6[i] <= c5f[i];
+                // B6 -> B7
+                v7 <= v6; fv7 <= fv6; fvc7 <= 9'd256 - {1'b0, fv6}; sb7 <= sb6;
+                for (int i = 0; i < 4; i = i + 1) begin h0[i] <= h0n[i]; h1[i] <= h1n[i]; end
+                // B7 -> B8
+                v8 <= v7; sb8 <= sb7;
+                o_argb <= {outn[3], outn[2], outn[1], outn[0]};
+            end
+        end
+    end
+    always_ff @(posedge clk) if (ben) q1 <= q[q_rp[QB-1:0]];
+endmodule

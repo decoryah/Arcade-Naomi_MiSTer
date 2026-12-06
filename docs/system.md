@@ -1,0 +1,271 @@
+# What the ten 2D games use around the CPU and the renderer
+
+Written 2026-11-23, for the glue of the 2D core: the SH-4's on-chip peripherals (the SH7091's, where HS3 has the
+SH7709S's), Holly's system block, the interrupts, the Atomiswave's own registers, and the sound CPU. Everything here
+was measured, not read from manuals: the profiler (`tools/awprof`) counts every register access by address and every
+interrupt and exception taken, from power-on, through the BIOS, into attract mode and play. Interpreter runs of 4,800
+vblanks per game; the tables are made by `../work/sh4/regs.py` (full output: `../work/sh4/regs.md`).
+
+## The SH-4's on-chip peripherals
+
+| Block | What the games do with it | What the core needs |
+|---|---|---|
+| CCN | QACR0/1 rewritten 23 to 120 times a vblank by the five games that leave the MMU off (Animal Basket, Guilty Gear Isuka, Salaryman Kintaro, Sushi Bar, WaiWai Drive), before store-queue flushes; CCR, MMUCR set at boot; INTEVT read in every interrupt | the registers; MMUCR.AT and one UTLB entry on the store-queue path |
+| UTLB arrays (0xF6, 0xF7) | the other five (KOF NeoWave, KOF XI, Metal Slug 6, Samurai Shodown VI, Victory Furlong) turn the MMU on and write 25 entries each through the arrays, at boot; none executes LDTLB. So all ten use the store queues, half through QACR and half through the UTLB | array writes and one lookup |
+| Operand cache address array (0xF4) | read 2.4 times a vblank, written at boot (cache flushes by index) | the array, on the operand cache |
+| TMU | channel 0 only, never as an interrupt: TCNT0 is read 11,500 times a vblank in busy-wait loops | channel 0 counting at the rate TCR0 sets; channels 1, 2 and interrupts unused |
+| DMAC | channel 2 only (the tile accelerator's DMA, started from Holly's CH2 registers), about 3 transfers a vblank | channel 2 and DMAOR; no DMAC interrupt is taken |
+| INTC | ICR and IPRA–C written at boot | storage only: the only interrupts taken are Holly's (below) |
+| BSC | written at boot (bus widths, wait states, refresh, SDRAM mode by address); PDTRA read 25 times in all | storage only |
+| SCIF / SCI | four games write about 140 characters each to SCIF (debug output), polling its status; two set up SCI | a status that always says "transmit empty" |
+| RTC, UBC, CPG, H-UDI | never touched | nothing |
+
+One game also touches 0xFFFF0000–0xFFFFFFFC (SH-3 addresses, a few dozen accesses at boot); nothing is there on the
+SH-4.
+
+## Interrupts and exceptions
+
+In all ten games and all 48,000 vblanks, the CPU took **no exception at all** (no TRAPA, no address error, no FPU
+disabled, no TLB miss) and **only two interrupts**, both Holly's, on two IRL levels:
+
+| INTEVT | Holly's level | A vblank |
+|---|---|---|
+| 0x320 | 6 (IML6) | 5.7 |
+| 0x360 | 4 (IML4) | 1.2 |
+
+Holly raised these sources (a vblank, ten-game mean): vblank in and out and hblank-in 1.0 each; render done 0.83;
+end of opaque and translucent lists 0.83 (opaque and translucent modifier lists 0.24 in three games, punch-through
+0.33 in four); CH2 DMA (tile accelerator) 2.9; Maple DMA 0.94; G1 DMA (cartridge) 0.23; G2 DMA (AICA) 0.43. The
+handlers read SB_ISTNRM 122 times a vblank and SB_ISTERR 7.
+
+## Holly's system block
+
+| Group | Use | What the core needs |
+|---|---|---|
+| CH2 DMA (SB_C2DSTAT, C2DLEN, C2DST) | 2.9 transfers a vblank: polygon data to the tile accelerator | the transfer into the list builder's stream input |
+| Interrupt status and masks (SB_ISTNRM, ISTERR, IML2/4/6) | above | the controller, three levels |
+| SB_FFST | read 59 times a vblank: the status of Holly's write buffers, polled before writes over G2 (to the AICA) | always "empty" is enough if writes are never refused |
+| Maple DMA (SB_MDSTAR, MDST, MDEN, MSYS, MDTSEL) | once a vblank: the controllers | a Maple engine that answers the Atomiswave controller's commands from MiSTer's inputs |
+| G1 DMA (SB_GDSTAR, GDLEN, GDDIR, GDEN, GDST) | 0.23 a vblank: cartridge data into RAM; GDST is polled 4,800 times a vblank while it runs | the transfer from the cartridge image |
+| G2 DMA (SB_ADSTAG, ADSTAR, ADLEN, ADDIR, ADEN, ADST) | 0.44 a vblank: data into sound RAM; ADST polled 12 times a vblank | channel 0 only; E1, E2 and DD set up at boot and never started |
+| SB_ADSUSP, E1SUSP, E2SUSP, DDSUSP | each written 27 times a vblank | accept and ignore |
+| PVR DMA (SB_PD*) | set up at boot, never started | storage only |
+| Bus timing (G1 and G2 wait settings, LMMODE, RBSPLT, APRO protection) | written at boot; LMMODE selects 32- or 64-bit paths to video memory | LMMODE honoured, the rest stored |
+
+## The Atomiswave's own registers
+
+| Address | Use |
+|---|---|
+| 0x005F7000–7004 (EPR offset), 0x005F700C–7018 (MPR record and file offsets) | where cartridge reads start: 1.4 and 0.2 times a vblank |
+| 0x005F7080 (PIO data) | 7 games: cartridge data read or written a word at a time, about twice a vblank |
+| 0x00600280 | coin inputs (also the BIOS's "skip RAM test"), read about once a vblank |
+| 0x00600284 | which controllers are attached (Atomiswave pad, gun, trackball), read 3–6 times a vblank |
+| 0x00600288 | read and written about twice a vblank by all ten; Flycast returns 0 and does not know what it is |
+| 0x0060028C | digital outputs (coin counters, lamps): written by four games, read by one |
+| 0x00200000–0x0021FFFF | backup SRAM: written 45 times a vblank (settings and scores) |
+
+## The PowerVR2's registers, from the CPU's side
+
+SPG_STATUS is read 84,000 times a vblank: the games wait for the beam in a busy loop. The rest is set-up (about 60
+registers), the fog table (written 3 times a vblank) and the palette (up to 1,024 entries, about 100 writes a vblank).
+
+## The sound CPU
+
+The AICA's ARM7 was profiled the same way (`tools/awprof` built with the ARM interpreter, `../work/awprof/aica7.txt`;
+`workload.md`, "AICA sound"):
+
+- **All ten run the same sound driver.** Eight share 47 of their 48 most executed instructions, at the same
+  addresses; Guilty Gear Isuka and Sushi Bar run a variant.
+- **It is a plain ARMv3 program:** in 2.5 billion instructions, no BX, no halfword or signed loads, no long
+  multiply, no SWP, no coprocessor instruction, no SWI, no undefined instruction; four PSR transfers per run.
+  Loads and stores 31%, data processing 48%, branches 20%, MUL 0.9%, LDM/STM 0.1%, shift by register almost never.
+- **It mostly waits.** About 46,000 instructions a vblank (Flycast's interpreter allows the ARM 62,800 a vblank),
+  of which about 65% are in a main loop that checks whether its command queues hold anything. FIQ handlers are 1.3%.
+  So the work is about 16,000 instructions a vblank, about a million a second.
+
+So the AICA's ARM can be a small multi-cycle ARMv3 core without Thumb. That core now exists (`aica.md`): it takes
+5.4 clocks an instruction on this driver, so even slowed to the ARM7's 22.6 MHz it does four times the work, and it
+matches Flycast's interpreter on 14 million instructions of the driver.
+
+## What this means for the glue
+
+The CPU's surroundings are small for these games: no exceptions to model beyond the two interrupt levels, one DMA
+channel on the SH-4, one timer that is only read, and Holly's four DMA engines, of which the games start CH2, Maple,
+G1 and G2 channel 0. Everything else is set once at boot and can be storage that reads back what was written. The
+Maple engine (controllers) and the cartridge path (EPR/MPR offsets, PIO, G1 DMA from the image in DDR3) are the two
+pieces with behaviour of their own.
+
+## Holly's system block in RTL (2026-11-23)
+
+`rtl/holly_sb.sv`, the SB registers (0x005F6800-0x005F7CFF) as Flycast keeps them, checked by
+`sim/holly/tb_holly_sb.cpp` (`run_holly_sb.sh`, 37 checks, PASS):
+- **The registers:** every one Flycast's `sb.cpp` registers, with its write mask and its always-set bits (SB_C2DSTAT
+  keeps 0x03ffffe0 and reads with 0x10000000 set, SB_ADLEN 0x81ffffe0, SB_MSYS 0xffff130f, and so on); what is
+  written reads back. Read-only values: SB_SBREV 0x0B, SB_G2ID 0x12, SB_TFREM 8, SB_FFST 0 (Holly's write buffers
+  are never busy here, which is what the games poll it for). Anything else reads 0 and ignores writes. The values
+  the logic needs are flip-flops; the rest live in one block RAM. 0x005F7000-0x005F70FF is the cartridge board's
+  (EPR/MPR offsets, PIO) and is decoded outside.
+- **The interrupt controller** (`holly_intc.cpp`): ISTNRM set by its sources' pulses and cleared by writing 1s (a
+  source in the same clock wins), ISTEXT following its sources' levels (writes do nothing), ISTERR like ISTNRM;
+  ISTNRM reads bit 31 as any ISTERR bit and bit 30 as any ISTEXT bit. Each level is the OR of status and its mask over
+  the three; out to the SH-4 as IRL 9 (level 6), 11 (level 4), 13 (level 2), 15 for none, level 6 first.
+- **The DMA engines' registers and handshakes:** writing 1 to SB_C2DST, SB_MDST, SB_GDST or SB_ADST (with
+  SB_MDEN, SB_GDEN, SB_ADEN set) raises the channel's status bit and pulses its start; the engine's done clears it
+  and raises the channel's ISTNRM bit (CH2 19, G2 15, G1 14, Maple 12); CH2's done also clears SB_C2DLEN and sets
+  SB_C2DSTAT to where the transfer ended. SB_SFRES written 0x7611 pulses a reset request.
+
+Not yet: the engines themselves (CH2 from main RAM into the tile accelerator, with the SH-4's DMAC channel 2;
+Maple; G1 from the cartridge; G2 into sound RAM), the cartridge board's registers, and the system's address
+decoding around the SH-4's bus.
+
+## The whole machine in RTL (2026-11-24)
+
+Everything the ten games use around the CPU and the renderer now exists, each block checked against Flycast (or MAME
+where Flycast follows it) in its own bench, then put together in `rtl/aw_sys.sv`:
+
+| Block | RTL | Checked by |
+|---|---|---|
+| The SH-4 on its own clock, its bus crossing into the system's | `cpu_bridge.sv`, `afifo.sv` | `sim/sys/tb_bus.cpp`: random singles and lines, writes posted, at nine clock ratios (the CPU at a third to three times the system's clock) |
+| The address map: DDR3 areas, register devices, the TA FIFO, FSCA's table | `aw_bus.sv`, `fsca_unit.sv` | the same bench; FSCA within 2^-20 of the sine |
+| Holly's registers and interrupts | `holly_sb.sv` | `sim/holly/tb_holly_sb.cpp` (37 checks) |
+| CH2 DMA into the TA FIFO or video memory (64- and 32-bit paths) | `holly_ch2.sv` | `tb_ch2.cpp` (303 checks) |
+| The cartridge board (MAME's decryption, EPR/MPR offsets, PIO) and its G1 DMA | `aw_cart.sv` | `tb_cart.cpp`: Flycast's code ported, 8 random images, 1,590 DMAs |
+| Maple with the Atomiswave controllers; G2 DMA; the I/O registers (coins) | `holly_maple.sv`, `holly_g2dma.sv`, `aw_io.sv` | `tb_dma.cpp` (2,250 checks) |
+| The PowerVR2: registers, sync generator, TA list buffers, STARTRENDER, the background plane | `holly_pvr.sv`, `bg_bias.sv` | `sim/sys/tb_pvr.cpp`: all 58 captured frames equal to the renderer bench's pictures |
+| The AICA: shared registers, RTC, the ARM with a 2 KB instruction cache, the voices (block RAM), the mix | `aica_top.sv`, `aica_voices.sv` | the voice traces (15.5M samples, 0 differ) |
+
+All memories are in DDR3 (`aw_pkg.sv`): the game at 0x24000000 (header, BIOS, cartridge, put there by its `.mra`;
+the Atomiswave core's `tools/aw_rom/mkgame.py` makes the same as one file for the simulators), main RAM, video memory, sound RAM, the backup
+SRAM, the frame buffer and three list buffers above 0x38100000, through one arbiter of 13 masters. The backup SRAM goes
+to and from the SD card through the loader's master (`aw_nvram.sv`: cleared when a game's load begins, the `.nvm` file
+written in as Main_MiSTer sends it, and read back a byte at a time, two words read ahead, when Main saves it; `core.md`,
+the menu).
+
+`sim/sys/tb_aw.cpp` runs the whole machine from power-on on a game image (about 250,000–400,000 system clocks a
+second, 3.4–5.5 s a field). How to build and load: `core.md`.
+
+### KOF XI from power-on, in simulation
+
+- **The BIOS** clears memory, sets the display to the Atomiswave's own mode (31 kHz, 640 × 480 progressive:
+  FB_R_CTRL.vclk_div 1, SPG_LOAD 525 lines) and, the backup memory being empty, writes "NOTICE / ALL BACKUP DATA WAS
+  CLEARED" straight into video memory, shown through FB_R_SOF (the frame-buffer copy in `holly_pvr.sv`). It then
+  waits about 300 fields; the bench's `-fastboot` runs the sync generator fast until the CPU first runs from main RAM.
+- **The game** loads its code and data from the cartridge by G1 DMA, uploads the sound driver by G2 DMA, releases the
+  ARM (ARMRST 0 at field 279), runs Maple every field and draws its first pictures at field 310: each frame five CH2
+  DMAs of one list each, every one waited for by its end-of-list interrupt.
+
+What the whole machine found that the blocks' own benches had not:
+
+| Found | Fix |
+|---|---|
+| In the 31 kHz mode the sync generator counted 27 MHz clocks at 13.5 MHz: lines 257–518 never came (the field resync hid it at the vertical blank) | a line is SPG_LOAD.hcount + 1 clocks of the pixel clock FB_R_CTRL.vclk_div picks |
+| The frame-buffer copy showed each line twice in that mode: the BIOS's second line fell off the screen | 480 progressive lines copied line for line |
+| After five pictures KOF XI waited forever: a 32-byte block the CPU wrote to the TA while the list builder was still finishing the last picture (behind the renderer's field drawing in DDR3) was split between the two pictures, so the new one's blocks were five words off and its second list's end came out as the opaque list's | from TA_LIST_INIT until the list builder has started the new picture the TA's input waits |
+| A TA_LIST_INIT during a STARTRENDER could take the buffer about to be shown | the list init waits until the STARTRENDER has handed its buffer over |
+| A game building every picture at one TA_ISP_BASE could have had the old picture drawn again | a TA_LIST_INIT retires older pictures at the same TA_ISP_BASE |
+| Metal Slug 6 draws one picture, then loads for about 500 frames without drawing (Flycast's profile shows the same). After four fields the core showed video memory's frame buffer, which here never holds the rendered picture: the BIOS's old text in the game's colour format | while the display points at a buffer one of the last two STARTRENDERs drew into (FB_W_SOF1), the picture is drawn on; the copy is for buffers the CPU fills |
+| On the board Guilty Gear Isuka and Animal Basket restarted in a loop after the BIOS's backup notice: their interrupt handler runs `STC.L SGR,@-R15`, the SH-4 core had no SGR (or DBR), and an illegal instruction with SR.BL set is a reset | SGR (R15 at exception entry) and DBR with their STC, STC.L, LDC and LDC.L forms; both games reach their titles in simulation (found with `tb_aw -trail`, the PCs before the CPU leaves main RAM for the BIOS) |
+| On the board (build `d`) games ran for a while and then stopped, went white or restarted: after a delayed branch with a register-pair FMOV in its delay slot (`RTS` / `FMOV.S FR3,@(R0,R5)` in Sammy's library) the instruction at the target read its registers at the delay slot's numbers, depending on when the fetches arrived | `ifid_ld_gpr` in `int_pipe.sv`, the early copy of the IF/ID load that picks the register file's read addresses, now follows the fetch's own accept term (an insert held for the early target, a redirect's accept); found by replaying Flycast recordings from every game (`sim/sh4/run_trace.sh`) |
+| On the board a grey and yellow garbage picture after the BIOS's backup notice: the games show a frame buffer nothing has written yet, and DDR3 is not zero there | video memory is cleared through the loader's port after the header is read, before the machine starts (`aw_sys.sv`) |
+| Sushi Bar's recording stopped matching Flycast 2.9 million instructions in (and on the board the game froze on a garbled picture): it writes the palette through 0xA05F9xxx and reads it back through 0x005F9xxx, and the operand cache kept the first value read from a device address | addresses 0x00400000-0x00FFFFFF are not cacheable (`cacheable` in `cache_pkg.sv`); the BIOS ROM and flash below stay cached |
+| Six fitter seeds in a row missed 81 MHz by 0.2-0.35 ns after that change, on paths from the masters' write requests (the frame-buffer writer's fill count, the channel-2 DMA's state) through the DDR3 arbiter's choice of master into its 64-bit data mux | the write master is chosen a clock ahead (`wsel_r` in `aw2d_ddrarb.sv`: a master asking stays asking until served) and the writer's row-ready flag is a register (`aw2d_fbw.sv`); five captured frames render the same, a single write starts one clock later |
+| KOF Neowave's recording stops at `FDIV FR4,FR3` with a denormal operand: Flycast divides by the denormal, the core takes it as zero | left alone: FPSCR.DN is 1 there, and the SH-4 treats denormals as zero with DN set; the core is right |
+| Metal Slug 6 very slow on the board: while it loads it searches a 135 KB table (5625 entries of 24 bytes) from the start for every 128 bytes of texture it sends, about 4200 misses of the 16 KB operand cache a search, and a miss cost 55 CPU clocks, most of them DDR3's latency | a second-level cache in `aw_bus.sv`: 128 KB, direct-mapped, 32-byte lines, in block RAM; filled by every read of main RAM, kept right by the CPU's own writes, and a line another master writes (cartridge, Maple, G2 DMA) is taken out. A line comes back in 10 system clocks instead of 36; the game's start-up copy ends at field 240 instead of 590 in simulation, and the searches run about twice as fast. Three quarters of the time is then the CPU itself |
+| A garbage picture after the BIOS's backup notice in every game, on the board, with video memory cleared: the BIOS and the games set VO_CONTROL's blank bit (0x005F80E8 bit 3) while they load (Isuka for 170 fields) and the core showed the frame buffer anyway | the bit blanks the picture (`holly_pvr.sv`) |
+| Four seeds missed 81 MHz by 0.1-0.6 ns with the cache in, on a path that was there before: the channel-2 DMA FIFO's head through the TA input mux into the list builder's float-to-8-bit saturation and a multiplier's input register | the float is registered first and saturated a clock later (`aw2d_lb.sv`) |
+| KOF XI, Isuka and Samurai Shodown VI below full speed on the board (build `g`): every taken branch cost the SH-4 two empty clocks, and branches are a fifth of the games' instructions | a branch target table in `int_pipe.sv` (`BPRED`): 256 entries by the fetch address, valid, a strong bit, the address tag and the target, in two memory blocks read without a register (`bp_mlab`, an `altdpram` in MLABs: written as an array Quartus built it from registers, 99% of the FPGA and 8 ns short); a hit steers the next fetch, EX checks the target and a wrong one costs what a taken branch did before. The recordings run at 1.41 (KOF XI) and 1.26 (Metal Slug 6) clocks an instruction with memory answering in a clock. Checked with the recordings of every game, the instruction benches, and `BP_CHAOS`, a simulation switch that writes false entries all the time |
+| Metal Slug 6 stops at its rankings screen on the board (build `g`), idling in its wait loop | open. Not the renderer (Flycast's scenes of that screen play, 300 pictures in the game's own every-field order with every interrupt delivered: `tb_pvr -loop`), not the clock chip, the sound RAM's size or the loader's search. The menu's Memory cache switch (`l2_dis` in `aw_bus.sv`: bypass, and the cache is cleared when it comes back) and the Diagnostics rows for the interrupt controller, the DMAs and the PowerVR2's buffers are in build `h` to tell on the board what it waits for |
+| After the branch table, where the busy code's clocks go (KOF XI and Samurai Shodown VI, memory answering in 10 clocks, a second-level hit): an instruction issues in 64% of them; cache fills and uncached reads 14%, a load used by the next instruction 8%, PR/SR serialisation 5%, the FPU 5%, the fetch side 3% | PR as ID reads it (`pr_id` in `int_pipe.sv`) comes from an older write in MA (a call's link, LDS Rm,PR) or WB; only LDS.L @Rm+,PR still in EX or MA holds the reader. A callee's STS.L PR,@-R15 and a leaf's RTS no longer wait, an epilogue's RTS one clock less: busy code 1.49 -> 1.46 (KOF XI), 1.45 -> 1.43 (Samurai Shodown VI) clocks an instruction. What is left of that class is LDC Rm,SR (interrupts masked around short sequences), three clocks each. The operand cache misses only about 4,000 times in 2 million instructions, and 32 KB or two ways would take a fifth of those at most: not done |
+| Can the SH-4 run on the system's 81 MHz (a tenth faster, and no clock crossing on its bus)? | no: compiled so, the worst path is 1.5 ns short and 3,000 paths are within 0.7 ns of it. They are one chain in HS3's pipeline, the operand cache's tag compare through hit, the load-use hazard, the issue decision and the fetch request into the fetch side's registers; no single register cuts it. The interrupt request, the slowest path of build `h`, is registered between `sh4_periph` and the core (`sh4_cpu.sv`; seen a clock later) |
+| Metal Slug 6 loads for 45 s (to field 2700 in simulation; Flycast's run takes 600 frames): its loader looks for a free entry in two tables (5625 entries of 24 and of 40 bytes) from the start for everything it loads, a walk through 360 KB that neither the 16 KB operand cache nor the 128 KB second-level cache holds | `aw_bus.sv` reads ahead: a read that misses the line after the last one that missed is one DDR3 burst of four lines (a read's time is mostly latency: 48 clocks instead of 36), all four put into the second-level cache; another master's write during the burst leaves them out. `tb_bus` (cache mode: 300,000 transactions with foreign writes) passes |
+| The "busy code" of the three in-game recordings (the row above the last two) was mostly waiting: the games yield to a library thread while they wait for the vertical blank (a loop over 16 handler slots, then a context switch that saves and loads every register, floating point included), and the bench counted only the tight loop as idle. Of KOF XI's 2M instructions 1.73M were that | the bench writes its statistics per address (`tb_trace -pcout`), and `tools/awprof/heavy/reg.py` sorts the addresses into idle and work by how often they ran; recordings are taken from the start of a heavy frame, two frames long so that the second is measured with the caches as the first left them (`-statfrom`). Sushi Bar and Guilty Gear Isuka wait in a loop that reads the timer (TCNT0) 18,000-35,000 times a frame: `workload.md` counted that as work, and their real work fits a field easily |
+| The bench's memory answered every read after a fixed count of clocks | `-sys`: the machine's memory (busmodel.h): posted writes, the second-level cache (its size, ways and place can be set: `-l2`, `-syshit`), DDR3 behind it at 42 CPU clocks to the first longword, the SH-4's own registers in 2 |
+| A heavy frame of KOF XI (frame 6143 of Flycast's run, a fight) is 816,000 instructions of work and took 2.50 clocks an instruction: 2.04M clocks where a field has 1.23M. The instruction cache misses 9,300 times in it and the operand cache 14,000 (the code a frame runs is some 260 KB), and 10,200 of those found nothing in the second-level cache either, each a DDR3 read of about 50 clocks; its code and its data kept pushing each other out of the 128 KB direct-mapped. Samurai Shodown VI's is 1.1M instructions at 2.14 | the second-level cache moved to the CPU's clock and made two ways (`rtl/sh4_l2.sv`: a line found now gives its first longword 2 clocks after the request, 9 before, and 7,300 reads go to DDR3); every miss there brings four lines in one DDR3 burst, not only a miss that follows the last (4,300 reads); the operand cache 32 KB; a dirty line read out for its write-back a word a clock (it took two). In the bench, with the FPU's change below: 2.50 -> 2.03 clocks an instruction for that frame (1.66M clocks), and Samurai Shodown VI's (943,000 instructions with warm caches) 2.04 -> 1.75 (1.65M). With a second-level cache that never missed KOF XI's would be 1.96, and 1.5 is what one field allows: the two games' heaviest frames stay two fields long on this CPU (what is left: 21,000 misses of the SH-4's own caches at 11 clocks each when the line is found, a load's value used by the next instruction, the FPU) |
+| What did not pay, tried in the bench on that frame: a 64 KB instruction cache (9,300 -> 8,100 misses, 1%; and its block RAM would need an output multiplexer in the fetch path), instruction and data lines in separate halves of the second-level cache (worse), keeping code lines in preference (worse), a third way (2%, and 64 more blocks), fetching the lines after a line that was found, behind the CPU's back (1%); eight lines a miss instead of four gives 2% more and is not built. Issuing two instructions a clock: a count over the recordings found 9-11% of the instructions could go as the second of a pair under simple rules (the compilers' code is chains), so about 6% of the time for a second decoder, ALU and forwarding network on the path that already sets the clock | not built |
+| The FPU took 7 clocks for an addition and 5 for a multiplication or a conversion (the steps after the arithmetic were a clock each, to close at 90 MHz alone); Samurai Shodown VI's heavy frame has 33,000 of them | the leading zeros are counted and shifted out in one clock, the empty step before is gone, and the first step works from the operands as they arrive instead of latching them first: 4 and 2 (`sim/sh4/tb_fpu.cpp`: every operation against the reference, 0 differ), 4% of that frame |
+| With the second-level cache on the CPU's side, another master's write to main RAM has to reach it across the clocks | a token in the bridge's answer FIFO, ahead of any answer made after the write (the answers wait in a queue of their own on the system's side while a token goes): what tells the CPU the DMA is done comes after its tokens. `sim/sys/tb_bus.cpp` runs with the cache in (300,000 transactions, 9,000 foreign writes, five clock ratios, and with every token made a sweep of the whole cache); its flushing read is now one the cache cannot answer |
+| The AICA's voice registers (two copies of 64 x 288 bits) took 71 block RAMs: a block for every 16-bit lane | lanes of 32 bits, each an `altsyncram` named outright (`bram_be` LANE 32): 18 blocks. Written as an array with four byte enables, Quartus 17 still made a RAM of every byte, the design then wanted more blocks than the chip has, and the fitter's first run failed at 107% of the logic: synthesis had turned five small memories (the 2D core's texel queue among them) into registers without a word. With the lanes named the build has 499 of 553 blocks; the freed blocks hold the larger operand cache |
+| The bench's model let the CPU's next read through 8 clocks after a miss's own line, but the second-level cache took the three lines read ahead one longword a clock and answered nothing until the last: 24 clocks. With that in the model (`-sysahead 24`) build `j`'s heavy frames are 2.07 clocks an instruction (KOF XI, 1.69M clocks) and 1.77 (Samurai Shodown VI, 1.67M), not 2.03 and 1.75, and eight lines a miss instead of four made them slower | the lines read ahead arrive behind the CPU's back (`sh4_l2.sv`): once the CPU has its line, its reads of main RAM that are found are answered while the rest come in, and they come two longwords at a time (a DDR3 beat as it is: the bridge's answer FIFO carries pairs, the cache's data is in even and odd halves so that a pair is one write), so seven more lines take 28 clocks, and a miss brings eight. A read not found, a write, and anything outside main RAM wait for the last answer; a line being given out keeps the arriving lines out of its set. The model's `-l2back -aheadn 8 0 -sysahead 4` is this: with the changes of the next row 1.87 clocks an instruction (1.52M) and 1.63 (1.54M), 10% and 8% less than `j` |
+| A token (another master's write to main RAM) now waits behind up to 64 answers of a read-ahead, about 100 CPU clocks at worst where it was 10 | unchanged in what it promises: a token is ahead of every answer made after the write, and everything outside main RAM waits at the second-level cache's door while lines arrive, so a register read that tells the CPU the DMA is done is answered after the token is in. An interrupt does not go through the FIFO: its handler would have to read the written memory within those 100 clocks of the interrupt without reading any register first (the handlers read Holly's interrupt registers first). `sim/sys/tb_bus.cpp` now learns of a foreign write the same way, by a read through the bridge, where it waited a fixed 12 clocks |
+| A fill of the SH-4's own caches kept the pipe waiting for all eight longwords though the missed one is answered first, a dirty line was written back before its replacement was asked for, and a store queue's transfer held the pipe for its eight beats and their answer | `sh4_cache.sv`: an instruction fill runs behind the pipe (the line's tag and V are written before the burst, a mask keeps its longwords that are not in yet shut; fetches and data accesses resolve as ever, and one the cache cannot answer meanwhile is kept and resolved again after the fill: `S_REDO`); a write-back's line and a store queue's eight longwords go to a line buffer that a write engine sends while the pipe runs on (the cache's own requests wait for it, so memory sees everything in order, but for the fill the write-back made room for, which goes first); the dirty line is copied out beside its fill (in the fill's order, a clock ahead of the beats). 2.03 -> 1.91 clocks an instruction on KOF XI's frame in the bench's kinder model, 1.75 -> 1.66 on Samurai Shodown VI's |
+| A fill's request left the SH-4's cache two clocks after the miss was seen (the dispatch clock, then the request state), and a line the second-level cache had was answered a clock after its lookup | the request goes out in the dispatch clock (its address is in the captures; `sh4_cache.sv`), and a line found is given straight from the block RAM's output, its first longword in the lookup's clock (`sh4_l2.sv`: the read address moves on as the CPU takes each). 1.87 -> 1.83 clocks an instruction on KOF XI's frame (1.50M), 1.63 -> 1.62 on Samurai Shodown VI's (1.52M); `-syshit 1` in the model |
+| Build `k`'s first synthesis again had 75,000 registers for 37,000: `aw_bus.sv` still declared the second-level cache it had held (off since it moved: `L2_EN` 0), Quartus inferred its 132 blocks before it removed them, and with the new cache's data now four named block RAMs the count it kept while inferring went over the chip's: seven small memories built from registers, silently as before | the old memories are inside `generate if (L2_EN)` |
+| What did not pay this time: an operand fill behind the pipe as well (under 1%: the next data access is mostly a store or another miss, and both wait); sixteen lines a miss (worse than eight); a branch target table of 1024 entries instead of 256 (the empty clocks after branches, 3.7% of KOF XI's frame, stay: they are not the table's size) | not built |
+| How many frames fit a field: Flycast's per-frame busy cycles, scaled by the bench's clocks for the measured frame. KOF XI's busy frames (its fights) are between 660,000 and 870,000 busy cycles, the measured one their 97th percentile. A field had room for 525,000 at build `i`'s speed (6% of the busy frames fit), has 635,000 at `j`'s (11%) and 705,000 at `k`'s (27%); 55% would take the measured frame in 1.38M clocks. Samurai Shodown VI's fights are 920,000 to 1,090,000 against 800,000 (`j`: 12% of its busy frames) and 870,000 (`k`: 16%). A frame that does not fit takes two fields, so the fights still run at half speed most of the time, and every percent moves the limit through KOF XI's frames | `tools/awprof/heavy/dist.py` |
+| Metal Slug 6 to its title: a 6,500-field run of the whole machine (build `i`'s RTL) shows "Now Loading" to field 2,420, the WARNING screen from 2,450 to about 5,900 and the title and its demo from there; Flycast has the same screens at about frames 1,070, 1,100 to 3,000 and on. The game goes on loading under the WARNING screen (Flycast's frames there run to 3.7M busy cycles), which is why it stays up a minute. The game itself is a 30 Hz one: Flycast renders every other frame and each field has 0.7M to 1.0M busy cycles, 1.4M to 2.0M a picture, more than two fields hold at build `k`'s speed (about 0.67M each) | nothing wrong found; the game needs the same CPU speed the fighters do |
+| A faster CPU clock: the build without the HDMI scaler, its CPU clock constrained as for 81 MHz (10% more), misses by 0.8 to 1.0 ns in two fitter seeds, with or without the prediction check moved beside the operand mux (commit 7201ddc). The paths are a flat wall inside `int_pipe`, all of the shape forwarded operand -> an add or a compare in EX -> may EX advance -> may the fetch answer be taken -> the fetch request: after the prediction check, the effective address's adder into `early_d_req_valid` and `idex_allow`; behind those the FPU's rounding from FPSCR | not a setting: it needs EX's advance cut from the fetch request (a registered stage there costs a clock a taken branch). At 73.6 MHz the two changes gave the margin that let build `k` close with the scaler in |
+| The board over SSH (the owner's, from 2026-11-27): `echo "load_core <mra>" > /dev/MiSTer_cmd` starts a game, `echo screenshot > /dev/MiSTer_cmd` writes a field of the scaler's input to `/media/fat/screenshots/<set>/` (it works under direct video too, with the build that has the scaler), and a 16-byte `config/<set>.CFG` (the status bits, little-endian) sets the menu's options at the start, Diagnostics among them: the rows are read back from the screenshots as numbers. A fault is bisected across builds in minutes | `tools/board` |
+| Animal Basket's title with a scrambled sprite, Metal Slug 6's demo with scrambled backgrounds, on the board in builds `j` and `k` and not in `i`; the second-level cache switched off changes nothing | the operand cache of 32 KB (`j`): a test build with 16 KB is clean. Which reliance it is was not looked for (a line still dirty in the cache when a DMA reads memory, or still valid when a DMA has written it): the chip's size is the only one the games were written against. The instruction cache is still 32 KB here against the chip's 8 KB; no fault is known from it |
+| KOF NeoWave's fighters a jumble of sprite pieces in its fights (every build; the backgrounds right): the game writes its fighters' next sprites into video memory right after STARTRENDER (Flycast: 12 KB to 600 KB a frame), and the core draws that picture from the next vertical blank on, over one or two fields, reading textures as it goes; the chip has drawn it within milliseconds, Flycast at once | `vram_snap.sv`: the renderer reads textures from a second copy of video memory, brought up to date (the 256-byte blocks written since) when a picture is handed over and not during a drawing. On the board build `k`'s fighters are scrambled in nearly every fight frame, with the copy they are clean |
+| Sushi Bar's first logo fading out in bands of two palettes | the palette a picture is drawn with is the CPU's of the moment the picture is handed over (`holly_pvr.sv`: the CPU writes its own copy, 1024 entries copied to the tile core's with the textures' copy) |
+| An operand fill took eight beats from the second-level cache, and a dirty line's copy beside it eight clocks | two longwords a beat where the second-level cache has the line (`IBus_1`'s `req_pairs`, `rsp_two`, `rsp_rdata2`): four beats; the operand cache's data in two memories (even and odd longwords), the copy a pair a clock. 2% on the heavy frames (KOF XI 1.529M -> 1.495M clocks, Samurai Shodown VI 1.549M -> 1.521M), what the 16 KB cache cost |
+| What is on a board cannot be seen in a simulation that takes five hours to reach it | a debug build (`AW_DBGLOG`, `rtl/dbg_log.sv`) writes every register access of the CPU, and at each vertical blank the CPU side's counters (clocks, instructions retired, second-level hits and misses), into a ring in DDR3 that the board's Linux reads through `/dev/mem`; main RAM, video memory and sound RAM are read the same way. Quartus 17 does not take `~N'(1)` (a syntax error; Verilator does), and a build script that copies the last `.rbf` after a failed compile hands out the build before: the first two "debug builds" on the board were not debug builds |
+| The sound chip lost sample ticks in the heavy games: every wave read of a voice was a DDR3 round trip, a pass of fifty voices outlasted a sample and the tick that came meanwhile was dropped (the owner heard slow, dull sound; the debug build counted it: The Rumble Fish's fights 54-82% of the ticks, Knights of Valour 65-78%, Dolphin Blue 83-90%) | `aica_top.sv`: the voices' wave reads go through a cache of 256 DDR3 words, emptied word by word by any write to sound RAM; `aica_voices.sv`: a tick during a pass is owed (three at most) and made up after it. 100% in all of them, Isuka's fight demo too |
+| The Rumble Fish 2 stops drawing after its title, the sound going on: the debug build counts 4,133 exceptions a field, EXPEVT 0x180 (illegal instruction) at 8C21CDF6, `FMOV.S @(R0,R9),DR10` with FPSCR.SZ = 1, which `int_pipe.sv` decodes as illegal ("the pair forms with @(R0,Rm) are not done yet"); the game's handler returns to it, and it never gets past | `int_pipe.sv`: the @(R0,Rm) pair forms split into two micro-ops like the other pair forms; the second half's address is the AGU's R0 + Rm with bit 2 set after the adder (the pair is 8-byte aligned). The trace bench's recordings still match; on the board the game runs its demo fight and attract loop |
+| What limits KOF XI's fights on the board, at 90 MHz (the debug build, 32 PC samples a field): a field whose frame keeps the CPU busy to its end is followed by a field without a picture (every dropped picture in three stretches of the attract loop, 260 of them), and a frame that ends sooner is shown at the next vertical blank; the render-done interrupt is not waited for (the PCs between STARTRENDER and it are spread over the game's code). In the heavy stretches the dropped fields are busy to their end too: the game is CPU-bound there, at 865,000 instructions a field (1.74 clocks each) and 15,000 to 16,000 lines a field from the second-level cache, half of them instruction fills, as the bench has it. The picture rate in fights went from 56-72% of the fields at 90 MHz to 72-79% at 101 | the CPU's throughput, all of it: about 40% more for every fight frame to fit |
+| Two instructions a clock, as the SH-4 issues them (the hardware manual's table 8.2: groups MT, EX, BR, LS, FE, CO; two consecutive instructions pair unless both are EX, both BR, both LS, both FE or either CO, and the second does not read what the first writes) | `tools/awprof/heavy/pair2.py`: the issue clocks would be 0.86 of what they are in KOF XI's and Samurai Shodown VI's heavy frames, 0.91 in KOF NeoWave's; with issue 54% of the clocks that is 7 to 8% fewer clocks. Half the instructions are loads and stores (LS), which never pair with each other |
+| A second lane as it fits this pipe (a design study of `int_pipe.sv`): lane B runs simple integer ops beside a first that is not CO or a branch, its result going out on the spare write lane (so not when the first updates an address register), its operands from a register copy in MLAB; the second instruction is the fetched longword's other half, so pairs start at a 4-aligned address unless a 4-halfword instruction queue replaces IF/ID; a swap lets a load or store (without address update) be the second | `tools/awprof/heavy/pair4.py` on KOF XI's and Samurai Shodown VI's heavy frames: issue clocks x0.966 and x0.963 for aligned pairs into lane B, x0.94-0.95 with swaps, x0.93 with any alignment, x0.90-0.91 with both: 2% to 5% of all clocks, for some 1,100 to 1,600 lines in the pipe's most delicate logic and 1,000-1,300 ALMs at 86% full. Not built: the CPU's clock on the boards is worth more (the next rows) |
+| Metal Slug 6's gameplay demo on the board: a picture every 4 to 5 fields at best and, in the heavier scenes, one every few seconds, the CPU in the game's code all the time. Measured on the board (a debug build's counters, `tools/board`): 645,000 instructions a field at 1.90 clocks each there, as the bench has it (1.77 on Flycast's trace of the demo), the second-level cache as expected (12,900 lines found a field, 1,220 read from DDR3). The game's other screens run at their 30 or 60 pictures a second with time to spare (916,000 instructions a field at 1.34 clocks where it idles). Flycast's work for a 30 Hz frame of the demo is 0.85M to 1.07M instructions in most stretches and 1.36M (median) to 1.62M in the heaviest (its frames 3000 to 3300); two fields hold 1.29M here. A frame that takes three fields is shown after four, the game then makes up the lost time with more logic steps a picture, and stays there. Two readings of mine were wrong on the way: that the burst must fit one field, and (tried on the board with fields 1.5 times as long, which made it worse) that slower fields would help | CPU speed alone: 1.5 clocks an instruction on this code for the heaviest stretch, 1.9 now. Nothing else is wrong with the game |
+| Metal Slug 6 shows a new picture only every few seconds (every build so far), and at 101 MHz and above the picture stops for minutes (the WARNING screen, the demo) while the game, its sound and its STARTRENDERs go on. The debug build's log at 115.7 MHz: a STARTRENDER every field, render done every field, the frame buffer unchanged for minutes, the texture copy never brought up to date. The game builds a picture a field before it renders it, in two TA regions: LIST_INIT A, its lists; LIST_INIT B, its lists; STARTRENDER A, then LIST_INIT A again for the picture after, and so on (the same order in the slow runs, where it is just rarer that the game keeps up). The renderer had one list builder and three buffers: a LIST_INIT threw away the picture still being built, so the STARTRENDER two fields on found its region's buffer unfinished and drew nothing, render done coming all the same. The faster the CPU, the more often the game is a field ahead, the fewer pictures shown. The earlier rows' readings (CPU speed alone) were wrong. Which games do it (`tools/board/awta.py` on two register-log captures a game, 40 s and 90 s into the attract loop, 18 games on the board at 115.7 MHz): Metal Slug 6 (166 of 168 STARTRENDERs; 69 of 70 at 73.6 MHz the day before), KOF XI in some stretches (300 of 307 in one capture at 101 MHz, 0 to 17% in its fights at 90 MHz, none in this tour's two); none of the others (Samurai Shodown VI, NeoGeo Battle Coliseum, KOF NeoWave, Fist of the North Star, both Guilty Gears, both Rumble Fishes, Demolish Fist, Dolphin Blue, Knights of Valour, Animal Basket, Sushi Bar, Salaryman Kintaro, WaiWai Drive, Victory Furlong) in the scenes seen | `holly_pvr.sv`: a LIST_INIT while a picture is being built finishes that picture's lists first and keeps them (its buffer stays keyed to its region, ready for its STARTRENDER); four list buffers (the shown one, the one waiting to be shown, a finished one waiting for its STARTRENDER, the one being built; 4 MB each in DDR3); a new picture's buffer is one not shown, not waiting, and if possible holding no finished picture of another region. Render done's delay goes by the rendered buffer's words. `tb_pvr -ahead n` plays this order: 0 fields drawn for 40 pictures before, one field each after |
+| What limits the owner's slow scenes at 115.7 MHz (build `p`'s debug build, `tools/board/awslow.py`: per field the CPU's instructions and clocks, of its 32 PC samples those outside the game's idle loop, the STARTRENDERs, the renderer's drawing clocks; captures of each attract loop, 24 of 8 s): Guilty Gear Isuka's demo fight a picture on 52-63% of the fields, the CPU busy to the end of the field before each picture (838,000 instructions at 2.30 clocks, 11,600 lines from the second-level cache and 7,800 from DDR3 a busy field, the hot code the C library's memmove copying backwards a longword at a time); Samurai Shodown VI's half-rate stretches the same, a frame slightly over a field (1.03M instructions at 1.88, 13,500 lines found, 1,400 from DDR3); Guilty Gear X 1.5's demo 63-77% (1.15M at 1.68, 23,500 found, 2,900 from DDR3); KOF XI 85-100%, its "next stage" screen 65% while it loads the stage (31,000 operand fills a field, nearly all found). In all of these no drawing ran past a field: the renderer is not what limits them. The Rumble Fish's and Dolphin Blue's 3D parts: a picture on 20-45% of the fields, each drawing 1.75 to 1.9M system clocks (1.4 fields; the list builder dropping 50-60 entries a picture for full tiles) and the CPU busy throughout at 3.5 clocks an instruction: both | for the fighters the CPU's throughput, memory first where it dominates (next row); the 3D scenes need the renderer's 3D side as well |
+| A backward copy misses the second-level cache on every line: a miss reads the line and the seven above it, the copy's next line is the one below, and it waits for those seven first (Isuka's memmove: 7,800 DDR3 reads a busy field) | `sh4_l2.sv` reads down: a line read that misses just below the first line of one of the last two fills read ahead fetches the eight lines ending at it (the first line's set's tags read first), behind the CPU's back, and answers the CPU's line from the cache when they are in; the bridge has an address of its own for it. `tb_bus` gained a walk down main RAM a line at a time in its cache mode: 1,000,000 transactions at four CPU clocks (73.6 to 135 MHz) pass, about 4,000 fills reading down in 300,000 (a first version failed 39 checks: a look again after a fill read down spoiled by another master's write went out with that fill's address). On the board (debug build, Isuka's demo fight): DDR3 reads in a busy field 7,800 -> 3,400, 2.30 -> 1.80 clocks an instruction, 838,000 -> 1,080,000 instructions a busy field; a picture on 73-91% of the fields in two of the demo's stretches (59-75% before) |
+| Reading on (tried, left out): fetching the next eight lines of a stream behind the CPU's back when it reads the middle line of the last eight. GGX 1.5's busy fields read 2,900 lines from DDR3 against 23,500 found, a wait every eighth line of a forward walk | the first version passed `tb_bus` (1,000,000 transactions) and hung the CPU on the board: the debug build's new record of the cache's state (instrumentation, not kept) showed it idle with eight lines owed and none coming, the CPU waiting with a write-back. A read-on starts from S_IDLE, and the bridge's write flag is the CPU's last transaction's: after a write-back it went out as an eight-line write and the bus waited for its beats. Fixed (`r_write` cleared), it runs, and halves GGX 1.5's DDR3 reads in a busy field (2,877 -> 1,370), but the fields do as many instructions at the same 1.68 clocks each as before: the eight lines read ahead already overlap most of that wait. Not kept (`work/l2readon/readon_fixed.patch`). `tb_bus` now stops on any eight-line write the cache asks for, and leaves longer gaps between requests now and then; it never made that case itself |
+
+With the fixes KOF XI keeps drawing: 21 pictures by field 340, each frame's five list ends in order, and its WARNING
+screen from field 375 on, never late, for 605 fields (Flycast's run shows it for about 600 frames). At field 980 the
+attract mode begins: "© SNK PLAYMORE" and "CREDIT(S) 1", the coin the bench pressed at field 700 counted.
+
+Metal Slug 6 (`mkgame.py` image) clears its start-up memory until field 590, draws its first picture at field 615
+and is still loading (textures by CH2, the sound driver into the AICA, the ARM running) at field 900, where the run
+ended; Flycast's run also loads for about 500 frames after that first picture.
+
+Also seen: each game's start-up code (Sega's C start-up) turns the caches off (CCR 0) and clears its BSS a longword at
+a time: 2.3 MB takes about 1.8 s (KOF XI) and Metal Slug 6's 11.2 MB about 9.4 s, before anything is drawn, about
+235 CPU clocks a longword. With the caches off every instruction is fetched from DDR3 too, so a turn of the loop is
+five round trips across the clock crossing (three fetches, the store, the load of the end address), each about 47
+CPU clocks.
+
+The CPU's writes are now posted (`cpu_bridge.sv`): a write is answered on the CPU's side when it enters the request
+FIFO and the system's answer is dropped when it comes, in order; at most eight are outstanding, so the answer FIFO (32)
+never holds more than 16. That saves the CPU a round trip on every register, TA and sound write, but little in the
+start-up loop, where the store's round trip is one of five: KOF XI leaves it at the same field. What would help there
+is fetching a whole line for uncached instructions.
+
+The bench's tools for this: `-logregs` (every register access with the PC), `-logta` (the TA's input word by word,
+list starts, end-of-list events, through the simulation-only `dbg_ta` port), `-dumpram`, `-dumpvram`
+(`sim/sys/vram2png.py` shows video memory as pictures), `-ppm`/`-every` (the frame buffer).
+
+## Main RAM in SDRAM, tried (2026-11-28)
+
+The trace bench's memory model (`-sys`, its DDR3 at 60 CPU clocks to a line's first longword) said a line read in 18-35
+CPU clocks would make the fighters' busy code 5-11% faster, so main RAM was put in the SDRAM module as a build option,
+`AW_MAIN_SDRAM` (off by default):
+
+- `rtl/sdram_main.sv`: 16 MB on the system's clock (81 MHz), CAS latency 2, bursts of four halfwords back to back (a
+  64-bit beat each), rows kept open, five ports in the order the CPU's bus, CH2, the cartridge, the G2 DMA, Maple; a
+  lone line read's first beat 10 clocks after it is taken (DDR3: about 25). The CPU's line reads start at the beat
+  asked for and wrap (`aw_bus.sv` SDW); a second-level miss reads one line ahead instead of seven (`AL`).
+- `aw_sys.sv` sends those masters' main-RAM requests there by address, the rest to DDR3; the second-level cache's
+  tokens come from the DMA engines' write beats there; a reset ends a write burst under way and waits for quiet.
+- Checked: `tb_sdram` (three ports against a reference, the chip model `sim/common/sdram_model.h` checking every
+  command's timing, the refresh rate, the data pins and the read masks), `tb_bus` in all its modes, `tb_aw` (KOF XI
+  from the BIOS for 400 fields, the same pictures as with DDR3, no timing error). On the board it ran first time: the
+  games' attract loops right, Metal Slug 6 played.
+
+Measured on the board, it is slower:
+
+| | DDR3 | SDRAM |
+|---|---|---|
+| Metal Slug 6: start to its WARNING screen (101 MHz) | 43.3 s | 49.8 s |
+| Isuka's attract loop, fields with the CPU busy throughout (101 MHz, debug builds): instructions a field | 1,238,936 (1.39 clocks each) | 985,358 (1.79) |
+| Guilty Gear X 1.5, the same | 1,232,180 (1.39) | 1,145,478 (1.52) |
+| fields with a new picture, Isuka / GGX | 95% / 87% | 89% / 84% |
+
+The model was wrong about DDR3: with the second-level cache and its eight lines read ahead, the busy code runs at 1.39
+clocks an instruction on the board, about what the trace bench gives with memory answering the clock after. DDR3's
+latency is mostly hidden; what the games need of main RAM is bandwidth (Isuka's backward copies, Metal Slug 6's table
+walks), and the SDRAM's 16-bit bus at 81 MHz has about a third of DDR3's. The option stays in the sources, off.
+
+Also seen: the two debug builds (their CPU 0.1 and 1.0 ns short of 73.6 MHz in timing analysis) stopped drawing at
+115.7 MHz after a while (the SDRAM one at once); at 101 MHz both ran. A build whose CPU misses timing by more than the
+releases do is not a measure of what 115.7 MHz does.

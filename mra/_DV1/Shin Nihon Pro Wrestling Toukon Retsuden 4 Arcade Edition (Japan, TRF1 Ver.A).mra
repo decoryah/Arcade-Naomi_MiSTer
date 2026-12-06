@@ -1,0 +1,56 @@
+<misterromdescription>
+  <name>Shin Nihon Pro Wrestling Toukon Retsuden 4 Arcade Edition (Japan, TRF1 Ver.A)</name>
+  <setname>toukon4</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Submission,Throw,Strike,Special,Change Target,-,Start,Coin,Test,Service" default="Y,X,R,B,A,-,Start,Select,-,-" count="5"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (toukon4.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21576h.ic27" crc="d4895685"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x24400000">
+    <part name="trf1vera.2f" crc="862e673d"/>
+    <part name="trf1vera.2d" crc="59a935c9"/>
+    <part name="trf1ma1.4n" crc="b1b3ab96"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x26400000">
+    <part name="trf1ma2.4m" crc="a27d3dda"/>
+    <part name="trf1ma3.4l" crc="345ec434"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x28400000">
+    <part name="trf1ma4.4k" crc="fc47a104"/>
+    <part name="trf1ma5.4j" crc="e1bb077d"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x2A400000">
+    <part name="trf1ma6.4h" crc="abae4d06"/>
+    <part name="trf1ma7.4f" crc="19d0092a"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x2C400000">
+    <part name="trf1ma8.4e" crc="6fbf34ab"/>
+    <part name="trf1ma9.4d" crc="2fa36c5d"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x2E400000">
+    <part name="trf1ma10.4c" crc="bc866a37"/>
+    <part name="trf1ma11.4b" crc="68d11482"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x30400000">
+    <part name="trf1ma12.6p" crc="a7c3bd3c"/>
+    <part name="trf1ma13.6n" crc="e52d41fe"/>
+  </rom>
+  <rom index="2" zip="toukon4.zip" md5="none" address="0x32400000">
+    <part name="trf1ma14.6m" crc="87cb31a0"/>
+    <part name="trf1ma15.6l" crc="42d318c5"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|toukon4.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 10 01 29 2E 05 74 6F 75 6B 6F 6E 34 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>98 DA 10 42 42 51 31 09 10 00 01 01 01 00 11 11 11 11 98 DA 10 42 42 51 31 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

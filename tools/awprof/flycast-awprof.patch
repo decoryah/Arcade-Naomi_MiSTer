@@ -1,0 +1,771 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fee2357..5a1c06a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1572,3 +1572,9 @@ if(${CMAKE_GENERATOR} MATCHES "^Xcode.*|^Visual Studio.*")
+ 	file(GLOB_RECURSE SRC_FILES *.h *.cpp *.c *.cc *.mm)
+ 	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SRC_FILES})
+ endif()
++
++option(AWPROF "Atomiswave workload profiler (headless libretro)" OFF)
++if(AWPROF)
++	target_compile_definitions(${PROJECT_NAME} PRIVATE AWPROF NO_REND)
++	target_sources(${PROJECT_NAME} PRIVATE core/awprof/awprof.cpp core/awprof/awprof.h)
++endif()
+diff --git a/core/hw/aica/aica_if.cpp b/core/hw/aica/aica_if.cpp
+index 92bfa83..049615a 100644
+--- a/core/hw/aica/aica_if.cpp
++++ b/core/hw/aica/aica_if.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	aica interface
+ 		Handles RTC, Display mode reg && arm reset reg !
+@@ -9,6 +10,7 @@
+ #include "hw/holly/sb.h"
+ #include "hw/holly/holly_intc.h"
+ #include "hw/sh4/sh4_mem.h"
++#include "awprof/awprof.h"
+ #include "hw/sh4/sh4_sched.h"
+ #include "profiler/dc_profiler.h"
+ #include "hw/sh4/dyna/blockmanager.h"
+@@ -293,6 +295,9 @@ void Write_DmaStart(u32 addr, u32 data)
+ 	u32 src = sourceReg;
+ 	u32 dst = destReg;
+ 	u32 len = lenReg & 0x7FFFFFFF;
++#ifdef AWPROF
++	awprof::onG2Dma(len);
++#endif
+ 
+ 	// STAR
+ 	if (!check_STAR(src))
+diff --git a/core/hw/aica/aica_mem.cpp b/core/hw/aica/aica_mem.cpp
+index 0f25ab9..c807741 100644
+--- a/core/hw/aica/aica_mem.cpp
++++ b/core/hw/aica/aica_mem.cpp
+@@ -1,4 +1,6 @@
++// awprof-patched
+ #include "aica_mem.h"
++#include "awprof/awprof.h"
+ #include "aica.h"
+ #include "aica_if.h"
+ #include "dsp.h"
+@@ -101,6 +103,10 @@ template<typename T>
+ void writeRegInternal(u32 addr, T data)
+ {
+ 	constexpr size_t sz = sizeof(T);
++#ifdef AWPROF
++	if (awprof::aicaTracing)
++		awprof::onAicaRegWrite(addr & 0x7FFF, (u32)sz, (u32)data);
++#endif
+ 	addr &= 0x7FFF;
+ 
+ 	if (addr < 0x2000)
+diff --git a/core/hw/aica/sgc_if.cpp b/core/hw/aica/sgc_if.cpp
+index f206767..85859ac 100755
+--- a/core/hw/aica/sgc_if.cpp
++++ b/core/hw/aica/sgc_if.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	This file is part of reicast.
+ 
+@@ -23,10 +24,14 @@
+ #include "aica_if.h"
+ #include "aica_mem.h"
+ #include "dsp.h"
++#ifdef AWPROF
++#include "hw/arm7/arm7.h"
++#endif
+ #include "audio/audiostream.h"
+ #include "hw/gdrom/gdrom_if.h"
+ #include "cfg/option.h"
+ #include "serialize.h"
++#include "awprof/awprof.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -1549,14 +1554,70 @@ constexpr int CDDA_SIZE = 2352 / 2;
+ static s16 cdda_sector[CDDA_SIZE];
+ static u32 cdda_index = CDDA_SIZE;
+ 
++#ifdef AWPROF
++static void awprofAicaSample()
++{
++	if (!awprof::enabled)
++		return;
++	static awprof::AicaSample s;
++	static u32 dspAge;
++	s.active = s.lpf = s.plfo = s.alfo = s.dspSend = s.rateMax = s.adpcmRate = s.waveRate = 0;
++	s.fmt[0] = s.fmt[1] = s.fmt[2] = s.fmt[3] = 0;
++	for (const ChannelEx& ch : ChannelEx::Chans)
++	{
++		if (!ch.enabled)
++			continue;
++		const ChannelCommonData *c = ch.ccd;
++		s.active++;
++		s.fmt[c->PCMS]++;
++		s.lpf += c->LPOFF == 0;
++		s.plfo += c->PLFOS != 0;
++		s.alfo += c->ALFOS != 0;
++		s.dspSend += c->IMXL != 0;
++		s.rateMax = std::max(s.rateMax, ch.update_rate);
++		s.waveRate += ch.update_rate;
++		if (c->PCMS >= 2)
++			s.adpcmRate += ch.update_rate;
++	}
++	if ((dspAge++ & 511) == 0)
++	{
++		s.dspSteps = s.dspLast = s.dspMrd = s.dspMwt = 0;
++		for (u32 i = 0; i < 128; i++)
++		{
++			const u32 *p = DSPData->MPRO + i * 4;
++			if ((p[0] | p[1] | p[2] | p[3]) == 0)
++				continue;
++			s.dspSteps++;
++			s.dspLast = i + 1;
++			s.dspMwt += (p[2] & 0x4000) != 0;
++			s.dspMrd += (p[2] & 0x2000) != 0;
++		}
++	}
++	s.armOn = aica::arm::Arm7Enabled;
++	awprof::onAicaSample(s);
++}
++
++#endif
+ void AICA_Sample()
+ {
++#ifdef AWPROF
++	awprofAicaSample();
++#endif
+ 	SampleType mixl,mixr;
+ 	mixl = 0;
+ 	mixr = 0;
+ 	memset(dsp::state.MIXS, 0, sizeof(dsp::state.MIXS));
+ 
+ 	ChannelEx::StepAll(mixl,mixr);
++#ifdef AWPROF
++	if (awprof::aicaTracing)
++	{
++		u32 v[18] = { (u32)mixl, (u32)mixr };
++		for (int i = 0; i < 16; i++)
++			v[2 + i] = (u32)dsp::state.MIXS[i];
++		awprof::onAicaRecord('V', v, 18);
++	}
++#endif
+ 	
+ 	//OK , generated all Channels  , now DSP/ect + final mix ;p
+ 	//CDDA EXTS input
+diff --git a/core/hw/arm7/arm-new.h b/core/hw/arm7/arm-new.h
+index b0b427f..21909de 100644
+--- a/core/hw/arm7/arm-new.h
++++ b/core/hw/arm7/arm-new.h
+@@ -1,3 +1,4 @@
++// awprof-patched
+ // -*- C++ -*-
+ // VisualBoyAdvance - Nintendo Gameboy/GameboyAdvance (TM) emulator.
+ // Copyright (C) 1999-2003 Forgotten
+@@ -1315,6 +1316,10 @@
+ 	#ifndef NO_OPCODE_READ
+ 	  u32 opcode = CPUReadMemoryQuick(armNextPC);
+ 	  armNextPC += 4;
++	#ifdef AWPROF
++	  if (awprof::enabled)
++		awprof::onArmOp(armNextPC - 4, opcode, armMode);
++	#endif
+ 	#endif
+ #endif
+ 
+diff --git a/core/hw/arm7/arm7.cpp b/core/hw/arm7/arm7.cpp
+index 72e3990..3b2e5c3 100644
+--- a/core/hw/arm7/arm7.cpp
++++ b/core/hw/arm7/arm7.cpp
+@@ -1,6 +1,8 @@
++// awprof-patched
+ #include "arm7.h"
+ #include "arm_mem.h"
+ #include "arm7_rec.h"
++#include "awprof/awprof.h"
+ 
+ namespace aica::arm
+ {
+diff --git a/core/hw/arm7/arm_mem.h b/core/hw/arm7/arm_mem.h
+index 366b9b8..dd2c753 100644
+--- a/core/hw/arm7/arm_mem.h
++++ b/core/hw/arm7/arm_mem.h
+@@ -1,6 +1,8 @@
++// awprof-patched
+ #pragma once
+ #include "types.h"
+ #include "hw/aica/aica_if.h"
++#include "awprof/awprof.h"
+ 
+ namespace aica::arm
+ {
+@@ -9,7 +11,7 @@ template <typename T> T readReg(u32 addr);
+ template <typename T> void writeReg(u32 addr, T data);
+ 
+ template<typename T>
+-static inline T DYNACALL readMem(u32 addr)
++static inline T DYNACALL readMemRaw(u32 addr)
+ {
+ 	addr &= 0x00FFFFFF;
+ 	if (addr < 0x800000)
+@@ -30,9 +32,26 @@ static inline T DYNACALL readMem(u32 addr)
+ 	}
+ }
+ 
++template<typename T>
++static inline T DYNACALL readMem(u32 addr)
++{
++	T v = readMemRaw<T>(addr);
++#ifdef AWPROF
++	if (awprof::armTracing)
++		awprof::onArmMem(addr & 0x00FFFFFF, sizeof(T), v, false);
++#endif
++	return v;
++}
++
+ template<typename T>
+ static inline void DYNACALL writeMem(u32 addr, T data)
+ {
++#ifdef AWPROF
++	if (awprof::armTracing)
++		awprof::onArmMem(addr & 0x00FFFFFF, sizeof(T), data, true);
++	if (awprof::aicaTracing && (addr & 0x00FFFFFF) < 0x800000)
++		awprof::onAicaRam(addr & 0x00FFFFFF, sizeof(T), data);
++#endif
+ 	addr &= 0x00FFFFFF;
+ 	if (addr < 0x800000)
+ 	{
+diff --git a/core/hw/holly/holly_intc.cpp b/core/hw/holly/holly_intc.cpp
+index a6d5946..766ec62 100644
+--- a/core/hw/holly/holly_intc.cpp
++++ b/core/hw/holly/holly_intc.cpp
+@@ -1,6 +1,8 @@
++// awprof-patched
+ #include "holly_intc.h"
+ #include "sb.h"
+ #include "hw/sh4/sh4_interrupts.h"
++#include "awprof/awprof.h"
+ 
+ /*
+ 	ASIC Interrupt controller
+@@ -40,6 +42,9 @@ static void asic_RL2Pending()
+ 
+ void asic_RaiseInterrupt(HollyInterruptID inter)
+ {
++#ifdef AWPROF
++	awprof::onEvent(0x20000 | inter);
++#endif
+ 	u8 type = inter >> 8;
+ 	u32 mask = 1 << (u8)inter;
+ 	switch(type)
+@@ -61,6 +66,9 @@ void asic_RaiseInterrupt(HollyInterruptID inter)
+ 
+ void asic_RaiseInterruptBothCLX(HollyInterruptID inter)
+ {
++#ifdef AWPROF
++	awprof::onEvent(0x20000 | inter);
++#endif
+ 	u8 type = inter >> 8;
+ 	u32 mask = 1 << (u8)inter;
+ 	switch(type)
+diff --git a/core/hw/maple/maple_if.cpp b/core/hw/maple/maple_if.cpp
+index 0cade32..d091a38 100644
+--- a/core/hw/maple/maple_if.cpp
++++ b/core/hw/maple/maple_if.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ #include "maple_if.h"
+ #include "maple_cfg.h"
+ #include "maple_helper.h"
+@@ -5,6 +6,7 @@
+ #include "hw/holly/sb.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "hw/sh4/sh4_sched.h"
++#include "awprof/awprof.h"
+ #include "network/ggpo.h"
+ #include "hw/naomi/card_reader.h"
+ 
+@@ -326,6 +328,9 @@ static int maple_schd(int tag, int cycles, int jitter, void *arg)
+ 			size_t size = pair.second.size() * sizeof(u32);
+ 			u32 *p = (u32 *)GetMemPtr(pair.first, size);
+ 			memcpy(p, pair.second.data(), size);
++#ifdef AWPROF
++			awprof::onRamBlock(pair.first, (u32)size);
++#endif
+ 		}
+ 		SB_MDST = 0;
+ 		asic_RaiseInterrupt(holly_MAPLE_DMA);
+diff --git a/core/hw/naomi/awcartridge.cpp b/core/hw/naomi/awcartridge.cpp
+index 2376ad7..dfd2d4d 100644
+--- a/core/hw/naomi/awcartridge.cpp
++++ b/core/hw/naomi/awcartridge.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+  * awcartridge.cpp
+  *
+@@ -161,6 +162,7 @@ ROM board internal layouts:
+ 
+ */
+ #include "awcartridge.h"
++#include "awprof/awprof.h"
+ #include "awave_regs.h"
+ #include "serialize.h"
+ 
+@@ -174,6 +176,9 @@ u32 AWCartridge::ReadMem(u32 address, u32 size)
+ 	{
+ 	case AW_PIO_DATA_addr:
+ 		{
++#ifdef AWPROF
++			awprof::onCartPio(2);
++#endif
+ 			u32 roffset = epr_offset & 0x3ffffff;
+ 			if (roffset >= (mpr_offset / 2))
+ 				roffset += mpr_bank * 0x4000000;
+diff --git a/core/hw/naomi/naomi.cpp b/core/hw/naomi/naomi.cpp
+index 45005d7..5f7ca95 100644
+--- a/core/hw/naomi/naomi.cpp
++++ b/core/hw/naomi/naomi.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	This file is part of Flycast.
+ 
+@@ -34,6 +35,7 @@
+ #include "hw/flashrom/x76f100.h"
+ #include "midiffb.h"
+ #include "atomiswave.h"
++#include "awprof/awprof.h"
+ #include "oslib/i18n.h"
+ 
+ #include <memory>
+@@ -132,6 +134,9 @@ static int naomiDmaSched(int tag, int sch_cycl, int jitter, void *arg)
+ 			break;
+ 		}
+ 		WriteMemBlock_nommu_ptr(start, (u32*)ptr, block_len);
++#ifdef AWPROF
++		awprof::onCartDma(block_len);
++#endif
+ 		CurrentCartridge->AdvancePtr(block_len);
+ 		len -= block_len;
+ 		start += block_len;
+diff --git a/core/hw/naomi/naomi_cart.cpp b/core/hw/naomi/naomi_cart.cpp
+index 85fda83..7544be9 100644
+--- a/core/hw/naomi/naomi_cart.cpp
++++ b/core/hw/naomi/naomi_cart.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	This file is part of reicast.
+ 
+@@ -830,8 +831,40 @@ int naomi_cart_GetPlatform(const char *path)
+ 	}
+ }
+ 
++#ifdef AWPROF
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++static u8 *awprofRomMap;
++static size_t awprofRomMapSize;
++
++static u8 *awprofMapRom(u32 size)
++{
++	const char *path = getenv("AWPROF_ROM_FILE");
++	if (path == nullptr || size < 16 * 1024 * 1024 || awprofRomMap != nullptr)
++		return nullptr;
++	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
++	if (fd < 0)
++		return nullptr;
++	void *p = ftruncate(fd, size) == 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
++	close(fd);
++	if (p == MAP_FAILED)
++	{
++		fprintf(stderr, "awprof: cannot map %s, cartridge stays in memory\n", path);
++		return nullptr;
++	}
++	awprofRomMap = (u8 *)p;
++	awprofRomMapSize = size;
++	return awprofRomMap;
++}
++
++#endif
+ Cartridge::Cartridge(u32 size)
+ {
++#ifdef AWPROF
++	RomPtr = awprofMapRom(size);
++	if (RomPtr == nullptr)
++#endif
+ 	RomPtr = (u8 *)malloc(size);
+ 	if (RomPtr == nullptr)
+ 		throw NaomiCartException(Ts("Memory allocation failed"));
+@@ -842,6 +875,14 @@ Cartridge::Cartridge(u32 size)
+ 
+ Cartridge::~Cartridge()
+ {
++#ifdef AWPROF
++	if (RomPtr != NULL && RomPtr == awprofRomMap)
++	{
++		munmap(awprofRomMap, awprofRomMapSize);
++		awprofRomMap = nullptr;
++		RomPtr = NULL;
++	}
++#endif
+ 	if (RomPtr != NULL)
+ 		free(RomPtr);
+ }
+diff --git a/core/hw/pvr/Renderer_if.cpp b/core/hw/pvr/Renderer_if.cpp
+index 3d4c0a4..e7ecacc 100644
+--- a/core/hw/pvr/Renderer_if.cpp
++++ b/core/hw/pvr/Renderer_if.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ #include "Renderer_if.h"
+ #include "spg.h"
+ #include "rend/texconv.h"
+@@ -11,6 +12,7 @@
+ #include "hw/sh4/sh4_sched.h"
+ #include "profiler/fc_profiler.h"
+ #include "network/ggpo.h"
++#include "awprof/awprof.h"
+ 
+ #include <mutex>
+ #include <deque>
+@@ -610,6 +612,9 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
+ 
+ void rend_vblank()
+ {
++#ifdef AWPROF
++	awprof::onVblank();
++#endif
+ 	if (config::EmulateFramebuffer
+ 			|| (!render_called && fb_dirty && FB_R_CTRL.fb_enable))
+ 	{
+diff --git a/core/hw/pvr/ta_vtx.cpp b/core/hw/pvr/ta_vtx.cpp
+index 22fca39..1b66066 100644
+--- a/core/hw/pvr/ta_vtx.cpp
++++ b/core/hw/pvr/ta_vtx.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ 
+ /*
+ 	TA-VTX handling
+@@ -9,6 +10,7 @@
+ #include "pvr_mem.h"
+ #include "Renderer_if.h"
+ #include "cfg/option.h"
++#include "awprof/awprof.h"
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -1168,6 +1170,9 @@ static void getRegionSettings(int passNumber, RenderPass& pass);
+ 
+ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
+ {
++#ifdef AWPROF
++	awprof::onRenderPass(pass, previousPass, ctx);
++#endif
+ 	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
+ 			|| config::RendererType == RenderType::DirectX11_OIT
+ 			|| config::RendererType == RenderType::Vulkan_OIT;
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index b6660e4..4b8277c 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	Highly inefficient and boring interpreter. Nothing special here
+ */
+@@ -13,6 +14,7 @@
+ #include "../sh4_cache.h"
+ #include "debug/gdb_server.h"
+ #include "../sh4_cycles.h"
++#include "awprof/awprof.h"
+ 
+ Sh4ICache icache;
+ Sh4OCache ocache;
+@@ -22,6 +24,10 @@ void Sh4Interpreter::ExecuteOpcode(u16 op)
+ {
+ 	if (ctx->sr.FD == 1 && OpDesc[op]->IsFloatingPoint())
+ 		throw SH4ThrownException(ctx->pc - 2, Sh4Ex_FpuDisabled);
++#ifdef AWPROF
++	if (awprof::enabled)
++		awprof::onOp(ctx, op);
++#endif
+ 	OpPtr[op](ctx, op);
+ 	sh4cycles.executeCycles(op);
+ }
+@@ -49,9 +55,16 @@ void Sh4Interpreter::Run()
+ 			try {
+ 				do
+ 				{
++#ifdef AWPROF
++					const u32 pc0 = ctx->pc;
++#endif
+ 					u32 op = ReadNexOp();
+ 
+ 					ExecuteOpcode(op);
++#ifdef AWPROF
++					if (ctx->pc <= pc0 && awprof::enabled)
++						awprof::onBackBranch(ctx, pc0, ctx->pc);
++#endif
+ 				} while (ctx->cycle_counter > 0);
+ 				ctx->cycle_counter += SH4_TIMESLICE;
+ 				UpdateSystem_INTC();
+diff --git a/core/hw/sh4/modules/dmac.cpp b/core/hw/sh4/modules/dmac.cpp
+index 6fadc99..47c50bd 100644
+--- a/core/hw/sh4/modules/dmac.cpp
++++ b/core/hw/sh4/modules/dmac.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	DMAC is not really emulated on nullDC. We just fake the dmas ;p
+ 		Dreamcast uses sh4's dmac in ddt mode to multiplex ch0 and ch2 for dma access.
+@@ -12,6 +13,7 @@
+ #include "dmac.h"
+ #include "hw/sh4/sh4_interrupts.h"
+ #include "hw/holly/holly_intc.h"
++#include "awprof/awprof.h"
+ 
+ DMACRegisters dmac;
+ 
+@@ -38,6 +40,9 @@ void DMAC_Ch2St()
+ 	}
+ 
+ 	DEBUG_LOG(SH4, ">> DMAC: Ch2 DMA SRC=%X DST=%X LEN=%X", src, SB_C2DSTAT, SB_C2DLEN);
++#ifdef AWPROF
++	awprof::onCh2Dma(src, SB_C2DSTAT, len);
++#endif
+ 
+ 	// Direct DList DMA (Ch2)
+ 
+diff --git a/core/hw/sh4/sh4_interpreter.h b/core/hw/sh4/sh4_interpreter.h
+index 47dd2e4..697c755 100644
+--- a/core/hw/sh4/sh4_interpreter.h
++++ b/core/hw/sh4/sh4_interpreter.h
+@@ -1,3 +1,4 @@
++// awprof-patched
+ #pragma once
+ #include "types.h"
+ #include "sh4_cycles.h"
+@@ -31,7 +32,11 @@ private:
+ 	// SH4 underclock factor when using the interpreter so that it's somewhat usable
+ #ifdef STRICT_MODE
+ 	static constexpr int CPU_RATIO = 1;
++#else
++#ifdef AWPROF
++	static constexpr int CPU_RATIO = 1;
+ #else
+ 	static constexpr int CPU_RATIO = 8;
+ #endif
++#endif
+ };
+diff --git a/core/hw/sh4/sh4_interrupts.cpp b/core/hw/sh4/sh4_interrupts.cpp
+index 49a3be4..e3b9a35 100644
+--- a/core/hw/sh4/sh4_interrupts.cpp
++++ b/core/hw/sh4/sh4_interrupts.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	Interrupt list caching and handling
+ 
+@@ -13,6 +14,7 @@
+ #include "sh4_interrupts.h"
+ #include "sh4_core.h"
+ #include "sh4_mmr.h"
++#include "awprof/awprof.h"
+ #include "oslib/oslib.h"
+ #include "debug/gdb_server.h"
+ #include "serialize.h"
+@@ -184,6 +186,9 @@ void ResetInterruptMask(InterruptID intr)
+ static void Do_Interrupt(Sh4ExceptionCode intEvn)
+ {
+ 	CCN_INTEVT = intEvn;
++#ifdef AWPROF
++	awprof::onEvent(intEvn);
++#endif
+ 
+ 	Sh4cntx.ssr = Sh4cntx.sr.getFull();
+ 	Sh4cntx.spc = Sh4cntx.pc;
+@@ -203,6 +208,9 @@ void Do_Exception(u32 epc, Sh4ExceptionCode expEvn)
+ 	if (Sh4cntx.sr.BL != 0)
+ 		throw FlycastException("Fatal: SH4 exception when blocked");
+ 	CCN_EXPEVT = expEvn;
++#ifdef AWPROF
++	awprof::onEvent(0x10000 | expEvn);
++#endif
+ 
+ 	Sh4cntx.ssr = Sh4cntx.sr.getFull();
+ 	Sh4cntx.spc = epc;
+diff --git a/core/hw/sh4/sh4_mem.cpp b/core/hw/sh4/sh4_mem.cpp
+index 196cdf5..836d092 100644
+--- a/core/hw/sh4/sh4_mem.cpp
++++ b/core/hw/sh4/sh4_mem.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	Mostly buggy, old, glue code that somehow still works
+ 	Most of the work is now delegated on vtlb and only helpers are here
+@@ -12,6 +13,7 @@
+ #include "hw/mem/addrspace.h"
+ #include "hw/sh4/modules/mmu.h"
+ #include "cfg/option.h"
++#include "awprof/awprof.h"
+ 
+ #ifdef STRICT_MODE
+ #include "sh4_cache.h"
+@@ -203,6 +205,9 @@ void mem_Term()
+ 
+ void WriteMemBlock_nommu_dma(u32 dst, u32 src, u32 size)
+ {
++#ifdef AWPROF
++	awprof::RamBlockHook awprofBlock(dst, size);
++#endif
+ 	bool dst_ismem, src_ismem;
+ 	void* dst_ptr = addrspace::writeConst(dst, dst_ismem, 4);
+ 	void* src_ptr = addrspace::readConst(src, src_ismem, 4);
+@@ -221,10 +226,17 @@ void WriteMemBlock_nommu_dma(u32 dst, u32 src, u32 size)
+ 		for (u32 i = 0; i < size; i += 4)
+ 			WriteMem32_nommu(dst + i, ReadMem32_nommu(src + i));
+ 	}
++#ifdef AWPROF
++	if (awprof::aicaTracing)
++		awprof::onAicaBlock(dst, size);
++#endif
+ }
+ 
+ void WriteMemBlock_nommu_ptr(u32 dst, const u32 *src, u32 size)
+ {
++#ifdef AWPROF
++	awprof::RamBlockHook awprofBlock(dst, size);
++#endif
+ 	bool dst_ismem;
+ 
+ 	void* dst_ptr = addrspace::writeConst(dst, dst_ismem, 4);
+@@ -259,6 +271,9 @@ void WriteMemBlock_nommu_ptr(u32 dst, const u32 *src, u32 size)
+ 
+ void WriteMemBlock_nommu_sq(u32 dst, const SQBuffer *src)
+ {
++#ifdef AWPROF
++	awprof::RamBlockHook awprofBlock(dst, sizeof(SQBuffer));
++#endif
+ 	// destination address is 32-byte aligned
+ 	SQBuffer *pdst = (SQBuffer *)GetMemPtr(dst, sizeof(SQBuffer));
+ 	if (pdst != nullptr)
+@@ -346,4 +361,7 @@ void SetMemoryHandlers()
+ 		WriteMem32 = &addrspace::write32;
+ 		WriteMem64 = &addrspace::write64;
+ 	}
++#ifdef AWPROF
++	awprof::wrapMemHandlers();
++#endif
+ }
+diff --git a/core/rec-ARM/rec_arm.cpp b/core/rec-ARM/rec_arm.cpp
+index 91ac7e5..d667e4f 100644
+--- a/core/rec-ARM/rec_arm.cpp
++++ b/core/rec-ARM/rec_arm.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+ 	This file is part of Flycast.
+ 
+@@ -1956,7 +1957,11 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
+ 				}
+ 				if (!rd.Is(rs1))
+ 					Vmov(rd, rs1);
++#ifdef AWPROF
++				Vmla(rd, rs2, rs3);
++#else
+ 				Vfma(rd, rs2, rs3);
++#endif
+ 			}
+ 			break;
+ 
+diff --git a/core/rend/norend/norend.cpp b/core/rend/norend/norend.cpp
+index c740d87..a5ee0a8 100644
+--- a/core/rend/norend/norend.cpp
++++ b/core/rend/norend/norend.cpp
+@@ -1,6 +1,8 @@
++// awprof-patched
+ #include "hw/pvr/ta.h"
+ #include "hw/pvr/ta_ctx.h"
+ #include "hw/pvr/Renderer_if.h"
++#include "awprof/awprof.h"
+ 
+ struct norend : Renderer
+ {
+@@ -12,6 +14,9 @@ struct norend : Renderer
+ 	void Process(TA_context* ctx) override {
+ 		rendContext = &ctx->rend;
+ 		ta_parse(ctx, true);
++#ifdef AWPROF
++		awprof::onRender(ctx);
++#endif
+ 	}
+ 
+ 	bool Render() override {
+diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
+index c5f781a..c72413d 100644
+--- a/shell/libretro/libretro.cpp
++++ b/shell/libretro/libretro.cpp
+@@ -1,3 +1,4 @@
++// awprof-patched
+ /*
+     This file is part of Flycast.
+ 
+@@ -63,6 +64,7 @@
+ #include "hw/naomi/naomi_cart.h"
+ #include "hw/naomi/card_reader.h"
+ #include "LogManager.h"
++#include "awprof/awprof.h"
+ #include "cheats.h"
+ #include "rend/osd.h"
+ #include "cfg/option.h"
+@@ -2268,6 +2270,13 @@ bool retro_load_game(const struct retro_game_info *game)
+ 	// Per-content VMU additions END
+ 
+ 	update_variables(true);
++#ifdef AWPROF
++	awprof::init();
++	config::DynarecEnabled.override(getenv("AWPROF_DYNAREC") != nullptr);
++	if (const char *clk = getenv("AWPROF_SH4_CLOCK"))
++		config::Sh4Clock.override(atoi(clk));
++	config::ThreadedRendering.override(false);
++#endif
+ 
+ 	char *ext = strrchr(g_base_name, '.');
+ 
+@@ -2390,6 +2399,9 @@ bool retro_load_game(const struct retro_game_info *game)
+ #endif
+ 	}
+ 
++#ifdef NO_REND
++	foundRenderApi = true;
++#endif
+ 	if (!foundRenderApi)
+ 		return false;
+ 
+@@ -2418,6 +2430,9 @@ bool retro_load_game(const struct retro_game_info *game)
+ 	config::ScreenStretching = 100;
+ 	if (!loadGame())
+ 		return false;
++#ifdef NO_REND
++	rend_init_renderer();
++#endif
+ 
+ 	rotate_game = config::Rotate90;
+ 	if (rotate_game)
+@@ -2443,6 +2458,9 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
+ 
+ void retro_unload_game()
+ {
++#ifdef AWPROF
++	awprof::finish();
++#endif
+ 	INFO_LOG(COMMON, "Flycast unloading game");
+ 	emu.unloadGame();
+ 	dreampotato::term();

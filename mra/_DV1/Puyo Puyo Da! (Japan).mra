@@ -1,0 +1,57 @@
+<misterromdescription>
+  <name>Puyo Puyo Da! (Japan)</name>
+  <setname>puyoda</setname>
+  <rbf>NaomiDV1</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Star,-,-,-,-,-,Start,Coin,Test,Service" default="A,-,-,-,-,-,Start,Select,-,-" count="1"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (puyoda.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21576h.ic27" crc="d4895685"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x24400000">
+    <part name="epr-22206.ic22" crc="3882dd01"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22186.ic1" crc="30b1a1d6"/>
+    <part name="mpr-22187.ic2" crc="0eae60e5"/>
+    <part name="mpr-22188.ic3" crc="2e651f16"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x26400000">
+    <part name="mpr-22189.ic4" crc="69ec44fc"/>
+    <part name="mpr-22190.ic5" crc="d86bef21"/>
+    <part name="mpr-22191.ic6" crc="b52364cd"/>
+    <part name="mpr-22192.ic7" crc="08f09148"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x28400000">
+    <part name="mpr-22193.ic8" crc="be5f58a8"/>
+    <part name="mpr-22194.ic9" crc="2d0370fd"/>
+    <part name="mpr-22195.ic10" crc="ccc8bb28"/>
+    <part name="mpr-22196.ic11" crc="d65aa87b"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x2A400000">
+    <part name="mpr-22197.ic12s" crc="2c79608e"/>
+    <part name="mpr-22198.ic13s" crc="b5373909"/>
+    <part name="mpr-22199.ic14s" crc="4ba34fd9"/>
+    <part name="mpr-22200.ic15s" crc="eb3d4a5e"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x2C400000">
+    <part name="mpr-22201.ic16s" crc="dce19598"/>
+    <part name="mpr-22202.ic17s" crc="f3ac92a6"/>
+    <part name="mpr-22203.ic18s" crc="881d6316"/>
+    <part name="mpr-22204.ic19s" crc="2c5e5140"/>
+  </rom>
+  <rom index="2" zip="puyoda.zip" md5="none" address="0x2E400000">
+    <part name="mpr-22205.ic20s" crc="7d523ae5"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|puyoda.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 80 0A 40 CD 0A 00 70 75 79 6F 64 61 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>86 2F 10 42 42 42 30 09 10 00 01 01 01 00 11 11 11 11 86 2F 10 42 42 42 30 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

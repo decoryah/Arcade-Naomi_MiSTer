@@ -1,0 +1,5345 @@
+`default_nettype wire
+
+/*
+    SH7709S five-stage integer instruction pipeline.
+
+    The module contains execution pipeline, GPR, PR, and MAC state. Control
+    registers are read from ctrl_reg and updated through retired writeback.
+    Instruction and data ports are logical ready/valid memory interfaces.
+
+    Abbreviations:
+    IF: instruction fetch. ID: instruction decode. EX: execute.
+    MA: memory access. WB: writeback. GPR: general-purpose register.
+    SR: status register. GBR: global base register. PR: procedure register.
+    SSR/SPC: saved status/program counter. RTE: return from exception.
+    LDTLB: load translation lookaside buffer. CEN: clock enable.
+    REQ/RSP: request/response. WE: write enable. DST: destination.
+    WDATA/WSTRB: write data/write-byte strobe. IMM: immediate operand.
+*/
+
+import int_pipe_pkg::*;
+
+module int_pipe #(
+    parameter [31:0] RESET_PC   = 32'hA000_0000, //reset PC; manual table 2.1, p.22
+    parameter        BIG_ENDIAN = 1'b1,         //byte order selection; manual section 2.2.2, p.25
+    parameter        BPRED      = 1'b1          //SH-4 port: branch target prediction (needs the fetch bus of its own: off with HS3's one bus)
+) (
+    /* CLOCK AND RESET */
+    input   wire            i_RST_n,
+    input   wire            i_CLK,      //single architectural clock
+    input   wire            i_CEN,      //architectural clock enable
+
+    /* EXTERNAL PIPELINE REDIRECT */
+    input   wire            i_REDIRECT_VALID,
+    input   wire    [31:0]  i_REDIRECT_PC,
+
+    /* CONTROL REGISTER READS */
+    input   wire    [31:0]  i_SR,
+    input   wire    [31:0]  i_GBR,
+    input   wire    [31:0]  i_SSR,
+    input   wire    [31:0]  i_SPC,
+    input   wire    [31:0]  i_VBR,
+    input   wire    [31:0]  i_SGR,                  //SH-4 port: R15 as saved by the last exception or interrupt
+    input   wire    [31:0]  i_DBR,
+    output  logic   [31:0]  o_R15,                  //SH-4 port: the committed R15, for SGR
+
+    /* MEMORY ACCESS - SH-4 port: two L buses, data on L_BUS (the time-shared AGU's address;
+       req_fetch = !data-present) and instruction fetches on L_IBUS (fetch_pc, or the AGU's
+       early branch target), each its own access a cycle. cpu_core merges them into HS3's one
+       bus for HS3's cache, with HS3's data priority (lbus_merge). */
+    LBus.master             L_BUS,
+    LBus.master             L_IBUS,
+    output  wire            o_D_PREF,       //sideband: current data access is a PREF allocate
+    output  wire    [1:0]   o_D_CBOP,       //SH-4 port: with o_D_PREF: 0 PREF, 1 OCBI, 2 OCBP, 3 OCBWB
+    output  wire            o_D_MOVCA,      //SH-4 port: the store is MOVCA.L
+    output  wire            o_I_SQUASH,     //sideband: outstanding fetch is wrong-path (abort its fill)
+
+    /* PRECISE EXCEPTION AND STATE EVENTS */
+    output  logic           o_EXC_VALID,
+    output  logic   [2:0]   o_EXC_CAUSE,
+    output  logic   [31:0]  o_EXC_PC,
+    output  logic           o_EXC_IN_DELAY_SLOT,
+    // Bare-metal handler maps these to read/write address-error codes.
+    output  logic           o_EXC_ACCESS_WRITE,
+    output  logic   [31:0]  o_EXC_ACCESS_ADDR,
+    output  logic           o_TRAPA_VALID,
+    output  logic   [7:0]   o_TRAPA_IMM,
+    output  logic           o_RTE_VALID,
+    output  logic           o_SLEEP_VALID,
+    output  logic           o_LDTLB_VALID,
+
+    /* RETIRE TRACE */
+    output  logic           o_RETIRE_VALID,
+    output  logic   [31:0]  o_RETIRE_PC,
+    output  logic   [15:0]  o_RETIRE_INST,
+    //Interrupt sidebands (exc_handler): the retiree is a DELAYED BRANCH whose slot has
+    //not retired (defer acceptance, 4.5.3), and the restart PC = the OLDEST instruction
+    //the redirect will discard (mawb..fetch_pc priority; retire+2 on a plain stream,
+    //the branch-target stream head after a taken branch).
+    output  wire            o_INT_BOUNDARY,     //this edge is a LEGAL interrupt-acceptance
+                                                //boundary: an instruction just retired, no
+                                                //delayed pair is open, no accepted D access /
+                                                //RMW-MAC sequence is in flight (4.5.3)
+    output  logic   [31:0]  o_INT_NEXT_PC,
+    output  logic           o_RETIRE_GPR_WE,
+    output  logic   [4:0]   o_RETIRE_GPR,
+    output  logic   [31:0]  o_RETIRE_GPR_DATA,
+    output  logic           o_RETIRE_GPR1_WE,       //SH-4 port: write lane one (address update), for the trace bench
+    output  logic   [4:0]   o_RETIRE_GPR1,
+    output  logic   [31:0]  o_RETIRE_GPR1_DATA,
+    output  logic           o_RETIRE_PART,          //SH-4 port: the retire is a pair FMOV's first half
+    input   wire            i_DBG_HOLD_D,           //SH-4 port, sim only (0 in the core): hold data requests
+    output  logic           o_DBG_DREQ,             //SH-4 port, sim only: a data request is up on the L bus
+    output  logic   [31:0]  o_DBG_DADDR,            //  and its address
+    output  logic           o_DBG_DACC,             //SH-4 port, sim only: the cache accepts a data request this cycle
+    output  logic   [31:0]  o_DBG_DACC_ADDR,        //  at this address
+    output  logic   [31:0]  o_FPUL,                 //SH-4 port: FPU state, for the trace bench
+    output  logic   [31:0]  o_FPSCR,
+    output  logic   [1023:0] o_FPR,                 //physical FR {bank, n}, 32 bits each
+
+    /* CONTROL REGISTER WRITEBACK */
+    output  logic           o_CTRL_WE,
+    output  logic   [2:0]   o_CTRL_DST,
+    output  logic   [31:0]  o_CTRL_DATA,
+    output  logic           o_SR_T_WE,
+    output  logic           o_SR_T,
+    output  logic           o_SR_S_WE,
+    output  logic           o_SR_S,
+    output  logic   [1:0]   o_SR_MQ_WE,
+    output  logic   [1:0]   o_SR_MQ,
+
+    /* ARCHITECTURAL STATE OBSERVATION */
+    output  logic   [31:0]  o_FETCH_PC,
+    output  logic   [31:0]  o_MACH,
+    output  logic   [31:0]  o_MACL,
+    output  logic   [31:0]  o_PR
+);
+
+// Internal exception classifications; exc_handler maps them to vector events.
+localparam logic [2:0] EXC_NONE       = 3'd0; //no exception
+localparam logic [2:0] EXC_ILLEGAL    = 3'd1; //unknown instruction encoding
+localparam logic [2:0] EXC_PRIVILEGE  = 3'd2; //privileged instruction in user mode
+localparam logic [2:0] EXC_IFETCH     = 3'd3; //instruction-port fault
+localparam logic [2:0] EXC_DATA       = 3'd4; //data-port fault
+localparam logic [2:0] EXC_ADDRESS    = 3'd5; //misaligned word or longword
+
+(* direct_enable *) wire cen = i_CEN; //architectural edge enable; binds to DFF CE
+
+///////////////////////////////////////////////////////////
+//////  Architectural State
+////
+
+/*
+    R0-R7 have BANK0 and BANK1 copies; R8-R15 are shared.
+    User mode always selects BANK0. Privileged mode uses SR.RB.
+    See manual sections 2.1.1-2.1.2, pp.19-22.
+
+    One 32-bit true-dual-port BRAM stores the complete register file.
+    CEN_p writes up to two WB results. CEN_n reads Rn and Rm synchronously.
+    Banked R0 mirrors provide the third source required by indexed stores.
+*/
+
+logic   [31:0]  gpr_r0_bank0, gpr_r0_bank1; //third-read mirrors; BRAM remains authoritative
+
+logic   [31:0]  mach; //multiply-and-accumulate high register; driven by u_mac_dsp
+logic   [31:0]  macl; //multiply-and-accumulate low register; driven by u_mac_dsp
+logic   [31:0]  pr;   //procedure register stores subroutine return address
+
+assign  o_MACH = mach;
+assign  o_MACL = macl;
+assign  o_PR   = pr;
+
+///////////////////////////////////////////////////////////
+//////  GPR File (single-clock 2R2W)
+////
+
+/*
+    One edge carries up to two WB writes AND both ID read-address captures, so
+    the file is a 2R2W LVT bank pair (gpr_2r2w in int_pipe_mem.sv). The read
+    addresses are captured at the SAME edge IF/ID loads, so their D-cone is the
+    NEXT-ifid function (nx_* below): the arriving fetch response when ifid loads
+    this edge, the held ifid otherwise. A same-edge write is invisible to that
+    read (old data); the one-cycle WB shadow lanes (wb0z/wb1z) forward it.
+*/
+
+logic           gpr_active_bank1;
+logic           reads_inactive_bank;             //LDC/STC Rm_BANK selects the inactive R0-R7 half
+logic   [4:0]   gpr_read_address_a, gpr_read_address_b;
+logic   [31:0]  gpr_read_data_a, gpr_read_data_b;
+logic           gpr_wb0_we, gpr_wb1_we;          //WB writes consumed by this GPR edge
+logic   [4:0]   gpr_wb0_dst, gpr_wb1_dst;
+logic   [31:0]  gpr_wb0_data, gpr_wb1_data;
+logic   [4:0]   gpr_read0_address, gpr_read1_address;
+
+//One-cycle WB shadow lanes: the lanes that wrote the file at the LAST edge. A read
+//address captured at that edge returned old data (same-edge write, and mawb has
+//already advanced), so the operand early legs forward from these instead.
+logic           wb0z_we, wb1z_we;
+logic   [4:0]   wb0z_dst, wb1z_dst;
+logic   [31:0]  wb0z_data, wb1z_data;
+
+assign  gpr_active_bank1  = i_SR[30] & i_SR[29]; //privileged mode and SR.RB select BANK1
+
+//Registered LOCAL mirror of gpr_active_bank1 (r = running, like r_t): the ctrl_reg o_SR
+//FF sat cross-module on every dec_*_id leg (fit4 o_SR[29] -> idex.src_b class, -2.36).
+//Captures bank1_nx, so it equals i_SR[30]&[29] EXACTLY at every edge a LDC ...,SR commit
+//can produce (the sr_wr_wb arm); RTE/exception-entry SR writes redirect + flush IF/ID,
+//and r_bank1 re-converges off the live SR before any refetched packet reaches ID.
+//Sim-asserted == gpr_active_bank1 on every live packet. Sequential block rides below
+//the bank1_nx assign.
+logic           r_bank1;
+
+//NEXT-cycle read-address cone (nx_read0/1): what IF/ID will hold during the read-data
+//cycle, addressed with the NEXT-cycle bank bits. DECLARED here, ASSIGNED below the
+//handshake tail (its inputs - ifid/mawb/ifid_ld - are declared later in the file, and
+//Quartus requires declaration before use for struct member selects).
+logic   [4:0]   nx_read0, nx_read1;
+
+gpr_2r2w u_gpr_bram (
+    .i_CLK                  (i_CLK                      ),
+    .i_EN                   (cen                        ),
+    .i_WE0                  (gpr_wb0_we                 ),
+    .i_WADDR0               (gpr_wb0_dst                ),
+    .i_WDATA0               (gpr_wb0_data               ),
+    .i_WE1                  (gpr_wb1_we                 ),
+    .i_WADDR1               (gpr_wb1_dst                ),
+    .i_WDATA1               (gpr_wb1_data               ),
+    .i_RADDR0               (nx_read0                   ),
+    .i_RADDR1               (nx_read1                   ),
+    .o_RDATA0               (gpr_read_data_a            ),
+    .o_RDATA1               (gpr_read_data_b            )
+);
+
+//SH-4 port: a copy of the committed R15 (physical 23) for SGR, which exception entry loads.
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) o_R15 <= 32'd0;
+    else if(cen) begin
+        if(gpr_wb1_we && gpr_wb1_dst == 5'd23) o_R15 <= gpr_wb1_data;
+        else if(gpr_wb0_we && gpr_wb0_dst == 5'd23) o_R15 <= gpr_wb0_data;
+    end
+end
+
+//WB shadow lane capture (mirrors the write lanes exactly, one cycle behind).
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        wb0z_we   <= 1'b0;
+        wb1z_we   <= 1'b0;
+        wb0z_dst  <= 5'd0;
+        wb1z_dst  <= 5'd0;
+        //wb0z_data/wb1z_data: R7 strip - shadow words, consumed only under wb*z_we
+    end
+    else begin if(cen) begin
+        wb0z_we   <= gpr_wb0_we;
+        wb1z_we   <= gpr_wb1_we;
+        wb0z_dst  <= gpr_wb0_dst;
+        wb1z_dst  <= gpr_wb1_dst;
+        wb0z_data <= gpr_wb0_data;
+        wb1z_data <= gpr_wb1_data;
+    end end
+end
+
+
+///////////////////////////////////////////////////////////
+//////  Pipeline Registers
+////
+
+/*
+    Stage packets advance only when the downstream stage can accept them.
+    A valid bit represents occupancy; an invalid packet is a pipeline bubble.
+    IF, ID, EX, MA, and WB follow the five-stage model in inst_pipe.md.
+*/
+
+ifid_t  ifid;
+idex_t  idex, id_decode;
+exma_t  exma, ex_result;
+mawb_t  mawb;             //registered WB packet; commits after one full WB cycle
+mawb_t  ma_result;        //combinational MA-completion packet for MA/WB and forwarding
+
+logic           fetch_pending;    //one instruction request awaits completion
+logic           fetch_drop;       //discard stale response after redirect
+logic           fault_hold;       //wait for external exception redirect
+logic   [31:0]  fetch_pc;          //address used by the next fetch request
+//Late enables as late selects (timing, 2026-11-29): a register whose load enable comes at the end of the CPU's
+//longest paths (the fetch firing, the pair capture) instead loads a candidate (_c) and a hold copy (_h) every clock,
+//and a one-bit select (_s) remembers the enable: X = X_s ? X_c : X_h is X(t+1) = E(t) ? D(t) : X(t) as before, with
+//the late enable reaching one flip-flop instead of dozens.
+logic   [31:0]  fpp_c, fpp_h;
+logic           fpp_s;
+wire    [31:0]  fetch_pending_pc = fpp_s ? fpp_c : fpp_h;   //PC paired with the outstanding response
+//Early branch target (see the "Early Target Fetch" note in the IF section): the taken
+//target rides the AGU in the branch's own EX cycle, one cycle before the redirect.
+logic           tgt_pend;         //the outstanding fetch IS the EX branch's target (never dropped by its redirect)
+logic           tgt_open;         //that branch has redirected: the tagged response may now enter IF/ID
+logic           fpc_lag;          //fetch_pc holds the LAST fired (target) address: true next = fetch_pc + 2
+logic           agu_base_own;     //sim reference only: agu_base_q still holds idex's own ID-loaded base
+logic           tgt_fired_q;      //sim reference only: the EX branch already fired its early target
+//Early-target class of the branch in EX, valid-folded AND armed: cleared when an EA2
+//hold-load clobbers agu_base_q or once the target has fired (tgt_fire), so the AGU
+//select needs neither an own-base nor a tgt_pend input. Three copies, one per cluster.
+logic   [1:0]   br_mode_q;
+
+//FETCH-PAIR slot: every fetch response carries the full longword (LBus rsp_inst_sib);
+//an even fetch's sibling (PC+2) is held here as ONE extra in-order fetch-queue entry
+//and inserted into IF/ID without a bus request - the freed port slot goes to MA or
+//idles (drain). Next-sequential ONLY, killed on every redirect: architecturally the
+//same class as IF/ID itself, so it needs no store/eviction coherency (SH prefetch law).
+logic           pair_ready;       //slot holds the next-in-order opcode
+logic           pair_s;           //pair_pc, _inst, _pd, _ptgt, _pstrong: their last clock had a capture (above)
+logic   [31:0]  pair_pc_c, pair_pc_h;
+logic   [15:0]  pair_inst_c, pair_inst_h;
+pd_route_t      pair_pd_c, pair_pd_h;
+wire    [31:0]  pair_pc   = pair_s ? pair_pc_c : pair_pc_h;
+wire    [15:0]  pair_inst = pair_s ? pair_inst_c : pair_inst_h;
+pd_route_t      pair_pd;          //sibling predecode, computed once at capture
+assign          pair_pd   = pair_s ? pair_pd_c : pair_pd_h;
+/*
+    BRANCH TARGET PREDICTION (SH-4 port). A table of 256 entries, one per fetched longword, remembers the last
+    instruction before a taken branch's target (F: a taken BT/BF itself, or a taken delayed branch's slot) and the
+    target. When a fetch fires, its address is looked up (bq_*); when the response delivers F, the next fetch goes to
+    the target instead of on, so the target follows F through the pipe with no empty clock, and F carries a flag
+    (pred) and the target (ptgt). EX checks: a taken BT/BF with pred and its own target, or a taken delayed branch
+    whose slot in IF/ID has pred and the branch's target, does not redirect. Any other instruction that reaches EX
+    with pred redirects to its own pc+2 (the prediction was wrong: not taken, or not a branch any more). A delayed
+    branch never gets pred (is_dbr), so its slot is always the instruction after it. The invariant everything rests
+    on: pred on an instruction in the pipe means the next instruction in the fetch stream is at ptgt.
+*/
+logic           bq_first, bq_second;   //the outstanding fetch's entry: F is the first / the second instruction it delivers
+logic           bq_s, bq_strong_c, bq_strong_h;
+logic   [31:1]  bq_tgt_c, bq_tgt_h;
+wire            bq_strong = bq_s ? bq_strong_c : bq_strong_h;
+wire    [31:1]  bq_tgt    = bq_s ? bq_tgt_c : bq_tgt_h;
+logic           arm_v;            //the next fetch goes to arm_tgt (F is delivered, its target not yet asked for)
+logic           arm_s;
+logic   [31:1]  arm_tgt_c, arm_tgt_h;
+wire    [31:1]  arm_tgt   = arm_s ? arm_tgt_c : arm_tgt_h;
+logic           pair_pred;
+logic           pair_pstrong_c, pair_pstrong_h;
+logic   [31:1]  pair_ptgt_c, pair_ptgt_h;
+wire            pair_pstrong = pair_s ? pair_pstrong_c : pair_pstrong_h;
+wire    [31:1]  pair_ptgt    = pair_s ? pair_ptgt_c : pair_ptgt_h;
+logic   [31:1]  ifid_ptgt;
+logic           ifid_pstrong;
+logic           idex_pred;        //in EX: pred, to be checked here
+logic   [31:0]  idex_pr;          //in EX: PR as ID read it (pr_id), an RTS's target
+logic           idex_pred_m;      //and it is a BT/BF whose target is ptgt
+logic           idex_pstrong;
+logic   [10:0]  bt_meta_q;        //the table (bp_mlab): valid, strong, F's bit 1, F's bits 17:10
+logic   [31:1]  bt_tgt_q;         //and the target
+logic           tr_v, tr_meta_only;
+logic   [7:0]   tr_idx;
+logic   [10:0]  tr_meta;
+logic   [31:1]  tr_tgt;
+logic           data_req_sent;    //MA request accepted; response still pending
+logic           data_req_sent_agu;    //AGU-only preserved duplicate (u_ma_seq o_REQ_SENT_AGU)
+logic           data_req_sent_idx;    //cache-index-slice duplicate (u_ma_seq o_REQ_SENT_IDX)
+logic           ma_second_access; //MEM_MAC second read or MEM_RMW write phase
+logic           ma_second_access_agu; //AGU-only preserved duplicate (u_ma_seq o_SECOND_AGU)
+logic           ma_second_access_idx; //cache-index-slice duplicate (u_ma_seq o_SECOND_IDX)
+logic   [31:0]  ma_first_value;   //first MAC operand or original RMW byte
+logic           mac_armed;        //operands captured in dsp_a/dsp_b; multiply launches next cycle
+logic   [31:0]  dsp_a, dsp_b;     //pipelined DSP operands; clean register read into the multiplier
+logic           dsp_acc, dsp_full, dsp_word, dsp_signed, dsp_sat; //the captured command (exma has moved on)
+logic           mac_dsp_done;     //(benches) u_mac_dsp finished a result this cycle
+logic           mac_dsp_busy;     //u_mac_dsp still owes MACH/MACL a multiply's result
+logic           mac_dsp_fwd;      //...but this clock writes it, and mach_id/macl_id already carry it
+logic   [31:0]  mach_id, macl_id; //MACH/MACL as an STS in ID reads them (u_mac_dsp's bypass)
+//AGU base shadow register: feeds the AGU base as a SINGLE registered net (no input mux on the
+//5 ns path). Normally tracks idex.src_a_value; while a MAC/RMW second access is being DISPATCHED
+//it holds that op's second-access address (EA2 / RMW write addr) so the AGU - not a ma_seq mux -
+//sources it. idex.src_a_value is left intact for the post-inc writeback.
+logic   [31:0]  agu_base_q;
+//Pre-decoded address-UPDATE addend (ID): address_update = ex_a + au_addend_q, one bare
+//adder in EX - the addr_op case decode and the AGU (PREDEC) leg leave the gpr1-forward
+//cone. Values: PREDEC -step, POSTINC +step, MAC +step (+2step same-pointer), else 0.
+logic   [31:0]  au_addend_q;
+logic           ma_second_pending_agu; //the MAC/RMW second access is presenting its AGU address now
+                                       //(rides the preserved *_agu duplicates; sole load is the AGU)
+//Manual duplicate of idex.is_data, which is multi-consumer (l_is_data also drives the L bus
+//req_fetch). preserve stops Quartus merging it back into the original, so the fitter places
+//it beside the AGU. Written wherever idex is written (reset / redirect / idex_allow load /
+//WB-fault flush); its only load is l_is_data_agu. The single-consumer idex.agu_en_mode
+//needs no copy - the AGU reads the packet field directly.
+(* preserve *) logic            idex_is_data_agu;
+(* preserve *) logic            idex_pair4_agu;   //EX holds the second half of an @(R0,Rm) pair (id_pair4)
+//Early-target select duplicates (same pattern): the AGU i_USE_BASE / i_EN_MODE / i_PC_INC
+//legs read ONLY these copies, so the whole select is ONE LUT of AGU-local flops (the
+//shared r_t / ifid.valid sit at the ALU / issue clusters, a die-crossing away).
+//D-cones identical to the originals (sim-checked equal).
+(* preserve *) logic    [1:0]   br_mode_agu;       //br_mode_q copy
+(* preserve *) logic            fpc_lag_agu;
+(* preserve *) logic            idex_br_dslot_agu; //idex.branch_delayed copy (slot-secured gate)
+(* preserve *) logic            r_t_agu;           //running SR.T copy
+(* preserve *) logic            ifid_valid_agu;    //ifid.valid copy
+
+//EX-head forward state (one set per operand port a/b/st). The lane pick is latched
+//at issue from REGISTERED compares (fwd_lane_pick). The WB view: a producer's word
+//is readable from the registered mawb packet for exactly ONE cycle (mawb zeroes on
+//non-completing cycles), so that cycle also DEPOSITS it reg->reg into the shadow
+//and flips fwd_dep_*; a longer-held consumer keeps reading the shadow. No live
+//cache/completion term enters any of these CEs, D-legs, or selects.
+fwd_lane_t      fwd_lane_a, fwd_lane_b, fwd_lane_st;    //EX-head patch source per port
+logic           fwd_wbsel_a, fwd_wbsel_b, fwd_wbsel_st; //REGISTERED "read the WB view" pick:
+                                                        //set at issue for a load release, or at
+                                                        //the producer's drain edge (exma_allow)
+                                                        //under a held consumer; self-holding
+logic           fwd_dep_a, fwd_dep_b, fwd_dep_st;       //WB word deposited in the shadow
+                                                        //(= wbsel one held-cycle later)
+logic   [31:0]  fwd_shadow_a, fwd_shadow_b, fwd_shadow_st; //deposited operand words
+//AGU-cluster duplicates of the port-a/b forward state (the ma_second_pending_agu /
+//idex_is_data_agu pattern): the AGU address mux selects read ONLY these copies so
+//the fitter can place them at the adder; D-cones mirror the originals exactly.
+(* preserve *) fwd_lane_t fwd_lane_a_agu, fwd_lane_b_agu;
+(* preserve *) logic      fwd_wbsel_a_agu, fwd_wbsel_b_agu;
+(* preserve *) logic      fwd_dep_a_agu,  fwd_dep_b_agu;
+//Cache-index-slice duplicates (third copy set): sole loads are the 12-bit l_addr_idx
+//twin's muxes/adder, so the fitter can place that WHOLE slice at the cache RAM block.
+(* preserve *) fwd_lane_t fwd_lane_a_idx, fwd_lane_b_idx;
+(* preserve *) logic      fwd_wbsel_a_idx, fwd_wbsel_b_idx;
+(* preserve *) logic      fwd_dep_a_idx,  fwd_dep_b_idx;
+(* preserve *) logic      idex_is_data_idx;
+(* preserve *) logic      idex_pair4_idx;
+(* preserve *) logic [1:0] br_mode_idx;
+(* preserve *) logic      fpc_lag_idx, idex_br_dslot_idx, r_t_idx, ifid_valid_idx;
+
+//True next-fetch address: fetch_pc, plus one halfword while it lags (fpc_lag). Every
+//PC reader (pending/pair PC records, export) uses this; the AGU folds the +2 itself.
+wire    [31:0]  fetch_pc_eff = fetch_pc + {30'd0, fpc_lag, 1'b0};
+assign  o_FETCH_PC = fetch_pc_eff;
+
+//gpr_read_address_a/b are the BRAM read addresses for the n- and m-field operands.
+//active_gpr_id() and gpr_bram_address() yield identical encodings (see pp.19-22), so
+//read_address_a is just dec_n_id; reusing it drops a redundant n-field decode. The
+//bank-swap form (LDC/STC Rm_BANK) and the port-0 assignment are PREDECODED at fetch
+//(ifid.pd.rib / ifid.pd.need_a, bank-free - see pd_need_n): the old ID-time 3-source
+//hz-vs-dec compare cone fed the cen_n read-address captures (gpr_read_ctx / RAM
+//address input regs) - the decode->ctx half-cycle limiter. Now those captures see a
+//registered 2-bit select over the 1-LUT bank-qualified ids.
+assign  reads_inactive_bank = ifid.pd.rib;
+assign  gpr_read_address_a = dec_n_id;
+assign  gpr_read_address_b = reads_inactive_bank ? dec_bank_id : dec_m_id;
+assign  gpr_read0_address  = ifid.pd.need_a ? gpr_read_address_a : gpr_read_address_b;
+assign  gpr_read1_address  = gpr_read_address_b;
+
+always_comb begin
+    //ctrl_reg samples the registered WB packet on its own enabled edge.
+    o_CTRL_WE  = wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                 mawb.ctrl_dst != CTRL_NONE;
+    o_CTRL_DST = mawb.ctrl_dst;
+    o_CTRL_DATA= mawb.ctrl_data;
+
+    o_SR_T_WE  = wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                 mawb.ctrl_dst == CTRL_NONE && mawb.t_we;
+    o_SR_T     = mawb.t_data;
+    o_SR_S_WE  = wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                 mawb.ctrl_dst == CTRL_NONE && mawb.s_we;
+    o_SR_S     = mawb.s_data;
+    o_SR_MQ_WE = (wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                  mawb.ctrl_dst == CTRL_NONE) ? mawb.mq_we : 2'b00;
+    o_SR_MQ    = mawb.mq_data;
+end
+
+`ifdef HS3_TEST
+// synthesis translate_off
+initial begin
+    for(int i = 0; i < 65536; i++) begin
+        pd_route_t p;
+        logic ref_na;
+        p = pd_route(i[15:0]);
+        ref_na = (p.a_used  && pd_need_n(p.a_sel,  i[15:0])) ||
+                 (p.b_used  && pd_need_n(p.b_sel,  i[15:0])) ||
+                 (p.st_used && pd_need_n(p.st_sel, i[15:0]));
+        if(p.need_a !== ref_na)
+            $fatal(1, "pd need_a flat/selector mismatch: inst=%04x flat=%b sel=%b",
+                   i[15:0], p.need_a, ref_na);
+    end
+end
+
+
+//Reference-model check: the fetch-time bank-free predecode must equal the old ID-time
+//bank-qualified port classification for every live packet, in every bank state.
+always_comb begin
+    logic ref_need_a;
+    ref_need_a = 1'b0;
+    if(ifid.pd.a_used  && hz_a_id  != 5'd0 && hz_a_id  != 5'd8 && hz_a_id  == dec_n_id) ref_need_a = 1'b1;
+    if(ifid.pd.b_used  && hz_b_id  != 5'd0 && hz_b_id  != 5'd8 && hz_b_id  == dec_n_id) ref_need_a = 1'b1;
+    if(ifid.pd.st_used && hz_st_id != 5'd0 && hz_st_id != 5'd8 && hz_st_id == dec_n_id) ref_need_a = 1'b1;
+    if(ifid.valid && ifid.pd.need_a !== ref_need_a)
+        $fatal(1, "pd.need_a mismatch: inst=%04x pd=%b ref=%b", ifid.inst, ifid.pd.need_a, ref_need_a);
+end
+
+
+//Reference-model checks for the fetch-time HAZARD classification bits: each must equal
+//the old ID-time expression for every live packet (the 64-test suite covers the classes).
+always_comb begin
+    logic ref_sr, ref_mac, ref_cm;
+    ref_sr  = (ifid.inst[15:12] == 4'h0 && ifid.inst[7:0] == 8'h02) ||
+              (ifid.inst[15:12] == 4'h4 && ifid.inst[7:0] == 8'h03);
+    ref_mac = id_decode.mac_cmd != MAC_NONE ||
+              (ifid.inst[15:12] == 4'h0 && ifid.inst[3:0] == 4'hA &&
+               (ifid.inst[7:4] == 4'h0 || ifid.inst[7:4] == 4'h1)) ||
+              (ifid.inst[15:12] == 4'h4 && ifid.inst[3:0] == 4'h2 &&
+               (ifid.inst[7:4] == 4'h0 || ifid.inst[7:4] == 4'h1));
+    ref_cm  = id_decode.addr_op == ADDR_GBR_DISP || id_decode.addr_op == ADDR_GBR_INDEX ||
+              (ifid.inst[15:12] == 4'h0 && ifid.inst[3:0] == 4'h2)  ||
+              (ifid.inst[15:12] == 4'h4 && ifid.inst[3:0] == 4'h3)  ||
+              (ifid.inst[15:12] == 4'h0 && ifid.inst[7:0] == 8'h2A) ||
+              (ifid.inst[15:12] == 4'h4 && ifid.inst[7:0] == 8'h22) ||
+              (ifid.inst[15:12] == 4'h0 && (ifid.inst[7:0] == 8'h3A || ifid.inst[7:0] == 8'hFA)) ||
+              (ifid.inst[15:12] == 4'h4 && (ifid.inst[7:0] == 8'h32 || ifid.inst[7:0] == 8'hF2)) ||
+              (ifid.inst == 16'h00_0B) ||
+              (ifid.inst == 16'h00_2B);   //RTE reads SPC (EX target) and SSR
+    if(ifid.valid && ifid.pd.reads_sr !== ref_sr)
+        $fatal(1, "pd.reads_sr mismatch: inst=%04x pd=%b ref=%b", ifid.inst, ifid.pd.reads_sr, ref_sr);
+    if(ifid.valid && ifid.pd.uses_mac !== ref_mac)
+        $fatal(1, "pd.uses_mac mismatch: inst=%04x pd=%b ref=%b", ifid.inst, ifid.pd.uses_mac, ref_mac);
+    if(ifid.valid && ifid.pd.reads_cmisc !== ref_cm)
+        $fatal(1, "pd.reads_cmisc mismatch: inst=%04x pd=%b ref=%b", ifid.inst, ifid.pd.reads_cmisc, ref_cm);
+end
+
+//Reference-model checks for the fetch-time ADDR-OP class bits: each must equal the
+//old id_decode.addr_op expression for every live packet.
+always_comb begin
+    if(ifid.valid && ifid.pd.agbr !== (id_decode.addr_op == ADDR_GBR_DISP ||
+                                       id_decode.addr_op == ADDR_GBR_INDEX))
+        $fatal(1, "pd.agbr mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.agbr);
+    if(ifid.valid && ifid.pd.apc  !== (id_decode.addr_op == ADDR_PC_WORD ||
+                                       id_decode.addr_op == ADDR_PC_LONG))
+        $fatal(1, "pd.apc mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.apc);
+    if(ifid.valid && ifid.pd.pdec !== (id_decode.addr_op == ADDR_PREDEC))
+        $fatal(1, "pd.pdec mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.pdec);
+    if(ifid.valid && ifid.pd.gbrx !== (id_decode.addr_op == ADDR_GBR_INDEX))
+        $fatal(1, "pd.gbrx mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.gbrx);
+    if(ifid.valid && ifid.pd.bpc  !== (id_decode.branch_op == BR_BT  || id_decode.branch_op == BR_BF ||
+                                       id_decode.branch_op == BR_BRA || id_decode.branch_op == BR_BSR))
+        $fatal(1, "pd.bpc mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.bpc);
+    if(ifid.valid && ifid.pd.bctl !== (id_decode.branch_op == BR_RTS || id_decode.branch_op == BR_RTE))
+        $fatal(1, "pd.bctl mismatch: inst=%04x pd=%b", ifid.inst, ifid.pd.bctl);
+end
+
+//The registered bank mirror must equal the live SR-derived select on every live packet
+//(staleness may exist only inside redirect shadows, where IF/ID holds no instruction).
+//Exception: while an RTE is in flight the mirror legally LEADS the committed SR
+//(rte_pre_wb slot arm + rte_wr_wb lookahead + the o_RTE_VALID commit cycle) - the
+//slot and the held target must already use the restored bank (sw manual p.241).
+always_comb begin
+    if(ifid.valid && r_bank1 !== gpr_active_bank1 &&
+       !o_RTE_VALID && !(wb_valid && mawb.event_rte) &&
+       !(idex.valid && idex.event_rte) && !(exma.valid && exma.event_rte))
+        $fatal(1, "r_bank1 stale under live packet: r=%b sr=%b", r_bank1, gpr_active_bank1);
+end
+// synthesis translate_on
+`endif
+
+
+
+///////////////////////////////////////////////////////////
+//////  Instruction Fetch
+////
+
+/*
+    IF permits one outstanding request. Request PC advances after acceptance.
+    A taken branch in EX fires its target in that same cycle (EARLY TARGET FETCH,
+    see the br_spec note in the EX section): the request is tagged (tgt_pend), held
+    in the cache until the redirect edge (tgt_open), never dropped by that redirect,
+    and fetch_pc then lags the fetched target by one halfword (fpc_lag).
+    External redirect has priority over an EX branch redirect.
+    Redirected outstanding responses are accepted and discarded with fetch_drop.
+*/
+
+logic           branch_event;
+logic           branch_taken;  //resolved condition from EX
+logic           branch_delayed; //branch architecture preserves one delay slot
+logic   [31:0]  branch_target;
+logic           branch_redirect;
+logic           redirect_active;
+logic           early_i_req_raw_valid; //pre-IF request before D-priority suppression
+
+///////////////////////////////////////////////////////////
+//////  Unified L bus Adapter (IF+MA share one bus)
+////
+
+//The pipeline drives ONE address per cycle (the time-shared AGU output ea_addr_sum), and
+//L_BUS.req_fetch (= !l_is_data, D-priority) selects IF vs MA. These wires reconstruct the
+//pipeline's former separate I-bus / D-bus VIEWS so the fetch and MA logic below stay intact.
+//l_is_data and the L_BUS request drive are assigned lower down (after u_ma_seq, where
+//ma_second_access is declared). All plain scalars: the dual-CEN 4-rail machinery is gone.
+wire            i_rsp_valid = L_IBUS.rsp_valid;                    //fetch response present (SH-4 port: own bus)
+wire    [15:0]  i_rsp_inst  = L_IBUS.rsp_inst;                     //fetched opcode (I-only field)
+wire            i_rsp_fault = L_IBUS.rsp_ifault;                   //registered-flag product
+wire            d_rsp_valid = L_BUS.rsp_valid && !L_BUS.rsp_fetch; //data response present
+wire    [31:0]  d_rsp_rdata = L_BUS.rsp_rdata;
+wire            d_rsp_fault = L_BUS.rsp_dfault;                    //registered-flag product
+logic           i_rsp_ready;                                       //fetch consume (was I_BUS.rsp_ready)
+logic           d_rsp_ready;                                       //MA    consume (was D_BUS.rsp_ready)
+logic           if_accept;                                         //fetch response consumed this cycle
+logic           i_req_fire;                                        //fetch issued this cycle (0 on a data cycle)
+
+assign  redirect_active = i_REDIRECT_VALID || branch_redirect;
+
+//Predecode source routing in the fetch (response) cycle: pure carry-chain-free
+//classification of the arriving opcode, latched into ifid.pd so ID skips the ~3-level
+//decode on the hazard/issue cone. See int_pipe.md.
+pd_route_t      pd_fetch;
+assign  pd_fetch = pd_route(i_rsp_inst);
+
+//Sibling opcode + its predecode (second pd_route instance): both are captured into the
+//pair slot registers, so a pair-served IF/ID load is a pure register read - the serve
+//path adds NO depth to the rsp_inst -> predecode cone.
+wire    [15:0]  i_rsp_sib = L_IBUS.rsp_inst_sib;
+pd_route_t      pd_fetch_sib;
+assign  pd_fetch_sib = pd_route(i_rsp_sib);
+
+
+
+///////////////////////////////////////////////////////////
+//////  Instruction Decode
+////
+
+/*
+    Decode follows the 16-bit code map in manual table 2.12,
+    pp.50-52. "n" and "m" are the manual's Rn/Rm fields.
+    dec means decoded; id is the bank-qualified physical register identity.
+    Every unknown pattern remains illegal by default.
+*/
+
+logic   [3:0]   dec_n, dec_m;                  //encoded Rn and Rm fields
+logic   [4:0]   dec_n_id, dec_m_id, dec_r0_id; //physical GPR identities
+logic   [4:0]   dec_bank_id;                   //inactive R0_BANK-R7_BANK identity
+
+//Hazard-path source identities rebuilt from the PREDECODED selectors (ifid.pd) and the
+//current-bank dec_*_id. This 4:1 qualify (one LUT level) replaces the ~3-level decode on
+//the hazard/gpr-need cone that fed the decode->issue->cache victim_tag limiter. A sim
+//assertion (see below) proves hz_*_id === id_decode.src_*_id every issue.
+//REGISTERED at the IF/ID edge from the nx cone (see the capture block below the GPR
+//next-read addresses); the old live recompute survives only as the sim reference.
+logic   [4:0]   hz_a_id, hz_b_id, hz_st_id;
+
+`ifdef HS3_TEST
+// synthesis translate_off
+//The registered ids must equal the live bank-qualified recompute on every LIVE packet.
+//(Not every cycle: a mid-run reset clears these flops while the R7-unreset IF/ID data
+//lanes keep pre-reset garbage - harmless, every consumer is valid/we-gated.)
+always_comb begin
+    if(ifid.valid && hz_a_id  !== pd_qualify(ifid.pd.a_sel,  dec_n_id, dec_m_id, dec_r0_id, dec_bank_id))
+        $fatal(1, "hz_a_id stale: inst=%04x", ifid.inst);
+    if(ifid.valid && hz_b_id  !== pd_qualify(ifid.pd.b_sel,  dec_n_id, dec_m_id, dec_r0_id, dec_bank_id))
+        $fatal(1, "hz_b_id stale: inst=%04x", ifid.inst);
+    if(ifid.valid && hz_st_id !== pd_qualify(ifid.pd.st_sel, dec_n_id, dec_m_id, dec_r0_id, dec_bank_id))
+        $fatal(1, "hz_st_id stale: inst=%04x", ifid.inst);
+end
+// synthesis translate_on
+`endif
+
+assign  dec_n        = ifid.inst[11:8];
+assign  dec_m        = ifid.inst[7:4];
+
+//Bank select = the REGISTERED local mirror (see r_bank1), not the live cross-module o_SR.
+assign  dec_n_id     = active_gpr_id(dec_n, r_bank1);
+assign  dec_m_id     = active_gpr_id(dec_m, r_bank1);
+assign  dec_r0_id    = active_gpr_id(4'd0, r_bank1);
+
+//RTE-slot SR view for the ID-time STC read (sw manual 8.2.53 p.241: the slot uses
+//the RESTORED SR). Live while the RTE sits in EX (its slot is the decodee - the
+//slot cannot serialize on its own branch) and through the restore-commit pulse
+//(a late-issued slot, or a plain-slot target, captures there). The restored image
+//is exactly SSR & SR_MASK; a slot that modifies SR bits holds any later reader
+//via the id_reads_sr / sr_write_pending hazards, so this view is always exact.
+wire    [31:0]  sr_id_view = ((idex.valid && idex.event_rte) || o_RTE_VALID)
+                             ? (i_SSR & 32'h7000_13F3) : i_SR;
+
+//RTE-slot MD view for the EX privilege check (same law): the tight slot executes
+//in EX exactly while its RTE is in MA - in-order issue puts nothing else there -
+//and must be judged against the restored MD. A late slot runs after the commit.
+wire            ex_md_view = (exma.valid && exma.event_rte) ? i_SSR[30] : i_SR[30];
+assign  dec_bank_id  = inactive_bank_id(ifid.inst[6:4], r_bank1);
+
+///////////////////////////////////////////////////////////
+//////  FPU registers (SH-4 port)
+////
+//FR0-15 of both banks (physical {bank, n}: FPSCR.FR picks the bank FRn names, XFn is the other),
+//FPUL and FPSCR. Written only at WB, from the packet (FOP_DATA) or by an internal move decoded
+//from the opcode (FOP_INT); ID reads them only behind the value and mode interlocks (fpu_val_hz,
+//fpu_mode), so no forwarding.
+//The registers themselves are in small RAMs (sh4_fpr.sv, 2026-12-05; 1,024 flip-flops with their read multiplexers were
+//about 2,100 ALMs): two halves by FRn's bit 0, one write into each a clock, a copy per reader (fr_*). WB's words and
+//moves are written first; a result from the background in a clock its half is free (bgf_wr), FTRV's four in two.
+wire    [31:0]  fr_st, fr_a, fr_b, fr_c, fr_mv_e, fr_mv_o;
+wire    [127:0] fr_fvn, fr_fvm, fr_xrow;
+wire    [1023:0] fr_dbg;                //(every register, for the trace bench only)
+logic           fr_e_we, fr_o_we;
+logic   [3:0]   fr_e_wa, fr_o_wa;
+logic   [31:0]  fr_e_wd, fr_o_wd;
+logic   [127:0] fpu_res4;               //SH-4 port: FTRV's four results (sh4_fpu.sv), held until the next FTRV
+logic   [31:0]  fpul_r;
+logic   [31:0]  fpscr_r;        //RM [1:0], flags, enables, cause, DN 18, PR 19, SZ 20, FR 21
+
+//FPU arithmetic in the background (see "FPU arithmetic" below): one operation whose packet has left MA
+//and whose result is not yet in its register. bgf_dst is its register: FRn, or FR(n+3) for FIPR, with
+//bit 4 the physical bank it had at the start (FRCHG and FPSCR loads behind it need not wait); bit 5 for
+//FTRV's four, FR(n)..FR(n+3) (bits 3:2 n).
+logic           bgf_busy /*verilator public_flat_rd*/;
+logic           bgf_armed;      //its packet is in WB (an interrupt there drops it)
+logic           bgf_ready /*verilator public_flat_rd*/;  //the unit is done; the result waits for the register write port
+logic   [5:0]   bgf_dst /*verilator public_flat_rd*/;
+wire            bgf_wr;         //the result is written this clock
+logic   [31:0]  fpu_res;
+logic           fpu_done;
+//The divider's operation in the background (FDIV, FSQRT, FSRRA: "the divider" below), as bgf_* (no FTRV in it)
+logic           bgd_busy /*verilator public_flat_rd*/;
+logic           bgd_armed;
+logic           bgd_ready /*verilator public_flat_rd*/;
+logic   [4:0]   bgd_dst /*verilator public_flat_rd*/;  //{bank, n}
+wire            bgd_wr;
+logic   [31:0]  div_res;
+logic           div_done;
+
+//Register-pair FMOV micro-ops (FPSCR.SZ = 1, F.6-F.B): the first issue leaves the instruction in
+//IF/ID and sets split_q; the second consumes it. Every IF/ID-free test uses id_consume. The first
+//half carries fpu_first: no interrupt is accepted after it (the delayed-branch defer).
+logic           split_q;
+wire            id_fsca        = ifid.inst[15:12] == 4'hF && !ifid.inst[8] && ifid.inst[7:0] == 8'hFD;
+wire            id_split_first = ifid.valid && ifid.inst[15:12] == 4'hF && !split_q &&
+                                 ((fpscr_r[20] && (ifid.inst[3:2] == 2'b10 || ifid.inst[3:1] == 3'b011)) ||
+                                  id_fsca);
+//The second half of an @(R0,Rm) / @(R0,Rn) pair: R0 + Rm + 4. A pair's address is 8-aligned (an
+//address error otherwise), so the sum's bit 2 is set after the AGU's adder rather than adding 4
+//(idex_pair4_agu / _idx below, on bit 2 of the address only: low in the carry chain).
+wire            id_pair4       = fpscr_r[20] && split_q && ifid.inst[15:12] == 4'hF && ifid.inst[3:1] == 3'b011;
+
+//FSCA's table (tools/sh4_fsca/mkfsca.py: 0x10000 little-endian floats, sin(i * 2pi / 65536)), read
+//uncached through the data bus at physical 0x18000000 (area 6, unused on the Atomiswave), where
+//the system maps it to DDR3.
+localparam logic [31:0] FSCA_BASE = 32'hB800_0000;
+wire            id_consume     = id_issue && !id_split_first;
+//A first half issuing as a delay slot: its branch redirects at this same edge (branch_event is the
+//branch leaving EX), and IF/ID must survive that clear for the second half. An early-fetched target
+//is not inserted then; it stays held (tgt_open) until the second half frees IF/ID. split_slot and
+//split_taken carry the slot marking to the second half.
+wire            split_keep     = id_issue && id_split_first;
+logic           split_slot, split_taken;
+
+//An FPU store's data word, on the store-data mux (early_st_final): FRm, or the pair half this
+//micro-op writes (@-Rn writes FR(2m+1) first), or FPUL / FPSCR for STS.L.
+wire    [3:0]   st_fidx  = fpscr_r[20] ? {ifid.inst[7:5], ifid.inst[3:0] == 4'hB ? !split_q : split_q}
+                                       : ifid.inst[7:4];
+wire            st_fbank = fpscr_r[21] ^ (fpscr_r[20] & ifid.inst[4]);
+//An FPU store reading the register a background result goes to takes that result from its unit's result register as
+//soon as it is ready (2026-12-05), done or waiting for its half: it was held in ID until a clock after the write.
+//(fbg_m without fbg_n: the stores, F.7/A/B; FTRV's four are left to wait.) The ready flags are registered state, so
+//the hazard below stays off the write's own late terms.
+wire            st_store   = ifid.pd.fbg_m && !ifid.pd.fbg_n;
+wire            bgf_rdy_r  = bgf_ready || (fpu_done && bgf_busy && !bgf_armed);
+wire            bgd_rdy_r  = bgd_ready || (div_done && bgd_busy && !bgd_armed);
+wire            st_fwd_f   = st_store && bgf_rdy_r && !bgf_dst[5] && {st_fbank, st_fidx} == bgf_dst[4:0];
+wire            st_fwd_d   = st_store && bgd_rdy_r && {st_fbank, st_fidx} == bgd_dst;
+wire    [31:0]  id_fpu_sdata = ifid.inst[15:12] != 4'hF ? (ifid.inst[4] ? fpul_r : fpscr_r) :
+                               st_fwd_f ? fpu_res : st_fwd_d ? div_res : fr_st;   //(the st port: {st_fbank, st_fidx})
+
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        split_q     <= 1'b0;
+        split_slot  <= 1'b0;
+        split_taken <= 1'b0;
+    end
+    else if(cen) begin
+        if(ifid_zero || ifid_ld || pair_serve) split_q <= 1'b0;     //IF/ID emptied or replaced
+        else if(split_keep) begin
+            split_q     <= 1'b1;
+            split_slot  <= branch_event && branch_delayed;
+            split_taken <= branch_taken;
+        end
+    end
+end
+
+wire            fpu_commit = cen && wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                             mawb.fpu_op != FOP_NONE;
+wire    [3:0]   wb_fn = mawb.inst[11:8];
+wire    [3:0]   wb_fm = mawb.inst[7:4];
+wire            wb_fr = fpscr_r[21];
+wire            wb_sz = fpscr_r[20];
+wire            wb_pr = fpscr_r[19];
+
+//The register file's writes (sh4_fpr.sv: one into each half a clock). WB's first: a packet's word (FOP_DATA, one
+//register), or a move done from the opcode (FOP_INT: FMOV FRm,FRn, a pair of halves with SZ = 1, FSTS, FNEG, FABS,
+//FLDI); then a result from the background into a half WB leaves free (bgf_wr; FTRV's four two a clock, fr4_ph: FR n+0
+//and n+1 first, then n+2 and n+3). Whether WB may write a half is from its packet's registered fields (wb_he, wb_ho),
+//written or not: the commit's late terms (the interrupt redirect) stay off the background write and the halves' write
+//selects (a path that missed 115.7 MHz when it reached every FPU register's write multiplexer).
+wire            wb_int  = mawb.fpu_op == FOP_INT;
+wire            wb_fmov = mawb.inst[3:0] == 4'hC;           //FOP_INT: FMOV FRm,FRn; else the F.D group by wb_fm
+wire            fw_hold = wb_valid && !mawb.fault && mawb.fpu_op == FOP_DATA && !mawb.fpu_dst[5];
+wire            fw_wb   = fpu_commit && mawb.fpu_op == FOP_DATA && !mawb.fpu_dst[5];
+//A FOP_INT move's halves (odd: the odd half), from its opcode and FPSCR's SZ and PR
+function automatic logic fwi_half(input logic [15:0] inst, input logic sz, input logic pr, input logic odd);
+    logic [3:0] fn, fm;
+    fn = inst[11:8]; fm = inst[7:4];
+    if(inst[3:0] == 4'hC) fwi_half = sz || (fn[0] == odd);                     //FMOV FRm,FRn: a pair with SZ = 1
+    else if(fm == 4'h5)   fwi_half = odd ? (!pr && fn[0]) : (pr || !fn[0]);    //FABS: DRn's first with PR = 1
+    else fwi_half = (fm == 4'h0 || fm == 4'h4 || ((fm == 4'h8 || fm == 4'h9) && !pr)) && fn[0] == odd;
+endfunction
+//WB's writes into the halves come decoded with the packet (2026-12-05: mawb.fw_*, set as it leaves MA): the decode of
+//WB's opcode and FPU fields sat between mawb and the background write (op_bgwr, bgf_wr), and so before the operands of
+//an FCMP in MA, its T, the running T (73.6 MHz worst paths), and since 86f7325 before MA's completion. The decode
+//takes SZ and PR as they will be in WB (fw_sz, fw_pr): an FSCHG or LDS ...,FPSCR committing in WB as the packet leaves
+//MA changes them, and an FPU register move does not wait for it in ID (FMOV FR1,FR0 right after an FSCHG). A commit
+//the redirect drops takes the packet with it, so its own late terms stay out.
+wire            wb_fpscr_ld = wb_valid && !mawb.fault && mawb.fpu_op == FOP_DATA && mawb.fpu_dst[5] && mawb.fpu_dst[0];
+wire            wb_fschg    = wb_valid && !mawb.fault && wb_int && !wb_fmov && wb_fm == 4'hF && wb_fn == 4'h3;
+wire            wb_frchg    = wb_valid && !mawb.fault && wb_int && !wb_fmov && wb_fm == 4'hF && wb_fn != 4'h3;
+wire            fw_sz   = wb_fpscr_ld ? mawb.gpr0_data[20] : wb_fschg ? !wb_sz : wb_sz;
+wire            fw_pr   = wb_fpscr_ld ? mawb.gpr0_data[19] : wb_pr;
+wire            fw_fr   = wb_fpscr_ld ? mawb.gpr0_data[21] : wb_frchg ? !wb_fr : wb_fr;
+//WB's moves read their source through the file's move port, an entry of each half (a pair's two, or one register).
+//The entry comes with the packet too (mawb.fw_mva, FR as WB will have it: fw_fr): from FPSCR.FR and WB's opcode it was
+//before the port's address, and so before an FMOV's word forwarded to an FCMP in MA, its T and the running T (r seed
+//4's worst paths, 2026-12-05)
+function automatic logic [3:0] mv_entry(input logic [15:0] inst, input logic fr, input logic sz);
+    if(inst[3:0] == 4'hC) mv_entry = {fr ^ (sz && inst[4]), inst[7:5]};    //FMOV FRm,FRn: FRm (with SZ = 1 a pair, XD the other bank)
+    else                  mv_entry = {fr, inst[11:9]};                     //the F.D group: FRn
+endfunction
+wire            wi_e    = mawb.fw_ie;
+wire            wi_o    = mawb.fw_io;
+wire            wb_he   = wb_valid && mawb.fw_he;
+wire            wb_ho   = wb_valid && mawb.fw_ho;
+wire            wb_pair = mawb.fw_pair;     //FMOV FRm,FRn with SZ = 1: a pair of halves
+// synthesis translate_off
+always_ff @(posedge i_CLK) begin
+    if(i_RST_n && wb_valid && !mawb.fault &&
+       ((wb_int && (mawb.fw_ie !== fwi_half(mawb.inst, wb_sz, wb_pr, 1'b0) ||
+                    mawb.fw_io !== fwi_half(mawb.inst, wb_sz, wb_pr, 1'b1) ||
+                    mawb.fw_pair !== (wb_fmov && wb_sz) ||
+                    mawb.fw_mva !== mv_entry(mawb.inst, wb_fr, wb_sz))) ||
+        mawb.fw_he !== ((mawb.fpu_op == FOP_DATA && !mawb.fpu_dst[5] && !mawb.fpu_dst[0]) ||
+                        (wb_int && fwi_half(mawb.inst, wb_sz, wb_pr, 1'b0))) ||
+        mawb.fw_ho !== ((mawb.fpu_op == FOP_DATA && !mawb.fpu_dst[5] && mawb.fpu_dst[0]) ||
+                        (wb_int && fwi_half(mawb.inst, wb_sz, wb_pr, 1'b1)))))
+        $fatal(1, "WB's FPU write decode taken in MA differs from WB's own: inst=%04x", mawb.inst);
+end
+// synthesis translate_on
+wire            bg_rdy  = bgf_ready || (fpu_done && bgf_busy && !bgf_armed);
+logic           fr4_ph;                 //FTRV's first two results written, the other two next
+wire            bg_free = bgf_dst[5] ? !wb_he && !wb_ho : bgf_dst[0] ? !wb_ho : !wb_he;
+assign          bgf_wr  = bg_rdy && bg_free && (!bgf_dst[5] || fr4_ph);
+wire            fr4_go  = bg_rdy && bg_free && bgf_dst[5] && !fr4_ph;
+//the divider's result: in a clock its half is free of WB and the main unit has none to write
+wire            bgd_rdy = bgd_ready || (div_done && bgd_busy && !bgd_armed);
+assign          bgd_wr  = bgd_rdy && (bgd_dst[0] ? !wb_ho : !wb_he) && !bg_rdy;
+wire    [3:0]   mv_en   = mawb.fw_mva;      //WB's move port entry (mv_entry, above)
+wire    [31:0]  mv_src  = (wb_fmov ? wb_fm[0] : wb_fn[0] && !(wb_fm == 4'h5 && wb_pr)) ? fr_mv_o : fr_mv_e;
+//WB's words into the halves this clock, as the write below takes them, from the packet's registered fields (wb_he,
+//wb_ho say whether; no commit in it: a WB the redirect drops takes its readers with it): for the units' operands
+logic   [3:0]   wbf_ea, wbf_oa;
+logic   [31:0]  wbf_ed, wbf_od;
+always_comb begin
+    logic [31:0] v1;
+    v1 = 32'd0;
+    if(wb_fmov) v1 = mv_src;
+    else case(wb_fm)
+        4'h0:    v1 = fpul_r;
+        4'h4:    v1 = mv_src ^ 32'h8000_0000;
+        4'h5:    v1 = mv_src & 32'h7FFF_FFFF;
+        4'h9:    v1 = 32'h3F80_0000;
+        default: v1 = 32'd0;
+    endcase
+    if(mawb.fpu_op == FOP_DATA) begin
+        wbf_ea = {wb_fr ^ mawb.fpu_dst[4], mawb.fpu_dst[3:1]}; wbf_ed = mawb.gpr0_data; wbf_od = mawb.gpr0_data;
+    end
+    else if(wb_pair) begin
+        wbf_ea = {wb_fr ^ wb_fn[0], wb_fn[3:1]}; wbf_ed = fr_mv_e; wbf_od = fr_mv_o;
+    end
+    else begin
+        wbf_ea = {wb_fr, wb_fn[3:1]}; wbf_ed = v1; wbf_od = v1;
+    end
+    wbf_oa = wbf_ea;
+end
+always_comb begin
+    logic [31:0] wv;
+    wv = 32'd0;
+    fr_e_we = 1'b0; fr_e_wa = 4'd0; fr_e_wd = 32'd0;
+    fr_o_we = 1'b0; fr_o_wa = 4'd0; fr_o_wd = 32'd0;
+    //the background first, WB over it (they never meet in a half: bg_free)
+    if(bgd_wr) begin
+        if(bgd_dst[0]) begin fr_o_we = 1'b1; fr_o_wa = bgd_dst[4:1]; fr_o_wd = div_res; end
+        else           begin fr_e_we = 1'b1; fr_e_wa = bgd_dst[4:1]; fr_e_wd = div_res; end
+    end
+    if(bgf_wr && !bgf_dst[5]) begin
+        if(bgf_dst[0]) begin fr_o_we = 1'b1; fr_o_wa = {bgf_dst[4], bgf_dst[3:1]}; fr_o_wd = fpu_res; end
+        else           begin fr_e_we = 1'b1; fr_e_wa = {bgf_dst[4], bgf_dst[3:1]}; fr_e_wd = fpu_res; end
+    end
+    if((bgf_wr && bgf_dst[5]) || fr4_go) begin
+        fr_e_we = 1'b1; fr_e_wa = {bgf_dst[4], bgf_dst[3:2], fr4_ph}; fr_e_wd = fpu_res4[64 * fr4_ph +: 32];
+        fr_o_we = 1'b1; fr_o_wa = {bgf_dst[4], bgf_dst[3:2], fr4_ph}; fr_o_wd = fpu_res4[64 * fr4_ph + 32 +: 32];
+    end
+    if(fw_wb) begin
+        if(mawb.fpu_dst[0]) begin fr_o_we = 1'b1; fr_o_wa = {wb_fr ^ mawb.fpu_dst[4], mawb.fpu_dst[3:1]}; fr_o_wd = mawb.gpr0_data; end
+        else                begin fr_e_we = 1'b1; fr_e_wa = {wb_fr ^ mawb.fpu_dst[4], mawb.fpu_dst[3:1]}; fr_e_wd = mawb.gpr0_data; end
+    end
+    if(fpu_commit && wb_int) begin
+        if(wb_pair) begin
+            //FMOV with SZ = 1: a pair, bit 0 of each field picking XD (the other bank)
+            fr_e_we = 1'b1; fr_e_wa = {wb_fr ^ wb_fn[0], wb_fn[3:1]}; fr_e_wd = fr_mv_e;
+            fr_o_we = 1'b1; fr_o_wa = {wb_fr ^ wb_fn[0], wb_fn[3:1]}; fr_o_wd = fr_mv_o;
+        end
+        else begin
+            //one register: FRn, or DRn's first for FABS with PR = 1
+            wv = 32'd0;
+            if(wb_fmov) wv = mv_src;                                    //FMOV FRm,FRn
+            else case(wb_fm)                                            //the F.D group, as Flycast's interpreter does them
+                4'h0:    wv = fpul_r;                                   //FSTS FPUL,FRn
+                4'h4:    wv = mv_src ^ 32'h8000_0000;                   //FNEG
+                4'h5:    wv = mv_src & 32'h7FFF_FFFF;                   //FABS FRn, DRn
+                4'h9:    wv = 32'h3F80_0000;                            //FLDI1 (FLDI0: 0)
+                default: wv = 32'd0;
+            endcase
+            if(wi_e) begin fr_e_we = 1'b1; fr_e_wa = {wb_fr, wb_fn[3:1]}; fr_e_wd = wv; end
+            if(wi_o) begin fr_o_we = 1'b1; fr_o_wa = {wb_fr, wb_fn[3:1]}; fr_o_wd = wv; end
+        end
+    end
+end
+
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        fpul_r  <= 32'd0;
+        fpscr_r <= 32'h0004_0001;   //SH-4 reset value
+        fr4_ph  <= 1'b0;
+    end
+    else begin
+        if(bgf_kill || bgf_wr) fr4_ph <= 1'b0;
+        else if(fr4_go)        fr4_ph <= 1'b1;
+        if(!fpu_commit) begin end
+        else if(mawb.fpu_op == FOP_DATA) begin
+            if(mawb.fpu_dst[5]) begin
+                if(mawb.fpu_dst[0]) fpscr_r <= mawb.gpr0_data & 32'h003F_FFFF;
+                else                fpul_r  <= mawb.gpr0_data;
+            end
+        end
+        else if(wb_int && !wb_fmov) begin
+            case(wb_fm)
+                4'h1: fpul_r <= mv_src;                                         //FLDS FRm,FPUL
+                4'hF: if(wb_fn == 4'h3) fpscr_r[20] <= !wb_sz;                  //FSCHG
+                      else              fpscr_r[21] <= !wb_fr;                  //FRCHG
+                default: ;
+            endcase
+        end
+    end
+end
+
+
+//FPU state for the trace bench (no hardware use)
+assign  o_FPUL  = fpul_r;
+assign  o_FPSCR = fpscr_r;
+`ifdef VERILATOR
+genvar g_fo;
+generate for(g_fo = 0; g_fo < 32; g_fo = g_fo + 1) begin : g_fpr_out
+    assign o_FPR[32*g_fo +: 32] = fr_dbg[32*g_fo +: 32];
+end endgenerate
+`else
+assign  o_FPR = '0;
+`endif
+
+always_comb begin
+    //Defaults describe an illegal, side-effect-free instruction packet.
+    id_decode               = '0;
+    id_decode.valid         = ifid.valid;
+    id_decode.pc            = ifid.pc;
+    id_decode.inst          = ifid.inst;
+    id_decode.delay_slot    = ifid.delay_slot;
+    id_decode.alu_op        = ALU_PASS_A;
+    id_decode.mem_op        = MEM_NONE;
+    id_decode.mem_size      = SIZE_LONG;
+    id_decode.addr_op       = ADDR_NONE;
+    id_decode.load_signed   = 1'b1;
+    id_decode.branch_op     = BR_NONE;
+    id_decode.illegal       = ifid.valid;
+    id_decode.fetch_fault   = ifid.fetch_fault;
+
+    //The high nibble selects the major family in table 2.12.
+    case(ifid.inst[15:12])
+        4'h0: begin
+            //System, indexed-memory, multiply, and register-branch encodings.
+            case(ifid.inst[3:0])
+                4'h3: begin
+                    if(ifid.inst[7:4] == 4'h0) begin
+                        id_decode.illegal        = 1'b0;
+                        id_decode.branch_op      = BR_BSRF;
+                        id_decode.branch_delayed = 1'b1;
+                        id_decode.pr_link        = 1'b1;
+                        id_decode.src_a_used     = 1'b1;
+                        id_decode.src_a_id       = dec_n_id;
+                        id_decode.immediate      = ifid.pc + 32'd4;  //pc+4 base; EX adds Rn (2-input)
+                    end
+                    else if(ifid.inst[7:4] == 4'h2) begin
+                        id_decode.illegal        = 1'b0;
+                        id_decode.branch_op      = BR_BRAF;
+                        id_decode.branch_delayed = 1'b1;
+                        id_decode.src_a_used     = 1'b1;
+                        id_decode.src_a_id       = dec_n_id;
+                        id_decode.immediate      = ifid.pc + 32'd4;  //pc+4 base; EX adds Rn (2-input)
+                    end
+                    else if(ifid.inst[7:4] == 4'h8 || ifid.inst[7:4] == 4'h9 ||
+                            ifid.inst[7:4] == 4'hA || ifid.inst[7:4] == 4'hB) begin
+                        //PREF @Rn: allocate the cache line containing Rn. No data is
+                        //returned, no register is written, and it never faults; the
+                        //cache is told via the o_D_PREF sideband. See sw manual 8.2.48.
+                        //SH-4 port: OCBI / OCBP / OCBWB @Rn ride the same request, with
+                        //inst[5:4] (1, 2, 3) on the o_D_CBOP sideband: the cache invalidates,
+                        //purges or writes back the line (rtl/sh4/sh4_cache.sv).
+                        id_decode.illegal    = 1'b0;
+                        id_decode.mem_op     = MEM_PREF;
+                        id_decode.mem_size   = SIZE_LONG;
+                        id_decode.addr_op    = ADDR_REG;
+                        id_decode.src_a_used = 1'b1;
+                        id_decode.src_a_id   = dec_n_id;
+                    end
+                    else if(ifid.inst[7:4] == 4'hC) begin
+                        //SH-4 port: MOVCA.L R0,@Rn: a longword store marked on the o_D_MOVCA
+                        //sideband, so the cache allocates its line without reading it.
+                        id_decode.illegal    = 1'b0;
+                        id_decode.mem_op     = MEM_STORE;
+                        id_decode.mem_size   = SIZE_LONG;
+                        id_decode.addr_op    = ADDR_REG;
+                        id_decode.src_a_used = 1'b1;
+                        id_decode.src_a_id   = dec_n_id;
+                        id_decode.store_used = 1'b1;
+                        id_decode.store_id   = dec_r0_id;
+                    end
+                end
+                4'h2: begin
+                    //STC selectors follow software manual section 8.2.67, pp.261-263.
+                    if(ifid.inst[7:4] <= 4'h4) begin
+                        id_decode.illegal    = 1'b0;
+                        id_decode.privileged = ifid.inst[7:4] != 4'h1;
+                        id_decode.alu_op     = ALU_PASS_B;
+                        id_decode.immediate  = control_read_value(ifid.inst[6:4],
+                                                                  sr_id_view, i_GBR, i_VBR, i_SSR, i_SPC);
+                        id_decode.gpr0_we    = 1'b1;
+                        id_decode.gpr0_dst   = dec_n_id;
+                    end
+                    else if(ifid.inst[7]) begin
+                        id_decode.illegal    = 1'b0;
+                        id_decode.privileged = 1'b1;
+                        id_decode.src_a_used = 1'b1;
+                        id_decode.src_a_id   = dec_bank_id;
+                        id_decode.alu_op     = ALU_PASS_A;
+                        id_decode.gpr0_we    = 1'b1;
+                        id_decode.gpr0_dst   = dec_n_id;
+                    end
+                end
+                4'h4, 4'h5, 4'h6: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mem_op      = MEM_STORE;
+                    id_decode.mem_size    = mem_size_t'(ifid.inst[1:0]);
+                    id_decode.addr_op     = ADDR_INDEX;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.src_b_used  = 1'b1;
+                    id_decode.src_b_id    = dec_r0_id;
+                    id_decode.store_used  = 1'b1;
+                    id_decode.store_id    = dec_m_id;
+                end
+                4'h7: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mac_cmd     = MAC_MULL;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.src_b_used  = 1'b1;
+                    id_decode.src_b_id    = dec_m_id;
+                end
+                4'h8: begin
+                    case(ifid.inst)
+                        16'h0008: begin id_decode.illegal = 1'b0; id_decode.t_write_decode = 1'b1; id_decode.t_decode_value = 1'b0; end
+                        16'h0018: begin id_decode.illegal = 1'b0; id_decode.t_write_decode = 1'b1; id_decode.t_decode_value = 1'b1; end
+                        16'h0028: begin id_decode.illegal = 1'b0; id_decode.mac_cmd = MAC_CLEAR; end
+                        16'h0038: begin id_decode.illegal = 1'b0; id_decode.event_ldtlb = 1'b1; id_decode.privileged = 1'b1; end
+                        16'h0048: begin id_decode.illegal = 1'b0; id_decode.s_write_decode = 1'b1; id_decode.s_decode_value = 1'b0; end
+                        16'h0058: begin id_decode.illegal = 1'b0; id_decode.s_write_decode = 1'b1; id_decode.s_decode_value = 1'b1; end
+                        default: begin end
+                    endcase
+                end
+                4'h9: begin
+                    if(ifid.inst == 16'h0019) begin
+                        //DIV0U clears M/Q/T; software manual section 8.2.18, p.172.
+                        id_decode.illegal = 1'b0;
+                        id_decode.div_op  = DIV_INIT_UNSIGNED;
+                    end
+                    else if(ifid.inst == 16'h0009) begin
+                        id_decode.illegal = 1'b0;
+                    end
+                    else if(ifid.inst[7:0] == 8'h29) begin
+                        id_decode.illegal  = 1'b0;
+                        id_decode.alu_op   = ALU_MOVT;
+                        id_decode.gpr0_we  = 1'b1;
+                        id_decode.gpr0_dst = dec_n_id;
+                    end
+                end
+                4'hA: begin
+                    if(ifid.inst[7:0] == 8'h0A || ifid.inst[7:0] == 8'h1A || ifid.inst[7:0] == 8'h2A) begin
+                        id_decode.illegal  = 1'b0;
+                        id_decode.alu_op   = ALU_PASS_B;
+                        id_decode.gpr0_we  = 1'b1;
+                        id_decode.gpr0_dst = dec_n_id;
+                        case(ifid.inst[7:4])
+                            4'h0: id_decode.immediate = mach_id;
+                            4'h1: id_decode.immediate = macl_id;
+                            default: id_decode.immediate = pr_id;
+                        endcase
+                    end
+                    else if(ifid.inst[7:0] == 8'h3A || ifid.inst[7:0] == 8'hFA) begin
+                        //SH-4 port: STC SGR,Rn (0n3A) / STC DBR,Rn (0nFA), privileged.
+                        id_decode.illegal    = 1'b0;
+                        id_decode.privileged = 1'b1;
+                        id_decode.alu_op     = ALU_PASS_B;
+                        id_decode.gpr0_we    = 1'b1;
+                        id_decode.gpr0_dst   = dec_n_id;
+                        id_decode.immediate  = ifid.inst[7] ? i_DBR : i_SGR;
+                    end
+                    else if(ifid.inst[7:0] == 8'h5A || ifid.inst[7:0] == 8'h6A) begin
+                        //SH-4 port: STS FPUL,Rn / STS FPSCR,Rn (fpu_rd interlock).
+                        id_decode.illegal   = 1'b0;
+                        id_decode.alu_op    = ALU_PASS_B;
+                        id_decode.gpr0_we   = 1'b1;
+                        id_decode.gpr0_dst  = dec_n_id;
+                        id_decode.immediate = ifid.inst[4] ? fpul_r : fpscr_r;
+                    end
+                end
+                4'hB: begin
+                    case(ifid.inst)
+                        16'h000B: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_RTS; id_decode.branch_delayed = 1'b1; end
+                        16'h001B: begin id_decode.illegal = 1'b0; id_decode.event_sleep = 1'b1; id_decode.privileged = 1'b1; end
+                        16'h002B: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_RTE; id_decode.branch_delayed = 1'b1; id_decode.event_rte = 1'b1; id_decode.privileged = 1'b1; end
+                        default: begin end
+                    endcase
+                end
+                4'hC, 4'hD, 4'hE: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mem_op      = MEM_LOAD;
+                    id_decode.mem_size    = mem_size_t'(ifid.inst[1:0]);
+                    id_decode.addr_op     = ADDR_INDEX;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_m_id;
+                    id_decode.src_b_used  = 1'b1;
+                    id_decode.src_b_id    = dec_r0_id;
+                    id_decode.gpr0_we     = 1'b1;
+                    id_decode.gpr0_dst    = dec_n_id;
+                end
+                4'hF: begin
+                    //Source: hardware manual table 2.7, pp.40-42.
+                    //MAC.L reads @Rn then @Rm, increments both by four, and accumulates.
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mem_op      = MEM_MAC;
+                    id_decode.mem_size    = SIZE_LONG;
+                    id_decode.addr_op     = ADDR_MAC;
+                    id_decode.mac_cmd     = MAC_ACCUM_L;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.src_b_used  = 1'b1;
+                    id_decode.src_b_id    = dec_m_id;
+                    id_decode.gpr0_we     = 1'b1;
+                    id_decode.gpr0_dst    = dec_n_id;
+                    id_decode.gpr1_we     = dec_n_id != dec_m_id;
+                    id_decode.gpr1_dst    = dec_m_id;
+                end
+                default: begin end
+            endcase
+        end
+        4'h1: begin
+            //MOV.L Rm,@(disp,Rn); displacement is scaled by four.
+            id_decode.illegal     = 1'b0;
+            id_decode.mem_op      = MEM_STORE;
+            id_decode.mem_size    = SIZE_LONG;
+            id_decode.addr_op     = ADDR_DISP;
+            id_decode.immediate   = {26'd0, ifid.inst[3:0], 2'b00};
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_n_id;
+            id_decode.store_used  = 1'b1;
+            id_decode.store_id    = dec_m_id;
+        end
+        4'h2: begin
+            //Register stores, logical operations, XTRCT, and word multiplies.
+            case(ifid.inst[3:0])
+                4'h0, 4'h1, 4'h2: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mem_op      = MEM_STORE;
+                    id_decode.mem_size    = mem_size_t'(ifid.inst[1:0]);
+                    id_decode.addr_op     = ADDR_REG;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.store_used  = 1'b1;
+                    id_decode.store_id    = dec_m_id;
+                end
+                4'h4, 4'h5, 4'h6: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.mem_op      = MEM_STORE;
+                    id_decode.mem_size    = mem_size_t'(ifid.inst[1:0]);
+                    id_decode.addr_op     = ADDR_PREDEC;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.store_used  = 1'b1;
+                    id_decode.store_id    = dec_m_id;
+                    id_decode.gpr1_we     = 1'b1;
+                    id_decode.gpr1_dst    = dec_n_id;
+                end
+                4'h8, 4'h9, 4'hA, 4'hB: begin
+                    id_decode.illegal     = 1'b0;
+                    id_decode.src_a_used  = 1'b1;
+                    id_decode.src_a_id    = dec_n_id;
+                    id_decode.src_b_used  = 1'b1;
+                    id_decode.src_b_id    = dec_m_id;
+                    id_decode.gpr0_we     = ifid.inst[3:0] != 4'h8;
+                    id_decode.gpr0_dst    = dec_n_id;
+                    case(ifid.inst[3:0])
+                        4'h8: id_decode.alu_op = ALU_TST;
+                        4'h9: id_decode.alu_op = ALU_AND;
+                        4'hA: id_decode.alu_op = ALU_XOR;
+                        default: id_decode.alu_op = ALU_OR;
+                    endcase
+                end
+                4'hC: begin
+                    id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_STR;
+                    id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_n_id;
+                    id_decode.src_b_used = 1'b1; id_decode.src_b_id = dec_m_id;
+                end
+                4'hD: begin
+                    id_decode.illegal = 1'b0; id_decode.alu_op = ALU_XTRCT; id_decode.gpr0_we = 1'b1; id_decode.gpr0_dst = dec_n_id;
+                    id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_n_id;
+                    id_decode.src_b_used = 1'b1; id_decode.src_b_id = dec_m_id;
+                end
+                4'h7: begin
+                    //DIV0S initializes M/Q/T; software manual section 8.2.17, p.171.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.div_op     = DIV_INIT_SIGNED;
+                    id_decode.src_a_used = 1'b1;
+                    id_decode.src_a_id   = dec_n_id;
+                    id_decode.src_b_used = 1'b1;
+                    id_decode.src_b_id   = dec_m_id;
+                end
+                4'hE, 4'hF: begin
+                    id_decode.illegal = 1'b0; id_decode.mac_cmd = ifid.inst[0] ? MAC_MULS_W : MAC_MULU_W;
+                    id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_n_id;
+                    id_decode.src_b_used = 1'b1; id_decode.src_b_id = dec_m_id;
+                end
+                default: begin end
+            endcase
+        end
+        4'h3: begin
+            //Two-register arithmetic and comparisons; see manual table 2.7.
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_n_id;
+            id_decode.src_b_used  = 1'b1;
+            id_decode.src_b_id    = dec_m_id;
+            id_decode.gpr0_dst    = dec_n_id;
+            case(ifid.inst[3:0])
+                4'h0: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_EQ; end
+                4'h2: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_HS; end
+                4'h3: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_GE; end
+                4'h4: begin
+                    //DIV1 follows software manual section 8.2.19, pp.173-175.
+                    id_decode.illegal = 1'b0;
+                    id_decode.alu_op  = ALU_DIV1;
+                    id_decode.div_op  = DIV_STEP;
+                    id_decode.gpr0_we = 1'b1;
+                end
+                4'h5: begin
+                    //DMULU.L encoding and result follow hardware manual p.41.
+                    id_decode.illegal = 1'b0;
+                    id_decode.mac_cmd = MAC_DMULU_L;
+                end
+                4'h6: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_HI; end
+                4'h7: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_GT; end
+                4'h8: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SUB;  id_decode.gpr0_we = 1'b1; end
+                4'hA: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SUBC; id_decode.gpr0_we = 1'b1; end
+                4'hB: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SUBV; id_decode.gpr0_we = 1'b1; end
+                4'hC: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ADD;  id_decode.gpr0_we = 1'b1; end
+                4'hD: begin
+                    //DMULS.L encoding and result follow hardware manual p.41.
+                    id_decode.illegal = 1'b0;
+                    id_decode.mac_cmd = MAC_DMULS_L;
+                end
+                4'hE: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ADDC; id_decode.gpr0_we = 1'b1; end
+                4'hF: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ADDV; id_decode.gpr0_we = 1'b1; end
+                default: begin end
+            endcase
+        end
+        4'h4: begin
+            //Shifts, register jumps, and system-register transfers.
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_n_id;
+            id_decode.gpr0_dst    = dec_n_id;
+            case(ifid.inst[7:0])
+                8'h00: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLL;   id_decode.gpr0_we = 1'b1; end
+                8'h01: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLR;   id_decode.gpr0_we = 1'b1; end
+                8'h04: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ROTL;   id_decode.gpr0_we = 1'b1; end
+                8'h05: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ROTR;   id_decode.gpr0_we = 1'b1; end
+                8'h08: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLL2;  id_decode.gpr0_we = 1'b1; end
+                8'h09: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLR2;  id_decode.gpr0_we = 1'b1; end
+                8'h0A, 8'h1A, 8'h2A: begin
+                    id_decode.illegal = 1'b0; id_decode.alu_op = ALU_PASS_A;
+                    case(ifid.inst[7:4])
+                        4'h0: id_decode.mac_cmd = MAC_LOAD_MACH;
+                        4'h1: id_decode.mac_cmd = MAC_LOAD_MACL;
+                        default: id_decode.pr_we = 1'b1;
+                    endcase
+                end
+                8'h5A, 8'h6A: begin
+                    //SH-4 port: LDS Rm,FPUL / LDS Rm,FPSCR - Rm passes through EX, commits at WB.
+                    id_decode.illegal = 1'b0; id_decode.alu_op = ALU_PASS_A;
+                    id_decode.fpu_op  = FOP_DATA;
+                    id_decode.fpu_dst = ifid.inst[4] ? FPU_DST_FPUL : FPU_DST_FPSCR;
+                end
+                8'h56, 8'h66: begin
+                    //SH-4 port: LDS.L @Rm+,FPUL / FPSCR.
+                    id_decode.illegal  = 1'b0;
+                    id_decode.mem_op   = MEM_LOAD;
+                    id_decode.mem_size = SIZE_LONG;
+                    id_decode.addr_op  = ADDR_POSTINC;
+                    id_decode.gpr1_we  = 1'b1;
+                    id_decode.gpr1_dst = dec_n_id;
+                    id_decode.fpu_op   = FOP_DATA;
+                    id_decode.fpu_dst  = ifid.inst[4] ? FPU_DST_FPUL : FPU_DST_FPSCR;
+                end
+                8'h32, 8'hF2: begin
+                    //SH-4 port: STC.L SGR,@-Rn (4n32) / STC.L DBR,@-Rn (4nF2), privileged.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.privileged = 1'b1;
+                    id_decode.mem_op     = MEM_STORE;
+                    id_decode.mem_size   = SIZE_LONG;
+                    id_decode.addr_op    = ADDR_PREDEC;
+                    id_decode.gpr1_we    = 1'b1;
+                    id_decode.gpr1_dst   = dec_n_id;
+                    id_decode.immediate  = ifid.inst[7] ? i_DBR : i_SGR;
+                end
+                8'h3A, 8'hFA: begin
+                    //SH-4 port: LDC Rm,SGR (4m3A) / LDC Rm,DBR (4mFA), privileged.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.privileged = 1'b1;
+                    id_decode.ctrl_dst   = ifid.inst[7] ? CTRL_DBR : CTRL_SGR;
+                end
+                8'h36, 8'hF6: begin
+                    //SH-4 port: LDC.L @Rm+,SGR (4m36) / LDC.L @Rm+,DBR (4mF6), privileged.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.privileged = 1'b1;
+                    id_decode.mem_op     = MEM_LOAD;
+                    id_decode.mem_size   = SIZE_LONG;
+                    id_decode.addr_op    = ADDR_POSTINC;
+                    id_decode.gpr1_we    = 1'b1;
+                    id_decode.gpr1_dst   = dec_n_id;
+                    id_decode.ctrl_dst   = ifid.inst[7] ? CTRL_DBR : CTRL_SGR;
+                end
+                8'h52, 8'h62: begin
+                    //SH-4 port: STS.L FPUL / FPSCR,@-Rn - the value rides the immediate (fpu_rd interlock).
+                    id_decode.illegal   = 1'b0;
+                    id_decode.mem_op    = MEM_STORE;
+                    id_decode.mem_size  = SIZE_LONG;
+                    id_decode.addr_op   = ADDR_PREDEC;
+                    id_decode.gpr1_we   = 1'b1;
+                    id_decode.gpr1_dst  = dec_n_id;
+                    id_decode.immediate = ifid.inst[4] ? fpul_r : fpscr_r;
+                end
+                8'h0B: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_JSR; id_decode.branch_delayed = 1'b1; id_decode.pr_link = 1'b1; end
+                8'h06, 8'h16, 8'h26: begin
+                    //LDS.L follows software manual section 8.2.30, pp.199-202.
+                    id_decode.illegal  = 1'b0;
+                    id_decode.mem_op   = MEM_LOAD;
+                    id_decode.mem_size = SIZE_LONG;
+                    id_decode.addr_op  = ADDR_POSTINC;
+                    id_decode.gpr1_we  = 1'b1;
+                    id_decode.gpr1_dst = dec_n_id;
+                    case(ifid.inst[7:4])
+                        4'h0: id_decode.mac_cmd = MAC_LOAD_MACH;
+                        4'h1: id_decode.mac_cmd = MAC_LOAD_MACL;
+                        default: id_decode.pr_we = 1'b1;
+                    endcase
+                end
+                8'h02, 8'h12, 8'h22: begin
+                    //STS.L follows software manual section 8.2.68, pp.267-269.
+                    id_decode.illegal  = 1'b0;
+                    id_decode.mem_op   = MEM_STORE;
+                    id_decode.mem_size = SIZE_LONG;
+                    id_decode.addr_op  = ADDR_PREDEC;
+                    id_decode.gpr1_we  = 1'b1;
+                    id_decode.gpr1_dst = dec_n_id;
+                    case(ifid.inst[7:4])
+                        4'h0: id_decode.immediate = mach_id;
+                        4'h1: id_decode.immediate = macl_id;
+                        default: id_decode.immediate = pr_id;
+                    endcase
+                end
+                8'h10: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_DT;     id_decode.gpr0_we = 1'b1; end
+                8'h11: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_PZ; end
+                8'h15: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_PL; end
+                8'h18: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLL8;  id_decode.gpr0_we = 1'b1; end
+                8'h19: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLR8;  id_decode.gpr0_we = 1'b1; end
+                8'h20: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLL;   id_decode.gpr0_we = 1'b1; end
+                8'h21: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHAR;   id_decode.gpr0_we = 1'b1; end
+                8'h24: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ROTCL;  id_decode.gpr0_we = 1'b1; end
+                8'h25: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_ROTCR;  id_decode.gpr0_we = 1'b1; end
+                8'h28: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLL16; id_decode.gpr0_we = 1'b1; end
+                8'h29: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SHLR16; id_decode.gpr0_we = 1'b1; end
+                8'h2B: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_JMP; id_decode.branch_delayed = 1'b1; end
+                8'h1B: begin
+                    //TAS.B holds lock across both phases; section 8.2.73, p.278.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.mem_op     = MEM_RMW;
+                    id_decode.mem_size   = SIZE_BYTE;
+                    id_decode.addr_op    = ADDR_REG;
+                    id_decode.byte_op    = BYTE_TAS;
+                end
+                8'h0E, 8'h1E, 8'h2E, 8'h3E, 8'h4E: begin
+                    //Direct LDC follows section 8.2.27, pp.189-190.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.privileged = ifid.inst[7:4] != 4'h1;
+                    id_decode.ctrl_dst   = control_destination(ifid.inst[6:4]);
+                end
+                default: begin
+                    if(ifid.inst[3:0] == 4'hE && ifid.inst[7]) begin
+                        //Bank LDC follows section 8.2.27, pp.189-190.
+                        id_decode.illegal = 1'b0;
+                        id_decode.privileged = 1'b1;
+                        id_decode.gpr0_we  = 1'b1;
+                        id_decode.gpr0_dst = dec_bank_id;
+                    end
+                    else if(ifid.inst[3:0] == 4'h7 &&
+                            (ifid.inst[7] || ifid.inst[7:4] <= 4'h4)) begin
+                        //LDC.L forms follow section 8.2.27, pp.191-194.
+                        id_decode.illegal     = 1'b0;
+                        id_decode.privileged  = ifid.inst[7:4] != 4'h1;
+                        id_decode.mem_op      = MEM_LOAD;
+                        id_decode.mem_size    = SIZE_LONG;
+                        id_decode.addr_op     = ADDR_POSTINC;
+                        id_decode.gpr1_we     = 1'b1;
+                        id_decode.gpr1_dst    = dec_n_id;
+                        if(ifid.inst[7]) begin
+                            id_decode.gpr0_we  = 1'b1;
+                            id_decode.gpr0_dst = dec_bank_id;
+                        end
+                        else begin
+                            id_decode.ctrl_dst = control_destination(ifid.inst[6:4]);
+                        end
+                    end
+                    else if(ifid.inst[3:0] == 4'h3 &&
+                            (ifid.inst[7] || ifid.inst[7:4] <= 4'h4)) begin
+                        //STC.L forms follow section 8.2.67, pp.263-266.
+                        id_decode.illegal     = 1'b0;
+                        id_decode.privileged  = ifid.inst[7:4] != 4'h1;
+                        id_decode.mem_op      = MEM_STORE;
+                        id_decode.mem_size    = SIZE_LONG;
+                        id_decode.addr_op     = ADDR_PREDEC;
+                        id_decode.gpr1_we     = 1'b1;
+                        id_decode.gpr1_dst    = dec_n_id;
+                        if(ifid.inst[7]) begin
+                            id_decode.store_used = 1'b1;
+                            id_decode.store_id   = dec_bank_id;
+                        end
+                        else begin
+                            id_decode.immediate = control_read_value(ifid.inst[6:4],
+                                                                     sr_id_view, i_GBR, i_VBR, i_SSR, i_SPC);
+                        end
+                    end
+                    else if(ifid.inst[3:0] == 4'hF) begin
+                        //Source: hardware manual table 2.7, pp.40-42.
+                        //MAC.W uses signed words and advances both source pointers by two.
+                        id_decode.illegal     = 1'b0;
+                        id_decode.mem_op      = MEM_MAC;
+                        id_decode.mem_size    = SIZE_WORD;
+                        id_decode.addr_op     = ADDR_MAC;
+                        id_decode.mac_cmd     = MAC_ACCUM_W;
+                        id_decode.src_b_used  = 1'b1;
+                        id_decode.src_b_id    = dec_m_id;
+                        id_decode.gpr0_we     = 1'b1;
+                        id_decode.gpr1_we     = dec_n_id != dec_m_id;
+                        id_decode.gpr1_dst    = dec_m_id;
+                    end
+                    else if(ifid.inst[3:0] == 4'hC || ifid.inst[3:0] == 4'hD) begin
+                        id_decode.illegal     = 1'b0;
+                        id_decode.alu_op      = ifid.inst[0] ? ALU_SHLD : ALU_SHAD;
+                        id_decode.gpr0_we     = 1'b1;
+                        id_decode.src_b_used  = 1'b1;
+                        id_decode.src_b_id    = dec_m_id;
+                    end
+                end
+            endcase
+        end
+        4'h5: begin
+            //MOV.L @(disp,Rm),Rn; displacement is scaled by four.
+            id_decode.illegal     = 1'b0;
+            id_decode.mem_op      = MEM_LOAD;
+            id_decode.mem_size    = SIZE_LONG;
+            id_decode.addr_op     = ADDR_DISP;
+            id_decode.immediate   = {26'd0, ifid.inst[3:0], 2'b00};
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_m_id;
+            id_decode.gpr0_we     = 1'b1;
+            id_decode.gpr0_dst    = dec_n_id;
+        end
+        4'h6: begin
+            //Register moves, loads, unary operations, swap, and extension.
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_m_id;
+            id_decode.gpr0_we     = 1'b1;
+            id_decode.gpr0_dst    = dec_n_id;
+            case(ifid.inst[3:0])
+                4'h0, 4'h1, 4'h2: begin id_decode.illegal = 1'b0; id_decode.mem_op = MEM_LOAD; id_decode.mem_size = mem_size_t'(ifid.inst[1:0]); id_decode.addr_op = ADDR_REG; end
+                4'h3: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_PASS_A; end
+                4'h4, 4'h5, 4'h6: begin
+                    id_decode.illegal = 1'b0; id_decode.mem_op = MEM_LOAD; id_decode.mem_size = mem_size_t'(ifid.inst[1:0]); id_decode.addr_op = ADDR_POSTINC;
+                    if(dec_m_id != dec_n_id) begin id_decode.gpr1_we = 1'b1; id_decode.gpr1_dst = dec_m_id; end
+                end
+                4'h7: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_NOT; end
+                4'h8: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SWAP_B; end
+                4'h9: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_SWAP_W; end
+                4'hA: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_NEGC; end
+                4'hB: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_NEG; end
+                4'hC: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_EXTU_B; end
+                4'hD: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_EXTU_W; end
+                4'hE: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_EXTS_B; end
+                4'hF: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_EXTS_W; end
+            endcase
+        end
+        4'h7: begin
+            //ADD #imm,Rn uses an eight-bit sign-extended immediate.
+            id_decode.illegal     = 1'b0;
+            id_decode.alu_op      = ALU_ADD;
+            id_decode.src_a_used  = 1'b1;
+            id_decode.src_a_id    = dec_n_id;
+            id_decode.immediate   = {{24{ifid.inst[7]}}, ifid.inst[7:0]};
+            id_decode.gpr0_we     = 1'b1;
+            id_decode.gpr0_dst    = dec_n_id;
+        end
+        4'h8: begin
+            //R0 displacement accesses and eight-bit conditional branches.
+            case(ifid.inst[11:8])
+                4'h0, 4'h1: begin
+                    id_decode.illegal = 1'b0; id_decode.mem_op = MEM_STORE; id_decode.mem_size = ifid.inst[8] ? SIZE_WORD : SIZE_BYTE; id_decode.addr_op = ADDR_DISP;
+                    id_decode.immediate = ifid.inst[8] ? {27'd0, ifid.inst[3:0], 1'b0} : {28'd0, ifid.inst[3:0]};
+                    id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_m_id;
+                    id_decode.store_used = 1'b1; id_decode.store_id = dec_r0_id;
+                end
+                4'h4, 4'h5: begin
+                    id_decode.illegal = 1'b0; id_decode.mem_op = MEM_LOAD; id_decode.mem_size = ifid.inst[8] ? SIZE_WORD : SIZE_BYTE; id_decode.addr_op = ADDR_DISP;
+                    id_decode.immediate = ifid.inst[8] ? {27'd0, ifid.inst[3:0], 1'b0} : {28'd0, ifid.inst[3:0]};
+                    id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_m_id;
+                    id_decode.gpr0_we = 1'b1; id_decode.gpr0_dst = dec_r0_id;
+                end
+                4'h8: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_CMP_EQ; id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_r0_id; id_decode.immediate = {{24{ifid.inst[7]}}, ifid.inst[7:0]}; end
+                4'h9: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_BT; id_decode.immediate = ifid.pc + 32'd4 + {{23{ifid.inst[7]}}, ifid.inst[7:0], 1'b0}; end //precompute full BF/BT target in ID (pc+4+disp), so EX needs no branch adder
+                4'hB: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_BF; id_decode.immediate = ifid.pc + 32'd4 + {{23{ifid.inst[7]}}, ifid.inst[7:0], 1'b0}; end //precompute full BF/BT target in ID (pc+4+disp), so EX needs no branch adder
+                4'hD: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_BT; id_decode.branch_delayed = 1'b1; id_decode.immediate = ifid.pc + 32'd4 + {{23{ifid.inst[7]}}, ifid.inst[7:0], 1'b0}; end //precompute full BF/BT target in ID (pc+4+disp), so EX needs no branch adder
+                4'hF: begin id_decode.illegal = 1'b0; id_decode.branch_op = BR_BF; id_decode.branch_delayed = 1'b1; id_decode.immediate = ifid.pc + 32'd4 + {{23{ifid.inst[7]}}, ifid.inst[7:0], 1'b0}; end //precompute full BF/BT target in ID (pc+4+disp), so EX needs no branch adder
+                default: begin end
+            endcase
+        end
+        4'h9: begin
+            //PC-relative word load; architectural PC is instruction PC plus four.
+            id_decode.illegal   = 1'b0;
+            id_decode.mem_op    = MEM_LOAD;
+            id_decode.mem_size  = SIZE_WORD;
+            id_decode.addr_op   = ADDR_PC_WORD;
+            id_decode.immediate = ifid.pc + 32'd4 + {23'd0, ifid.inst[7:0], 1'b0};
+            id_decode.gpr0_we   = 1'b1;
+            id_decode.gpr0_dst  = dec_n_id;
+        end
+        4'hA, 4'hB: begin
+            //BRA and BSR use signed twelve-bit displacement and one delay slot.
+            id_decode.illegal        = 1'b0;
+            id_decode.branch_op      = ifid.inst[15:12] == 4'hA ? BR_BRA : BR_BSR;
+            id_decode.branch_delayed = 1'b1;
+            id_decode.pr_link        = ifid.inst[15:12] == 4'hB;
+            //precompute full BRA/BSR target in ID (pc+4+disp); EX branch needs no adder
+            id_decode.immediate      = ifid.pc + 32'd4 + {{19{ifid.inst[11]}}, ifid.inst[11:0], 1'b0};
+        end
+        4'hC: begin
+            //GBR accesses, TRAPA, MOVA, and R0 immediate logical operations.
+            case(ifid.inst[11:8])
+                4'h0, 4'h1, 4'h2: begin
+                    id_decode.illegal = 1'b0; id_decode.mem_op = MEM_STORE; id_decode.mem_size = mem_size_t'(ifid.inst[9:8]); id_decode.addr_op = ADDR_GBR_DISP;
+                    id_decode.immediate = {24'd0, ifid.inst[7:0]} << ifid.inst[9:8];
+                    id_decode.store_used = 1'b1; id_decode.store_id = dec_r0_id;
+                end
+                4'h3: begin id_decode.illegal = 1'b0; id_decode.event_trapa = 1'b1; id_decode.trapa_imm = ifid.inst[7:0]; end
+                4'h4, 4'h5, 4'h6: begin
+                    id_decode.illegal = 1'b0; id_decode.mem_op = MEM_LOAD; id_decode.mem_size = mem_size_t'(ifid.inst[9:8]); id_decode.addr_op = ADDR_GBR_DISP;
+                    id_decode.immediate = {24'd0, ifid.inst[7:0]} << ifid.inst[9:8];
+                    id_decode.gpr0_we = 1'b1; id_decode.gpr0_dst = dec_r0_id;
+                end
+                4'h7: begin id_decode.illegal = 1'b0; id_decode.alu_op = ALU_PASS_B; id_decode.immediate = (ifid.pc + 32'd4 & 32'hFFFF_FFFC) + {22'd0, ifid.inst[7:0], 2'b00}; id_decode.gpr0_we = 1'b1; id_decode.gpr0_dst = dec_r0_id; end
+                4'h8, 4'h9, 4'hA, 4'hB: begin
+                    id_decode.illegal = 1'b0; id_decode.src_a_used = 1'b1; id_decode.src_a_id = dec_r0_id; id_decode.immediate = {24'd0, ifid.inst[7:0]}; id_decode.gpr0_dst = dec_r0_id;
+                    case(ifid.inst[9:8])
+                        2'd0: begin id_decode.alu_op = ALU_TST; end
+                        2'd1: begin id_decode.alu_op = ALU_AND; id_decode.gpr0_we = 1'b1; end
+                        2'd2: begin id_decode.alu_op = ALU_XOR; id_decode.gpr0_we = 1'b1; end
+                        default: begin id_decode.alu_op = ALU_OR; id_decode.gpr0_we = 1'b1; end
+                    endcase
+                end
+                4'hC, 4'hD, 4'hE, 4'hF: begin
+                    //GBR byte logic: sections 8.2.4/47/75/76, pp.148, 233-234, 279-283.
+                    id_decode.illegal    = 1'b0;
+                    id_decode.mem_op     = MEM_RMW;
+                    id_decode.mem_size   = SIZE_BYTE;
+                    id_decode.addr_op    = ADDR_GBR_INDEX;
+                    id_decode.src_a_used = 1'b1;
+                    id_decode.src_a_id   = dec_r0_id;
+                    id_decode.immediate  = {24'd0, ifid.inst[7:0]};
+                    case(ifid.inst[9:8])
+                        2'd0: id_decode.byte_op = BYTE_TST;
+                        2'd1: id_decode.byte_op = BYTE_AND;
+                        2'd2: id_decode.byte_op = BYTE_XOR;
+                        default: id_decode.byte_op = BYTE_OR;
+                    endcase
+                end
+                default: begin end
+            endcase
+        end
+        4'hD: begin
+            //PC-relative longword load aligns the architectural PC to four bytes.
+            id_decode.illegal   = 1'b0;
+            id_decode.mem_op    = MEM_LOAD;
+            id_decode.mem_size  = SIZE_LONG;
+            id_decode.addr_op   = ADDR_PC_LONG;
+            id_decode.immediate = ((ifid.pc + 32'd4) & 32'hFFFF_FFFC) +
+                                  {22'd0, ifid.inst[7:0], 2'b00};
+            id_decode.gpr0_we   = 1'b1;
+            id_decode.gpr0_dst  = dec_n_id;
+        end
+        4'hE: begin
+            //MOV #imm,Rn sign-extends the encoded eight-bit immediate.
+            id_decode.illegal     = 1'b0;
+            id_decode.alu_op      = ALU_PASS_B;
+            id_decode.immediate   = {{24{ifid.inst[7]}}, ifid.inst[7:0]};
+            id_decode.gpr0_we     = 1'b1;
+            id_decode.gpr0_dst    = dec_n_id;
+        end
+        4'hF: begin
+            //SH-4 port: the FPU's moves (SH-4 software manual, FPU instructions). Memory forms
+            //run as 32-bit loads/stores on the integer path; a load's word commits to the FPU
+            //register at WB (FOP_DATA), a store's word is read here (id_fpu_sdata, on the store-data
+            //mux). Register moves run whole at WB (FOP_INT). ID reads FPU state only behind the
+            //fpu_rd / fpu_mode interlocks (id_hazard_early).
+            //With FPSCR.SZ = 1 the memory forms move a register pair (DRn, or XDn when bit 0 of the
+            //FPU field is set) as two 32-bit micro-ops from one IF/ID packet (split_q, below): the
+            //lower address holds FR(2n), as Flycast moves it. @Rm and @Rn: @Rm, then @(4,Rm); @Rm+:
+            //two post-increments; @-Rn: two pre-decrements, FR(2n+1) first; @(R0,Rm): R0 + Rm, then
+            //bit 2 set (id_pair4: The Rumble Fish 2's FMOV.S @(R0,R9),DR10). Double-precision
+            //arithmetic is not done.
+            case(ifid.inst[3:0])
+                //(the routing is set either way, so predecode and decode agree; an illegal packet
+                //faults in EX, which clears its side effects)
+                4'h6, 4'h8, 4'h9: begin                     //FMOV @(R0,Rm) / @Rm / @Rm+, FRn (DRn, XDn)
+                    id_decode.illegal    = 1'b0;
+                    id_decode.mem_op     = MEM_LOAD;
+                    id_decode.mem_size   = SIZE_LONG;
+                    id_decode.addr_op    = ifid.inst[3:0] == 4'h6 ? ADDR_INDEX :
+                                           ifid.inst[3:0] == 4'h9 ? ADDR_POSTINC :
+                                           split_q ? ADDR_DISP : ADDR_REG;
+                    id_decode.immediate  = 32'd4;           //the second half's displacement (@Rm)
+                    id_decode.src_a_used = 1'b1;
+                    id_decode.src_a_id   = dec_m_id;
+                    id_decode.src_b_used = ifid.inst[3:0] == 4'h6;
+                    id_decode.src_b_id   = ifid.inst[3:0] == 4'h6 ? dec_r0_id : 5'd0;
+                    id_decode.gpr1_we    = ifid.inst[3:0] == 4'h9;
+                    id_decode.gpr1_dst   = dec_m_id;
+                    id_decode.fpu_op     = FOP_DATA;
+                    id_decode.fpu_dst    = fpscr_r[20] ? {1'b0, ifid.inst[8], ifid.inst[11:9], split_q}
+                                                       : {2'b00, ifid.inst[11:8]};
+                    id_decode.fpu_first  = id_split_first;
+                end
+                4'h7, 4'hA, 4'hB: begin                     //FMOV FRm (DRm, XDm), @(R0,Rn) / @Rn / @-Rn
+                    id_decode.illegal    = 1'b0;
+                    id_decode.mem_op     = MEM_STORE;
+                    id_decode.mem_size   = SIZE_LONG;
+                    id_decode.addr_op    = ifid.inst[3:0] == 4'h7 ? ADDR_INDEX :
+                                           ifid.inst[3:0] == 4'hB ? ADDR_PREDEC :
+                                           split_q ? ADDR_DISP : ADDR_REG;
+                    id_decode.immediate  = 32'd4;
+                    id_decode.src_a_used = 1'b1;
+                    id_decode.src_a_id   = dec_n_id;
+                    id_decode.src_b_used = ifid.inst[3:0] == 4'h7;
+                    id_decode.src_b_id   = ifid.inst[3:0] == 4'h7 ? dec_r0_id : 5'd0;
+                    id_decode.gpr1_we    = ifid.inst[3:0] == 4'hB;
+                    id_decode.gpr1_dst   = dec_n_id;
+                    id_decode.fpu_first  = id_split_first;
+                end
+                4'hC: begin                                 //FMOV FRm,FRn (pairs with SZ = 1)
+                    id_decode.illegal = 1'b0;
+                    id_decode.fpu_op  = FOP_INT;
+                    id_decode.fpu_dst = {2'b00, ifid.inst[11:8]};   //(for the value interlock: WB moves by the opcode)
+                end
+                //Arithmetic, single precision only (FPSCR.PR = 0; the games never set PR for it):
+                //FADD FSUB FMUL FDIV FCMP/EQ FCMP/GT FMAC, in MA through sh4_fpu.sv.
+                4'h0, 4'h1, 4'h2, 4'h3, 4'h4, 4'h5, 4'hE: begin
+                    id_decode.illegal = fpscr_r[19];
+                    id_decode.fpu_op  = FOP_ARITH;
+                    id_decode.fpu_dst = {2'b00, ifid.inst[11:8]};
+                end
+                4'hD: begin
+                    if(ifid.inst[7:4] == 4'h2 || ifid.inst[7:4] == 4'h3 || ifid.inst[7:4] == 4'h6 ||
+                       ifid.inst[7:4] == 4'h7) begin
+                        //FLOAT FPUL,FRn / FTRC FRm,FPUL / FSQRT FRn / SH-4 port: FSRRA FRn (single precision)
+                        id_decode.illegal = fpscr_r[19];
+                        id_decode.fpu_op  = FOP_ARITH;
+                        id_decode.fpu_dst = ifid.inst[7:4] == 4'h3 ? FPU_DST_FPUL : {2'b00, ifid.inst[11:8]};
+                    end
+                    if(ifid.inst[7:4] == 4'hE) begin
+                        //SH-4 port: FIPR FVm,FVn: the dot product to FR(n+3) (sh4_fpu.sv, as Flycast rounds it)
+                        id_decode.illegal = fpscr_r[19];
+                        id_decode.fpu_op  = FOP_ARITH;
+                        id_decode.fpu_dst = {2'b00, ifid.inst[11:10], 2'b11};
+                    end
+                    if(ifid.inst[7:4] == 4'hF && ifid.inst[9:8] == 2'b01) begin
+                        //SH-4 port: FTRV XMTRX,FVn: four results, FR(n)..FR(n+3) at WB (fpu_dst 11_00nn)
+                        id_decode.illegal = fpscr_r[19];
+                        id_decode.fpu_op  = FOP_ARITH;
+                        id_decode.fpu_dst = {4'b1100, ifid.inst[11:10]};
+                    end
+                    case(ifid.inst[7:4])
+                        //FSTS FPUL,FRn / FLDS FRm,FPUL / FNEG / FABS / FLDI0 / FLDI1
+                        4'h0, 4'h1, 4'h4, 4'h5, 4'h8, 4'h9: begin
+                            id_decode.illegal = 1'b0;
+                            id_decode.fpu_op  = FOP_INT;
+                            id_decode.fpu_dst = ifid.inst[7:4] == 4'h1 ? FPU_DST_FPUL : {2'b00, ifid.inst[11:8]};
+                        end
+                        4'hF: if(ifid.inst[11:8] == 4'h3 || ifid.inst[11:8] == 4'hB) begin //FSCHG / FRCHG
+                            id_decode.illegal = 1'b0;
+                            id_decode.fpu_op  = FOP_INT;
+                            id_decode.fpu_dst = FPU_DST_FPSCR;
+                        end
+                        else if(!ifid.inst[8]) begin
+                            //FSCA FPUL,DRn: two longword loads from the SH-4's measured table (FSCA_BASE,
+                            //0x10000 sines; tools/sh4_fsca), as a micro-op pair like a register-pair FMOV:
+                            //sin(FPUL) to FR(n), then sin(FPUL + 0x4000) = cos(FPUL) to FR(n+1). The address
+                            //rides the immediate as a PC-relative load's does (pd.apc). Single precision only.
+                            id_decode.illegal   = fpscr_r[19];
+                            id_decode.mem_op    = MEM_LOAD;
+                            id_decode.mem_size  = SIZE_LONG;
+                            id_decode.addr_op   = ADDR_PC_LONG;
+                            id_decode.immediate = FSCA_BASE + {14'd0, split_q ? fpul_r[15:0] + 16'h4000
+                                                                              : fpul_r[15:0], 2'b00};
+                            id_decode.fpu_op    = FOP_DATA;
+                            id_decode.fpu_dst   = {2'b00, ifid.inst[11:9], split_q};
+                            id_decode.fpu_first = id_split_first;
+                        end
+                        default: begin end
+                    endcase
+                end
+                default: begin end
+            endcase
+        end
+        default: begin end
+    endcase
+
+    //When load destination equals post-increment base, the loaded value wins.
+    if(id_decode.gpr0_we && id_decode.gpr1_we && id_decode.gpr0_dst == id_decode.gpr1_dst) begin
+        id_decode.gpr1_we = 1'b0;
+    end
+
+    //Illegal-slot detection lives at the ISSUE-TIME slot marking (the idex
+    //override below) - ifid carries no slot flag at decode time.
+
+    case(id_decode.mem_size)
+        SIZE_BYTE: id_mem_step = 32'd1;
+        SIZE_WORD: id_mem_step = 32'd2;
+        default:   id_mem_step = 32'd4;
+    endcase
+    //Route the decoded operation to one of the four EX result units.
+    id_decode.alu_class = alu_class_of(id_decode.alu_op);
+end
+
+
+///////////////////////////////////////////////////////////
+//////  Hazard And Stage Control
+////
+
+/*
+    A stage advances only when its work is complete and the next stage accepts.
+    EX launches primary data requests before EX/MA captures.
+    MA waits after request acceptance until the matching response arrives.
+    A load dependency holds ID because EX/MA has no load value yet.
+    Delayed branches hold EX until one sequential instruction can enter ID/EX.
+    Control-register changes serialize younger instructions to preserve bank state.
+*/
+
+logic           ma_complete;
+logic           ma_cpl_now;       //completes with no response (early registered products)
+logic           ma_cpl_on_rsp;    //completes when the D response arrives (early product)
+logic           ma_cpl_on_frsp;   //aborts on a FAULTING D response - MAC/RMW (early product)
+logic           wb_valid;         //registered WB packet commits on this i_CLK_p edge
+
+//Force the packet-register load enables onto the DFF dedicated clock-enable pin
+//instead of a LUT feedback mux; see Quartus direct_enable. The loads above are now
+//clean "if(allow) reg <= data" forms so the attribute can bind.
+(* direct_enable *) logic exma_allow; //EX/MA can accept a replacement packet
+(* direct_enable *) logic idex_allow; //ID/EX can accept a replacement packet
+
+logic           id_hazard;        //decoded instruction must remain in IF/ID
+logic           id_hazard_early;  //hazard terms free of ma_complete (rail-invariant)
+logic           hz_ld_exma_hit;   //exma-load source match, completion NOT yet applied
+logic           btbf_cancel_base; //taken BT/BF wrong-path issue cancel, exma_allow applied per rail
+logic           state_hazard;     //special-register dependency requires serialization
+logic           ex_complete;      //EX work and delay-slot requirement are complete
+logic           id_issue;         //decoded packet transfers into ID/EX
+logic           ex_advance;       //executed packet transfers into EX/MA
+//The advance loop's late selects (made with the rails before the running T, used before them): the IF/ID data
+//cluster's and the hz_*_id flops' pair_serve / ifid_ld.
+(* keep *) logic pair_serve_dat, ifid_ld_dat, pair_serve_hz, ifid_ld_hz;
+logic           data_response;    //accepted MA request returned data or a fault
+logic           ex_data_req_valid;//EX AGU request presented before EX/MA captures
+logic           ex_data_req_accept;//EX AGU request accepted (driven by u_ma_seq)
+logic           early_d_req_valid;//EX primary (first) data request is meaningful
+logic           wb_fault_pending; //registered fault will flush younger work this edge
+logic           mac_dsp_operation;//current EX/MA packet needs the pipelined DSP
+logic           id_uses_mac_state;//decoded instruction reads or writes MACH/MACL
+logic           id_reads_sr;      //STC/STC.L needs every older SR bit update committed
+logic           id_reads_ctrl_misc;//decoded instruction reads GBR/VBR/SSR/SPC/PR
+logic           sr_write_pending;  //an older LDC ...,SR may change the active bank
+logic           rte_pending;       //an older RTE restores SR and PC
+logic           ctrl_misc_write_pending;//older GBR/VBR/SSR/SPC/PR write still uncommitted
+logic           pr_write_pending;       //older PR write still uncommitted
+
+logic  retire_int_defer;   //retiree was a delayed branch: slot still owed (pair atomicity)
+
+//PR as ID reads it (STS PR, STS.L PR, RTS): an older write whose value is in a register is taken from there, the
+//younger first: in MA a link (JSR/BSR/BSRF) or LDS Rm,PR, in WB any. Only LDS.L @Rm+,PR in EX or MA, or a write
+//still in EX, holds the reader (pr_write_pending). A callee's STS.L PR,@-R15 and a leaf's RTS no longer wait for
+//the call's link, an epilogue's RTS one clock less for LDS.L @R15+,PR.
+wire            pr_byp_ma = exma.valid && exma.pr_we && exma.mem_op != MEM_LOAD;
+wire            pr_byp_wb = mawb.valid && mawb.pr_we && !mawb.fault;
+wire    [31:0]  pr_id     = pr_byp_ma ? exma.pr_data : pr_byp_wb ? mawb.pr_data : pr;
+
+assign  data_response = data_req_sent && d_rsp_valid;
+assign  wb_valid      = mawb.valid;
+assign  wb_fault_pending = wb_valid && mawb.fault;
+
+//Interrupt-acceptance defer (exc_handler): killing an ACCEPTED D access orphans its
+//response - the held rsp_valid_d wedges the shared L-bus response channel and starves
+//every later fetch - and killing between the legs of a locked RMW / MAC pair splits an
+//indivisible sequence (dangling bus lock). Acceptance waits until the op leaves MA; a
+//not-yet-granted request stays killable (L-bus withdrawal is legal). Registered terms.
+wire            ma_inflight   = data_req_sent || (exma.valid && !exma.fault && ma_second_access);
+
+//The pipe OWNS the whole acceptance-boundary invariant and exports ONE bit; the
+//exception handler no longer reassembles it from three raw pipeline signals.
+//ma_inflight only watches EX/MA. A memory op that has LEFT MA but not yet committed sits
+//in MA/WB with its external access already accepted (a store is a notify: it went out at
+//the EX/MA edge; a load's response is consumed). Killing it there re-runs the access after
+//the handler - invisible on ordinary memory, a duplicated transaction on any device
+//register with side effects. Defer one edge, the same idiom as retire_int_defer.
+wire            wb_mem_done   = mawb.valid && mawb.mem_done;
+
+assign  o_INT_BOUNDARY = o_RETIRE_VALID && !retire_int_defer && !ma_inflight && !wb_mem_done;
+
+//!i_REDIRECT_VALID: the packet in WB at an interrupt-redirect edge is KILLED (its
+//retirement and every other commit lane are suppressed) - without this gate its GPR
+//write leaked and the resumed instruction ran twice (interrupt-sweep golden).
+assign  gpr_wb0_we    = wb_valid && !i_REDIRECT_VALID && !mawb.fault && mawb.gpr0_we;
+assign  gpr_wb1_we    = wb_valid && !i_REDIRECT_VALID && !mawb.fault && mawb.gpr1_we;
+assign  gpr_wb0_dst   = mawb.gpr0_dst;
+assign  gpr_wb1_dst   = mawb.gpr1_dst;
+assign  gpr_wb0_data  = mawb.gpr0_data;
+assign  gpr_wb1_data  = mawb.gpr1_data;
+
+always_comb begin
+    mac_dsp_operation = (exma.mac_cmd == MAC_MULL    || exma.mac_cmd == MAC_MULS_W  ||
+                         exma.mac_cmd == MAC_MULU_W  || exma.mac_cmd == MAC_DMULS_L ||
+                         exma.mac_cmd == MAC_DMULU_L || exma.mac_cmd == MAC_ACCUM_L ||
+                         exma.mac_cmd == MAC_ACCUM_W);
+
+    //FLATTENED completion: the late cen_n terms (data_response, d_rsp_fault) enter at ONE
+    //final OR plane; every product below is a registered-field compare (early). Exactly the
+    //old priority tree: TST.B retires on its evaluate slot (Fig 10.36, MA EX MA); other RMW
+    //ops need the phase-two write response; a faulting response aborts MAC/RMW immediately;
+    //DSP ops hold MA for the multiply; a store is a NOTIFY (commits at accept, no response).
+    //A multiply leaves MA as its operands are captured (a register form at once, MAC.L/MAC.W
+    //on its second read below); u_mac_dsp finishes it in the background and the MAC-state
+    //readers wait for it in ID (mac_armed / mac_dsp_busy).
+    ma_cpl_now    = !exma.valid || exma.fault ||
+                    (exma.mem_op == MEM_RMW && exma.byte_op == BYTE_TST && ma_second_access) ||
+                    (exma.mem_op != MEM_RMW && exma.mem_op != MEM_MAC && mac_dsp_operation) ||
+                    (exma.mem_op != MEM_RMW && !mac_dsp_operation && exma.fpu_op != FOP_ARITH &&
+                     (exma.mem_op == MEM_NONE || exma.mem_op == MEM_STORE)) ||
+                    //SH-4 port: FPU arithmetic, done, or one for the background starting
+                    (exma.fpu_op == FOP_ARITH && ((fpu_started && fpu_done) || fv_last ||
+                                                  (fpu_bg_op && !ftrv_ma &&
+                                                   (ma_div ? !bgf_busy && !bgd_busy
+                                                           : (!bgf_busy || (main_wr_now && !ma_vec)) && !div_cf)) ||
+                                                  (ma_fcmp && fcmp_ok)));
+    ma_cpl_on_rsp = (exma.mem_op == MEM_RMW && exma.byte_op != BYTE_TST && ma_second_access) ||
+                    (exma.mem_op == MEM_MAC && ma_second_access) ||
+                    (exma.mem_op != MEM_RMW && !mac_dsp_operation &&
+                     exma.mem_op != MEM_NONE && exma.mem_op != MEM_STORE);
+    ma_cpl_on_frsp= (exma.mem_op == MEM_MAC || exma.mem_op == MEM_RMW);
+end
+
+//Completion: the FLATTENED early products above, one final OR plane with the live
+//response terms (a hit response is combinational off the cache resolve this cycle).
+assign  ma_complete = ma_cpl_now || (ma_cpl_on_rsp  && data_response) ||
+                      (ma_cpl_on_frsp && data_response && d_rsp_fault);
+assign  exma_allow  = !exma.valid || ma_complete;
+
+//SH-4 port: an FPU move against arithmetic finishing in the background (id_hazard_early): the one in
+//the unit (bgf_busy) and any in EX or MA that has not started (it will be in the background when the
+//move reaches WB). Fields compared by register pair and either bank.
+//FTRV's result is a group of four (grp): any of them. An FTRV in EX or MA holds every move. A field names
+//one register, or a pair with FPSCR.SZ = 1 (bit 0 then picks the bank) and for FSCA.
+function automatic logic fbg_names(input pd_route_t pd, input logic [15:0] inst, input logic sz,
+                                   input logic [3:0] r, input logic grp);
+    fbg_names = (pd.fbg_n && inst[11:10] == r[3:2] &&
+                 (grp || (inst[9] == r[1] && (sz || pd.fbg_pair || inst[8] == r[0])))) ||
+                (pd.fbg_m && inst[7:6] == r[3:2] && (grp || (inst[5] == r[1] && (sz || pd.fbg_pair || inst[4] == r[0]))));
+endfunction
+wire            fbg_any   = ifid.pd.fbg_n || ifid.pd.fbg_m;
+wire            fpu_bg_hz = (bgf_busy && fbg_names(ifid.pd, ifid.inst, fpscr_r[20], bgf_dst[3:0], bgf_dst[5]) && !st_fwd_f) ||
+                            (bgd_busy && fbg_names(ifid.pd, ifid.inst, fpscr_r[20], bgd_dst[3:0], 1'b0) && !st_fwd_d) ||
+                            (idex.valid && idex.fpu_op == FOP_ARITH &&
+                             ((fbg_any && idex.fpu_dst[5:4] == 2'b11) ||
+                              fbg_names(ifid.pd, ifid.inst, fpscr_r[20], idex.fpu_dst[3:0], 1'b0))) ||
+                            (exma.valid && exma.fpu_op == FOP_ARITH &&
+                             ((fbg_any && exma.fpu_dst[5:4] == 2'b11) ||
+                              fbg_names(ifid.pd, ifid.inst, fpscr_r[20], exma.fpu_dst[3:0], 1'b0)));
+
+//SH-4 port: the FPU value interlock (2026-12-05: register-exact; it was any FPU packet). A packet in EX, MA or WB
+//that writes what the ID reader reads (pd.frd_pairs, pd.frd_ul): an FR pair (fpu_dst [3:1], either bank), FTRV's
+//four (two pairs), FPUL; an FPSCR writer (LDS FPSCR, FSCHG, FRCHG: the mode and the bank) holds every reader.
+//Every FPU packet carries its destination in fpu_dst, the WB moves (FOP_INT) too; FCMP's names its FRn (a reader of
+//it waits for the FCMP, needlessly: rare). The readers' masks are predecoded, the destinations registered.
+function automatic logic fpu_writes_read(input logic v, input fpu_op_t op, input logic [5:0] d,
+                                         input logic [7:0] rp, input logic rul);
+    fpu_writes_read = v && op != FOP_NONE &&
+                      (d[5] ? (d[4] ? (rp[{d[1:0], 1'b0}] || rp[{d[1:0], 1'b1}]) : (d[0] || rul)) : rp[d[3:1]]);
+endfunction
+wire            fpu_val_hz =
+    (ifid.pd.fpu_rd && (fpu_writes_read(idex.valid, idex.fpu_op, idex.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) ||
+                        fpu_writes_read(exma.valid, exma.fpu_op, exma.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) ||
+                        fpu_writes_read(mawb.valid, mawb.fpu_op, mawb.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul))) ||
+    (ifid.pd.fpu_rd_ma && (fpu_writes_read(idex.valid, idex.fpu_op, idex.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) ||
+                           (fpu_writes_read(exma.valid, exma.fpu_op, exma.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) &&
+                            !(exma_wbfwd && !ifid.pd.frd_vec))));
+//A load or WB move in MA (an FR, not FPUL / FPSCR) does not hold a scalar arithmetic reader (2026-12-05): its word
+//reaches the units' operand latch from WB (wbf_*, fpu_opnd), while the reader is in EX, or in MA (no go then:
+//ex_stale). FIPR and FTRV read the registers in MA themselves, so they still wait.
+wire            exma_wbfwd = (exma.fpu_op == FOP_DATA || exma.fpu_op == FOP_INT) && !exma.fpu_dst[5];
+
+always_comb begin
+    //Only two cases serialize every younger instruction: an LDC ...,SR (it may
+    //change SR.MD/RB and thus the active register bank, see int_pipe.md sec 2.1)
+    //and an RTE (it restores SR and PC). Software manual 10.2.3, p.432 lists no
+    //general stall behind GBR/VBR/SSR/SPC/PR writes, so those hold only the rare
+    //instructions that actually read that state. The idex branch-delayed packet
+    //is excluded: its delay slot must always issue and cannot serialize on it.
+    sr_write_pending = (idex.valid && !idex.branch_delayed && idex.ctrl_dst == CTRL_SR) ||
+                       (exma.valid && exma.ctrl_dst == CTRL_SR) ||
+                       (mawb.valid && mawb.ctrl_dst == CTRL_SR);
+    rte_pending      = (idex.valid && !idex.branch_delayed && idex.event_rte) ||
+                       (exma.valid && exma.event_rte) ||
+                       (mawb.valid && mawb.event_rte);
+    //A non-NONE, non-SR ctrl_dst is one of GBR/VBR/SSR/SPC; pr_we is the PR write.
+    //Two classes: a PR write (JSR/BSR's link too) holds only PR's readers, a GBR/VBR/SSR/SPC write
+    //only the others (a callee's first GBR-relative load does not wait for the call's link).
+    ctrl_misc_write_pending =
+        (idex.valid && !idex.branch_delayed && idex.ctrl_dst != CTRL_NONE && idex.ctrl_dst != CTRL_SR) ||
+        (exma.valid && exma.ctrl_dst != CTRL_NONE && exma.ctrl_dst != CTRL_SR) ||
+        (mawb.valid && mawb.ctrl_dst != CTRL_NONE && mawb.ctrl_dst != CTRL_SR);
+    pr_write_pending =
+        (idex.valid && !idex.branch_delayed && idex.pr_we) ||
+        (exma.valid && exma.pr_we && exma.mem_op == MEM_LOAD);
+    //Readers of GBR/VBR/SSR/SPC/PR: PRE-DECODED at fetch time (pd.reads_cmisc; the
+    //live ifid.inst decode sat on the id_hazard -> id_issue -> IF/ID CE cone).
+    id_reads_ctrl_misc = ifid.pd.reads_cmisc;
+    state_hazard = sr_write_pending || rte_pending ||
+                   (id_reads_ctrl_misc && (ifid.pd.reads_pr ? pr_write_pending : ctrl_misc_write_pending));
+
+    //Check all semantic sources: arithmetic A/B and independent store data.
+    //SR-state and MAC-state interlock conditions are decoded first, then every
+    //hazard term is OR-reduced in one flat expression so the tool builds a
+    //balanced reduction tree rather than the 9-deep mux chain a sequential
+    //id_hazard |= ... waterfall infers. id_hazard gates id_issue and ex_advance,
+    //which sit on the global EX/MA register critical path, so depth here matters.
+    id_reads_sr       = ifid.pd.reads_sr;      //pre-decoded at fetch (see pd_route)
+    id_uses_mac_state = ifid.pd.uses_mac;      //pre-decoded at fetch (see pd_route)
+    //Rail split: the exma-load interlock is the ONLY hazard term carrying ma_complete (the
+    //cache late bits). Its registered-compare product (hz_ld_exma_hit) is factored out here;
+    //the rail block ANDs it with !ma_complete per rail. Everything in id_hazard_early is a
+    //registered-field product - identical Boolean, one distribution step.
+    //The old (ifid.valid && !gpr_read_ready) term is DELETED as provably constant-0: after
+    //the clear-path removal, ready was a bare cen_n resample of ifid.valid, and with strict
+    //cen_p/cen_n alternation every cen_p consumer edge sees them equal (the cen_n reload
+    //between any two cen_p edges reads the already-updated ifid.valid). Its live content
+    //(ports_ready) died when the two-line read-port count guard proved constant.
+    id_hazard_early = |{
+        state_hazard,
+        //SH-4 port: an FCMP's T comes out of MA, into the running T as it leaves (r_t): a T reader waits while it
+        //is in EX or MA (2026-12-05; it held every younger instruction until past WB). STC SR's committed view
+        //waits for it in WB too (mawb.t_we, below).
+        ifid.pd.reads_t && ((idex.valid && idex.fpu_op == FOP_ARITH && fpu_is_fcmp(idex.inst)) ||
+                            (exma.valid && exma.fpu_op == FOP_ARITH && fpu_is_fcmp(exma.inst))),
+        id_reads_sr && ((idex.valid && (idex.t_write_decode || idex.s_write_decode ||
+                                        idex.div_op != DIV_NONE)) ||
+                        (exma.valid && (exma.t_we || exma.s_we || |exma.mq_we)) ||
+                        (mawb.valid && (mawb.t_we || mawb.s_we || |mawb.mq_we))),
+        id_uses_mac_state && ((idex.valid && idex.mac_cmd != MAC_NONE) ||
+                              (exma.valid && exma.mac_cmd != MAC_NONE) ||
+                              (mawb.valid && mawb.mac_cmd != MAC_NONE) ||
+                              mac_armed || (mac_dsp_busy && !mac_dsp_fwd)),
+        //SH-4 port: FPU state is read with no forwarding. A reader in ID waits for every older FPU
+        //write of what it reads (fpu_val_hz); arithmetic, which reads in MA, for those in EX and MA
+        //(one in WB has committed by then); an FMOV memory form waits for older FPSCR writes (SZ, FR).
+        fpu_val_hz,
+        ifid.pd.fpu_mode && (fpu_writes_fpscr(idex.valid, idex.fpu_op, idex.fpu_dst, idex.inst) ||
+                             fpu_writes_fpscr(exma.valid, exma.fpu_op, exma.fpu_dst, exma.inst) ||
+                             fpu_writes_fpscr(mawb.valid, mawb.fpu_op, mawb.fpu_dst, mawb.inst)),
+        //SH-4 port: an FPU result in the background (bgf_busy, bgf_dst), or arithmetic in EX or MA that
+        //will be: a move naming its register waits (fields compared by register pair and either bank: an
+        //SZ = 1 move names a pair, XD the other bank).
+        fpu_bg_hz,
+        //Load-use interlock reads the PREDECODED source identities (ifid.pd/hz_*_id), so the
+        //~3-level ID decode leaves this cone - the decode->issue->cache victim_tag limiter.
+        source_matches_load(ifid.pd.a_used, hz_a_id,
+                            idex.valid && idex.mem_op == MEM_LOAD,
+                            idex.gpr0_we, idex.gpr0_dst),
+        source_matches_load(ifid.pd.b_used, hz_b_id,
+                            idex.valid && idex.mem_op == MEM_LOAD,
+                            idex.gpr0_we, idex.gpr0_dst),
+        source_matches_load(ifid.pd.st_used, hz_st_id,
+                            idex.valid && idex.mem_op == MEM_LOAD,
+                            idex.gpr0_we, idex.gpr0_dst)
+    };
+    hz_ld_exma_hit = |{
+        source_matches_load(ifid.pd.a_used, hz_a_id,
+                            exma.valid && exma.mem_op == MEM_LOAD,
+                            exma.gpr0_we, exma.gpr0_dst),
+        source_matches_load(ifid.pd.b_used, hz_b_id,
+                            exma.valid && exma.mem_op == MEM_LOAD,
+                            exma.gpr0_we, exma.gpr0_dst),
+        source_matches_load(ifid.pd.st_used, hz_st_id,
+                            exma.valid && exma.mem_op == MEM_LOAD,
+                            exma.gpr0_we, exma.gpr0_dst)
+    };
+    //Taken BT/BF cancels the wrong-path issue; the exma_allow qualifier is applied per rail.
+    //Prediction: a taken BT/BF whose target was predicted has its target behind it, not the wrong path; any other
+    //instruction with pred has the wrong path behind it.
+    btbf_cancel_base = idex.valid &&
+                       (((idex.branch_op == BR_BT || idex.branch_op == BR_BF) && !idex.branch_delayed && branch_taken)
+                            ? !(idex_pred && idex_pred_m) : idex_pred);
+end
+
+//Debug only (tb_trace -stall): the writers an FPU value reader waits for, by stage: the kind (fpu_op) of the packet in
+//EX [1:0], MA [3:2], WB [5:4] that writes what it reads (0: none there), [6] the reader reads in ID (else in MA)
+wire    [6:0]   dbg_fpu_val = {ifid.pd.fpu_rd,
+    fpu_writes_read(mawb.valid, mawb.fpu_op, mawb.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) && ifid.pd.fpu_rd ? mawb.fpu_op : FOP_NONE,
+    fpu_writes_read(exma.valid, exma.fpu_op, exma.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) ? exma.fpu_op : FOP_NONE,
+    fpu_writes_read(idex.valid, idex.fpu_op, idex.fpu_dst, ifid.pd.frd_pairs, ifid.pd.frd_ul) ? idex.fpu_op : FOP_NONE};
+//Debug only (tb_trace -stall): what holds an FPU value reader in ID. [0] what the coarse interlock before 2026-12-05
+//held (any FPU packet in EX, MA or WB for the ID readers, in EX or MA for arithmetic), [1] the exact one (fpu_val_hz),
+//[2] a result in the background (fpu_bg_hz)
+wire    [2:0]   dbg_fpu_split = {fpu_bg_hz, fpu_val_hz,
+    (ifid.pd.fpu_rd && ((idex.valid && idex.fpu_op != FOP_NONE) || (exma.valid && exma.fpu_op != FOP_NONE) ||
+                        (mawb.valid && mawb.fpu_op != FOP_NONE))) ||
+    (ifid.pd.fpu_rd_ma && ((idex.valid && idex.fpu_op != FOP_NONE) || (exma.valid && exma.fpu_op != FOP_NONE)))};
+
+//Debug only (tb_trace -stall; nothing reads it, so synthesis drops it): which hazard terms are up.
+//[0] state (SR/RTE/ctrl), [1] SR readers behind T/S/M/Q writers, [2] MAC state, [3] FPU value reader,
+//[4] FPU mode (FPSCR), [5] load-use behind the EX load, [6] load-use behind the MA load (not yet complete)
+wire    [6:0]   dbg_hz_terms = {
+    hz_ld_exma_hit && !ma_complete,
+    source_matches_load(ifid.pd.a_used, hz_a_id, idex.valid && idex.mem_op == MEM_LOAD, idex.gpr0_we, idex.gpr0_dst) ||
+    source_matches_load(ifid.pd.b_used, hz_b_id, idex.valid && idex.mem_op == MEM_LOAD, idex.gpr0_we, idex.gpr0_dst) ||
+    source_matches_load(ifid.pd.st_used, hz_st_id, idex.valid && idex.mem_op == MEM_LOAD, idex.gpr0_we, idex.gpr0_dst),
+    ifid.pd.fpu_mode && (fpu_writes_fpscr(idex.valid, idex.fpu_op, idex.fpu_dst, idex.inst) ||
+                         fpu_writes_fpscr(exma.valid, exma.fpu_op, exma.fpu_dst, exma.inst) ||
+                         fpu_writes_fpscr(mawb.valid, mawb.fpu_op, mawb.fpu_dst, mawb.inst)),
+    fpu_val_hz || fpu_bg_hz,
+    id_uses_mac_state && ((idex.valid && idex.mac_cmd != MAC_NONE) || (exma.valid && exma.mac_cmd != MAC_NONE) ||
+                          (mawb.valid && mawb.mac_cmd != MAC_NONE) || mac_armed || (mac_dsp_busy && !mac_dsp_fwd)),
+    (id_reads_sr && ((idex.valid && (idex.t_write_decode || idex.s_write_decode || idex.div_op != DIV_NONE)) ||
+                     (exma.valid && (exma.t_we || exma.s_we || |exma.mq_we)) ||
+                     (mawb.valid && (mawb.t_we || mawb.s_we || |mawb.mq_we)))) ||
+    (ifid.pd.reads_t && ((idex.valid && idex.fpu_op == FOP_ARITH && fpu_is_fcmp(idex.inst)) ||
+                         (exma.valid && exma.fpu_op == FOP_ARITH && fpu_is_fcmp(exma.inst)))),
+    state_hazard };
+
+//A delayed branch cannot leave EX without securing its sequential packet; a memory op
+//cannot leave EX until the cache accepts the live AGU request (ex_data_req_accept).
+assign  id_hazard  = id_hazard_early || (hz_ld_exma_hit && !ma_complete);
+assign  ex_complete= (!idex.valid || !idex.branch_delayed ||
+                      (ifid.valid && !id_hazard)) &&
+                     (!early_d_req_valid || ex_data_req_accept);
+assign  idex_allow = !idex.valid || (ex_complete && exma_allow);
+
+//Per-cluster duplicates of idex_allow: the single net fans to ~266 loads (every idex
+//bit) and its one LUT paid ~2 ns of cross-die routing into the operand captures. keep
+//blocks the merge so the fitter places one copy at each 32-bit capture cluster.
+//D-cones are identical, so the split loads below stay bit-exact.
+(* keep *) wire idex_allow_opa = !idex.valid || (ex_complete && exma_allow);
+(* keep *) wire idex_allow_opb = !idex.valid || (ex_complete && exma_allow);
+
+//Kill-product duplicate for the issue/advance cluster: wb_fault_pending is one merged
+//LUT with ~1060 loads placed at the whole-pipe centroid (fit4 fanout table).
+(* keep *) wire wb_kill_issue = wb_valid && mawb.fault;
+
+assign  id_issue   = ifid.valid && idex_allow && !id_hazard &&
+                     !fault_hold && !wb_kill_issue &&
+                     !(btbf_cancel_base && exma_allow);
+assign  ex_advance = idex.valid && ex_complete && exma_allow && !wb_kill_issue;
+
+logic   [31:0]  id_src_a_value, id_src_b_value, id_store_value;
+logic   [31:0]  id_mem_step;     //decoded transfer byte count for predecrement
+
+//Early-target class of the decoded branch (-> idex.br_mode, and the AGU addend gate for
+//addr_op NONE): 0 none, 1 always taken, 2 taken on T, 3 taken on !T. The addend forms
+//are the PC-relative branches (base 0 + target) and BRAF/BSRF (Rn + pc+4).
+wire    [1:0]   id_br_mode   = (id_decode.branch_op == BR_NONE || ifid.pred) ? 2'd0 :   //predicted: no early fetch
+                               (id_decode.branch_op == BR_BT)   ? 2'd2 :
+                               (id_decode.branch_op == BR_BF)   ? 2'd3 : 2'd1;
+wire            id_br_addend = id_decode.branch_op == BR_BT   || id_decode.branch_op == BR_BF   ||
+                               id_decode.branch_op == BR_BRA  || id_decode.branch_op == BR_BSR  ||
+                               id_decode.branch_op == BR_BRAF || id_decode.branch_op == BR_BSRF;
+
+
+///////////////////////////////////////////////////////////
+//////  Operand Select - LAST-LEVEL flat mux: every LATE word crosses exactly ONE level
+////
+
+/*
+    TWO late data sources remain: the GPR BRAM read words (DOA/DOB). The old third late
+    word (the MA load ld_word) and the LIVE EX-result tail no longer enter this mux at
+    all - they moved to the EX-head lanes (fwd_lane_*): the load word DEPOSITS into a
+    shadow register at its completion edge, and the EX producer's result is read from
+    the EX/MA packet one cycle later. Every early candidate here (MA forward, WB lanes,
+    R0 mirrors, GBR/PC/imm/PREDEC overrides) is a REGISTERED field, so this cone carries
+    no ALU or cache term. Final mux per source: {DOA, DOB, early} - one ALM level;
+    the DOA/DOB routing compares hz ids against the live read addresses (1 LUT).
+*/
+
+//MA (non-load) forward shadows - the "did the MA producer already win" selects.
+//The EX live tail and the MA load word are GONE from this mux (EX-head lanes).
+wire            ma_take_a  = ma_take_only(ifid.pd.a_used,  hz_a_id,  exma);
+wire            ma_take_b  = ma_take_only(ifid.pd.b_used,  hz_b_id,  exma);
+wire            ma_take_st = ma_take_only(ifid.pd.st_used, hz_st_id, exma);
+
+//EX-head lane picks (registered compares; latched into fwd_lane_* at issue). The
+//address-op overrides mirror the sel_* steering below: GBR/PC bases never patch
+//(source a), GBR-INDEX rides source A's RAW pick (the R0 forward), and the
+//PREDEC / immediate legs never patch.
+fwd_lane_t  id_lane_a_raw, id_lane_a, id_lane_b, id_lane_st;
+assign  id_lane_a_raw = fwd_lane_pick(ifid.pd.a_used, hz_a_id, idex, exma);
+assign  id_lane_a  = (ifid.pd.agbr || ifid.pd.apc || ifid.pd.bpc || ifid.pd.bctl) ? FWD_NONE : id_lane_a_raw;
+assign  id_lane_b  = ifid.pd.pdec ? FWD_NONE :
+                     ifid.pd.gbrx ? id_lane_a_raw :
+                                    fwd_lane_pick(ifid.pd.b_used, hz_b_id, idex, exma);
+assign  id_lane_st = (ifid.pd.gbrx || !ifid.pd.st_used) ? FWD_NONE :
+                     fwd_lane_pick(ifid.pd.st_used, hz_st_id, idex, exma);
+
+//WB-lane in-flight overrides: the LIVE lanes (writing the file at the coming edge) plus
+//the one-cycle SHADOW lanes (wrote at the last edge - the same edge this read's address
+//was captured, so the RAM q excludes them). Any hit here must steer the source OFF the
+//RAM legs onto the early residue below.
+//PER-PORT (* keep *) lane-enable duplicates (idex_allow_op* pattern): the shared
+//gpr_wb*_we LUTs served the RAM write ports, the shadow captures, and all three
+//hit/base clusters from one placement centroid (fit4 mawb.valid -> src_b class); one
+//pair per port keeps each cluster's enables local. D-cones identical = bit-exact.
+(* keep *) wire wb0_we_opa  = wb_valid && !mawb.fault && mawb.gpr0_we;
+(* keep *) wire wb1_we_opa  = wb_valid && !mawb.fault && mawb.gpr1_we;
+(* keep *) wire wb0_we_opb  = wb_valid && !mawb.fault && mawb.gpr0_we;
+(* keep *) wire wb1_we_opb  = wb_valid && !mawb.fault && mawb.gpr1_we;
+(* keep *) wire wb0_we_opst = wb_valid && !mawb.fault && mawb.gpr0_we;
+(* keep *) wire wb1_we_opst = wb_valid && !mawb.fault && mawb.gpr1_we;
+
+wire            wb_hit_a   = (ifid.pd.a_used  && wb0_we_opa  && gpr_wb0_dst == hz_a_id) ||
+                             (ifid.pd.a_used  && wb1_we_opa  && gpr_wb1_dst == hz_a_id) ||
+                             (ifid.pd.a_used  && wb0z_we     && wb0z_dst    == hz_a_id) ||
+                             (ifid.pd.a_used  && wb1z_we     && wb1z_dst    == hz_a_id);
+wire            wb_hit_b   = (ifid.pd.b_used  && wb0_we_opb  && gpr_wb0_dst == hz_b_id) ||
+                             (ifid.pd.b_used  && wb1_we_opb  && gpr_wb1_dst == hz_b_id) ||
+                             (ifid.pd.b_used  && wb0z_we     && wb0z_dst    == hz_b_id) ||
+                             (ifid.pd.b_used  && wb1z_we     && wb1z_dst    == hz_b_id);
+wire            wb_hit_st  = (ifid.pd.st_used && wb0_we_opst && gpr_wb0_dst == hz_st_id) ||
+                             (ifid.pd.st_used && wb1_we_opst && gpr_wb1_dst == hz_st_id) ||
+                             (ifid.pd.st_used && wb0z_we     && wb0z_dst    == hz_st_id) ||
+                             (ifid.pd.st_used && wb1z_we     && wb1z_dst    == hz_st_id);
+
+//EARLY base residue: WB lanes newest-first (live wb1 > live wb0 > shadow wb1 > shadow
+//wb0), then the R0 bank mirrors; 0 when nothing carries the id. Lane enables ride the
+//same per-port duplicates as the hit selects (one cluster per port).
+wire    [31:0]  early_base_a  = (ifid.pd.a_used  && wb1_we_opa  && gpr_wb1_dst == hz_a_id)  ? gpr_wb1_data :
+                                (ifid.pd.a_used  && wb0_we_opa  && gpr_wb0_dst == hz_a_id)  ? gpr_wb0_data :
+                                (ifid.pd.a_used  && wb1z_we     && wb1z_dst    == hz_a_id)  ? wb1z_data :
+                                (ifid.pd.a_used  && wb0z_we     && wb0z_dst    == hz_a_id)  ? wb0z_data :
+                                (hz_a_id  == 5'd0) ? gpr_r0_bank0 :
+                                (hz_a_id  == 5'd8) ? gpr_r0_bank1 : 32'd0;
+wire    [31:0]  early_base_b  = (ifid.pd.b_used  && wb1_we_opb  && gpr_wb1_dst == hz_b_id)  ? gpr_wb1_data :
+                                (ifid.pd.b_used  && wb0_we_opb  && gpr_wb0_dst == hz_b_id)  ? gpr_wb0_data :
+                                (ifid.pd.b_used  && wb1z_we     && wb1z_dst    == hz_b_id)  ? wb1z_data :
+                                (ifid.pd.b_used  && wb0z_we     && wb0z_dst    == hz_b_id)  ? wb0z_data :
+                                (hz_b_id  == 5'd0) ? gpr_r0_bank0 :
+                                (hz_b_id  == 5'd8) ? gpr_r0_bank1 : 32'd0;
+wire    [31:0]  early_base_st = (ifid.pd.st_used && wb1_we_opst && gpr_wb1_dst == hz_st_id) ? gpr_wb1_data :
+                                (ifid.pd.st_used && wb0_we_opst && gpr_wb0_dst == hz_st_id) ? gpr_wb0_data :
+                                (ifid.pd.st_used && wb1z_we     && wb1z_dst    == hz_st_id) ? wb1z_data :
+                                (ifid.pd.st_used && wb0z_we     && wb0z_dst    == hz_st_id) ? wb0z_data :
+                                (hz_st_id == 5'd0) ? gpr_r0_bank0 :
+                                (hz_st_id == 5'd8) ? gpr_r0_bank1 : 32'd0;
+
+//EARLY value per source: MA > base residue. The EX live tail is GONE from here
+//(EX-head lanes read the registered exma packet at the consumer's own EX cycle),
+//so every input of this mux is a REGISTERED field - no ALU/cache cone remains.
+wire    [31:0]  early_src_a  = ma_forward(early_base_a,  ifid.pd.a_used,  hz_a_id,  exma);
+wire    [31:0]  early_src_b  = ma_forward(early_base_b,  ifid.pd.b_used,  hz_b_id,  exma);
+wire    [31:0]  early_src_st = ma_forward(early_base_st, ifid.pd.st_used, hz_st_id, exma);
+
+//BRAM word routing: which read port carries this source id (port A wins on a double
+//match, = decoded_gpr_value's order). Compares run against the LIVE read addresses, NOT
+//a cen_n context capture: the old gpr_read_ctx regs resampled gpr_read0/1_address at
+//cen_n from an ifid/SR that cannot change again before the consuming cen_p edge, so
+//ctx == live there ALWAYS (the gpr_read_ready argument). Dropping the regs moves these
+//selects onto the full 10 ns cen_p budget and deletes the launch class they anchored.
+wire            doa_hit_a  = hz_a_id  == gpr_read0_address;
+wire            dob_hit_a  = hz_a_id  == gpr_read1_address;
+wire            doa_hit_b  = hz_b_id  == gpr_read0_address;
+wire            dob_hit_b  = hz_b_id  == gpr_read1_address;
+wire            doa_hit_st = hz_st_id == gpr_read0_address;
+wire            dob_hit_st = hz_st_id == gpr_read1_address;
+
+//Source resolution WITHOUT the addr_op overrides (doa > dob > early; an MA-forward
+//or WB hit falls through to the early leg). An EX-forward or load hit no longer
+//steers here: the stale RAM/early word lands in idex.src_* and the EX-head lane
+//overrides it at the consumer's EX, so this cone carries no idex/ex compare.
+wire            src_doa_a  = !ma_take_a  && !wb_hit_a  && doa_hit_a;
+wire            src_dob_a  = !ma_take_a  && !wb_hit_a  && !doa_hit_a  && dob_hit_a;
+wire            src_doa_b  = !ma_take_b  && !wb_hit_b  && doa_hit_b;
+wire            src_dob_b  = !ma_take_b  && !wb_hit_b  && !doa_hit_b  && dob_hit_b;
+wire            src_doa_st = !ma_take_st && !wb_hit_st && doa_hit_st;
+wire            src_dob_st = !ma_take_st && !wb_hit_st && !doa_hit_st && dob_hit_st;
+
+//addr_op overrides. GBR-INDEX redirects src_b onto SOURCE A's resolution (the R0 forward,
+//old ovr_b_val=fwd_result_a) - done by steering b's SELECTS to a's, so no extra level.
+//All REGISTERED pd bits (fetch-time addr-op class, asserted above): the id_decode.addr_op
+//forms kept the live ifid.inst case cone on every sel_a/sel_b/sel_st leg (fit4).
+wire            addr_a_gbr  = ifid.pd.agbr;
+wire            addr_a_pc   = ifid.pd.apc || ifid.pd.bpc;   //PC-rel load EA and PC-rel branch target both ride the immediate
+wire            addr_a_ctl  = ifid.pd.bctl;                  //RTS/RTE: PR / SPC is the AGU base (target)
+wire            addr_a_ovr  = addr_a_gbr || addr_a_pc || addr_a_ctl;
+wire            addr_b_gbrx = ifid.pd.gbrx;
+wire            addr_b_pdec = ifid.pd.pdec;
+wire            st_use_imm  = ifid.pd.gbrx || !ifid.pd.st_used;
+
+//Final-mux selects (2-bit priority encoders, EARLY) and the collapsed early legs.
+//The ld_word input is GONE (2'd0 unreachable): the load word deposits into the
+//EX-head shadow register instead, so only the two GPR BRAM words remain late.
+wire    [1:0]   sel_a = (!addr_a_ovr && src_doa_a) ? 2'd1 :
+                        (!addr_a_ovr && src_dob_a) ? 2'd2 : 2'd3;
+wire    [31:0]  early_a_final = addr_a_gbr ? i_GBR :
+                                addr_a_ctl ? (ifid.inst[5] ? i_SPC : pr_id) :  //RTE (002B) / RTS (000B) target base
+                                addr_a_pc  ? 32'd0 : early_src_a;    //PC-rel addr/target rides the immediate
+
+wire    [1:0]   sel_b =  addr_b_pdec                                          ? 2'd3 :
+                        (addr_b_gbrx ? src_doa_a : ifid.pd.b_used && src_doa_b) ? 2'd1 :
+                        (addr_b_gbrx ? src_dob_a : ifid.pd.b_used && src_dob_b) ? 2'd2 : 2'd3;
+wire    [31:0]  early_b_final = addr_b_pdec    ? (~id_mem_step + 32'd1) :    //-step for @-Rn
+                                addr_b_gbrx    ? early_src_a :
+                                ifid.pd.b_used ? early_src_b : id_decode.immediate;
+
+wire    [1:0]   sel_st = (!st_use_imm && src_doa_st) ? 2'd1 :
+                         (!st_use_imm && src_dob_st) ? 2'd2 : 2'd3;
+wire    [31:0]  early_st_final = ifid.pd.fpu_rd ? id_fpu_sdata :            //SH-4 port: FPU stores
+                                 st_use_imm ? id_decode.immediate : early_src_st;
+
+//Flat muxes as EXPLICIT case statements (one always_comb per source) so each maps to a
+//single ALM level per bit. BOTH late words (the GPR BRAM ports) are direct data inputs.
+always_comb begin
+    case(sel_a)
+        2'd1:    id_src_a_value = gpr_read_data_a;  //GPR BRAM port A (late)
+        2'd2:    id_src_a_value = gpr_read_data_b;  //GPR BRAM port B (late)
+        default: id_src_a_value = early_a_final;    //MA-forward/WB/mirrors/GBR/PC (early)
+    endcase
+end
+always_comb begin
+    case(sel_b)
+        2'd1:    id_src_b_value = gpr_read_data_a;  //GPR BRAM port A (late)
+        2'd2:    id_src_b_value = gpr_read_data_b;  //GPR BRAM port B (late)
+        default: id_src_b_value = early_b_final;    //PREDEC step/MA-forward/imm (early)
+    endcase
+end
+always_comb begin
+    case(sel_st)
+        2'd1:    id_store_value = gpr_read_data_a;  //GPR BRAM port A (late)
+        2'd2:    id_store_value = gpr_read_data_b;  //GPR BRAM port B (late)
+        default: id_store_value = early_st_final;   //MA-forward/imm (early)
+    endcase
+end
+
+
+///////////////////////////////////////////////////////////
+//////  Execute
+////
+
+/*
+    EX consumes operand values registered in ID/EX on E2.
+    ALU means arithmetic logic unit; A/B are its semantic operand buses.
+    T forwarding supports compare-to-branch and carry-dependent instructions.
+    Instruction operations follow manual tables 2.6-2.10, pp.38-46.
+*/
+
+logic   [31:0]  ex_a, ex_b, ex_store; //registered operands and store data
+logic           ex_t;                 //newest visible SR.T value (= r_t, the running flag)
+logic           r_t;                  //running SR.T register read by EX; latched at EX/MA
+logic           ex_s;                 //newest visible SR.S saturation control
+logic           r_s;                  //running SR.S register read by EX/MAC; latched at EX/MA
+logic           ex_m, ex_q;           //newest visible SR.M/Q division state
+logic           r_m, r_q;             //running SR.M/Q registers read by EX/DIV1; latched at EX/MA
+
+//Four parallel DEU units; a 4-to-1 mux on alu_class drives the captured result.
+logic   [31:0]  arith_result;         //adder/subtractor group; shares one carry chain
+logic   [31:0]  logic_result;         //bitwise group
+logic   [31:0]  shift_result;         //constant shifts plus the SHAD/SHLD barrel shifter
+logic   [31:0]  misc_result;          //bypass and byte-steering group
+logic   [31:0]  alu_result;           //selected EX result captured into EX/MA
+
+//T candidates from each producing unit; the T selector picks the active one.
+logic           arith_t_we, arith_t_value; //carry, overflow, or zero from the adder
+logic           shift_t_we, shift_t_value; //bit shifted out of the shifter
+logic           ceu_t_we, ceu_t_value;     //compare and TST results
+logic           div_t_we, div_t_value;     //DIV initialization or step result
+logic           alu_t_we, alu_t_value;     //final SR.T update for this instruction
+logic   [32:0]  alu_wide;             //extra bit captures addition carry
+logic   [31:0]  div_result;            //DIV1 shifted add/subtract result
+logic   [32:0]  div_wide;              //carry or no-borrow from DIV1 carry chain
+logic   [32:0]  div_wide_t0, div_wide_t1; //duplicated DIV1 sums; area for late T mux
+logic   [32:0]  addc_wide_t0, addc_wide_t1; //duplicated ADDC sums; area for late T mux
+logic   [32:0]  subc_wide_t0, subc_wide_t1; //duplicated SUBC sums; area for late T mux
+logic   [32:0]  negc_wide_t0, negc_wide_t1; //duplicated NEGC sums; area for late T mux
+logic   [1:0]   div_mq_we, div_mq_data;//SR.M/Q updates from divide instructions
+logic           div_add, div_event;    //DIV1 operation direction and carry/borrow event
+
+logic   [31:0]  effective_addr;        //first byte address sent to MA
+logic   [31:0]  effective_addr_second; //second MAC.W/MAC.L byte address
+logic   [31:0]  address_update;        //first post-increment result
+logic   [31:0]  address_update_second; //second post-increment result
+logic           address_error;        //word or longword alignment violation
+logic   [1:0]   ea2_low;              //effective_addr_second's two low bits, for the alignment check
+logic   [31:0]  aligned_store_data;   //store value replicated or lane-aligned
+logic   [3:0]   store_strobe;         //one bit enables each byte lane
+logic   [1:0]   store_lane;           //low address bits used for store strobes
+logic   [31:0]  ea_step;              //transfer byte count: 1, 2, or 4
+logic   [31:0]  ea_addr_base;         //selected base for the primary cache address
+logic   [31:0]  ea_addr_addend;       //selected addend for the primary cache address
+logic   [31:0]  ea_addr_sum;          //single primary-address carry chain
+logic   [31:0]  ea_update_addend;     //post/pre update increment for writeback
+logic           early_ex_fault;       //fault condition known before request capture
+
+logic           early_d_req_base;     //ditto without the exma_allow leg (rail-invariant)
+dbus_req_pkt_t  ex_req;               //EX primary request handed to the MA sequencer
+dbus_req_pkt_t  early_bus_d_req;      //unified D request from u_ma_seq (EX or second access)
+logic           ma_flush;             //redirect or recognized WB fault clears the sequencer
+logic           ma_active;            //held MA packet may drive a second access
+logic   [31:0]  ma_capture_value;     //first-response value latched by the sequencer
+//SHAD/SHLD dynamic shifter; one logarithmic right barrel shared via bit reversal.
+logic   [4:0]   shdyn_amt;            //right-shift magnitude 0..31 driving the barrel
+logic           shdyn_left;           //Rm>=0 selects a left shift (reversed operand)
+logic           shdyn_fill;           //bit shifted in: sign for SHAD right, else zero
+logic           shdyn_full32;         //Rm<0 with Rm[4:0]==0 means a full 32-bit shift
+logic   [31:0]  shdyn_in;             //operand entering the right barrel, pre-reversed
+logic   [31:0]  shdyn_s0, shdyn_s1, shdyn_s2, shdyn_s3, shdyn_s4; //barrel stages
+logic   [31:0]  shdyn_shifted;        //barrel output before output reversal
+logic   [31:0]  shdyn_result;         //final SHAD/SHLD result in natural bit order
+//SHAD/SHLD in EX (alu_class follows alu_op: SHIFT): their result is only a GPR's, not PR's or a control register's
+//(alu_result's other two loads, pr_data and ctrl_data, are read only under pr_we / a control write)
+wire            ex_dyn = idex.alu_op == ALU_SHAD || idex.alu_op == ALU_SHLD;
+
+//EX-head operand patch - the registered forward lanes replace the old ID-mux LIVE
+//legs (the ex_result ALU tail and the ld_word aligner).
+//WB-view leg per port: the producer's word read from the registered mawb packet on
+//its one live cycle (lane FWD_WB at issue = load release; or a G0/G1 producer that
+//drained under a held consumer - fwd_wbsel_* REGISTERS that decision at the drain
+//edge), then from the deposited shadow. Selects are single FFs and the data legs
+//are FFs, so the hot G0/G1/idex legs cross ONE 4:1 level and the WB leg two.
+wire    [31:0]  fwd_mawb_word_a  = fwd_lane_a  == FWD_EXMA_G1 ? mawb.gpr1_data : mawb.gpr0_data;
+wire    [31:0]  fwd_mawb_word_b  = fwd_lane_b  == FWD_EXMA_G1 ? mawb.gpr1_data : mawb.gpr0_data;
+wire    [31:0]  fwd_mawb_word_st = fwd_lane_st == FWD_EXMA_G1 ? mawb.gpr1_data : mawb.gpr0_data;
+wire    [31:0]  fwd_wb_a  = fwd_dep_a  ? fwd_shadow_a  : fwd_mawb_word_a;
+wire    [31:0]  fwd_wb_b  = fwd_dep_b  ? fwd_shadow_b  : fwd_mawb_word_b;
+wire    [31:0]  fwd_wb_st = fwd_dep_st ? fwd_shadow_st : fwd_mawb_word_st;
+//AGU-cluster twins of the a/b WB folds, from the (* preserve *) duplicates, so
+//the address mux places at the adder (32-bit data legs are shared nets).
+wire    [31:0]  agu_wb_a = fwd_dep_a_agu ? fwd_shadow_a :
+                          (fwd_lane_a_agu == FWD_EXMA_G1 ? mawb.gpr1_data : mawb.gpr0_data);
+wire    [31:0]  agu_wb_b = fwd_dep_b_agu ? fwd_shadow_b :
+                          (fwd_lane_b_agu == FWD_EXMA_G1 ? mawb.gpr1_data : mawb.gpr0_data);
+//Cache-index-slice twins of the same folds ([11:0] only), from the _idx duplicates.
+wire    [11:0]  agu_wb_a_idx = fwd_dep_a_idx ? fwd_shadow_a[11:0] :
+                              (fwd_lane_a_idx == FWD_EXMA_G1 ? mawb.gpr1_data[11:0] : mawb.gpr0_data[11:0]);
+wire    [11:0]  agu_wb_b_idx = fwd_dep_b_idx ? fwd_shadow_b[11:0] :
+                              (fwd_lane_b_idx == FWD_EXMA_G1 ? mawb.gpr1_data[11:0] : mawb.gpr0_data[11:0]);
+always_comb begin
+    case(fwd_wbsel_a ? FWD_WB : fwd_lane_a)
+        FWD_EXMA_G0: ex_a = exma.gpr0_data;      //producer result, one stage ahead
+        FWD_EXMA_G1: ex_a = exma.gpr1_data;      //producer address update
+        FWD_WB:      ex_a = fwd_wb_a;            //mawb word / deposited shadow
+        default:     ex_a = idex.src_a_value;    //ID-resolved operand
+    endcase
+    case(fwd_wbsel_b ? FWD_WB : fwd_lane_b)
+        FWD_EXMA_G0: ex_b = exma.gpr0_data;
+        FWD_EXMA_G1: ex_b = exma.gpr1_data;
+        FWD_WB:      ex_b = fwd_wb_b;
+        default:     ex_b = idex.src_b_value;
+    endcase
+    case(fwd_wbsel_st ? FWD_WB : fwd_lane_st)
+        FWD_EXMA_G0: ex_store = exma.gpr0_data;
+        FWD_EXMA_G1: ex_store = exma.gpr1_data;
+        FWD_WB:      ex_store = fwd_wb_st;
+        default:     ex_store = idex.store_value;
+    endcase
+end
+
+always_comb begin
+    //Forward the older EX/MA T value, including a completing byte-memory test.
+    //SR.T for EX is a registered running flag (r_t), latched at the EX/MA boundary as each
+    //T-writing instruction leaves EX (see the pipeline state block). The next EX reads it as
+    //a plain register - no forward mux on the EX T path / DIV1 carry chain - and it persists
+    //across bubbles, the case the old i_SR+forward missed (the cacheable DT;BF off-by-one).
+    ex_t = r_t;
+    //Byte test/TAS forward the registered original byte during the evaluate slot
+    //(ma_second_access), never the live cache read. This keeps the cache way-select
+    //cone off the EX T path (and off the DIV1 carry chain); T still commits in WB.
+    //See Fig 10.36/10.37: the loaded byte is captured, then evaluated one slot later.
+    if(exma.valid && !exma.fault && exma.mem_op == MEM_RMW && ma_second_access) begin
+        if(exma.byte_op == BYTE_TST) ex_t = (ma_first_value[7:0] & exma.mac_b[7:0]) == 8'd0;
+        if(exma.byte_op == BYTE_TAS) ex_t = ma_first_value[7:0] == 8'd0;
+    end
+end
+
+always_comb begin
+    //SR.M/Q for EX are running registers (r_m/r_q), latched at the EX/MA boundary like r_t -
+    //no forward mux on the DIV1 carry-chain input (ex_m/ex_q pick add-vs-subtract via div_add)
+    //and they hold across bubbles, the 2-ahead hole the old i_SR+exma forward missed.
+    //DIV0S/DIV0U initialize M/Q/T; DIV1 is one shifted add/subtract carry chain (compute below).
+    ex_m = r_m;
+    ex_q = r_q;
+
+    div_result  = ex_a;
+    div_add     = ex_q ^ ex_m;
+    div_wide_t0 = div_add ? {1'b0, ex_a[30:0], 1'b0} + {1'b0, ex_b} :
+                            {1'b0, ex_a[30:0], 1'b0} + {1'b0, ~ex_b} + 33'd1;
+    div_wide_t1 = div_add ? {1'b0, ex_a[30:0], 1'b1} + {1'b0, ex_b} :
+                            {1'b0, ex_a[30:0], 1'b1} + {1'b0, ~ex_b} + 33'd1;
+    div_wide    = ex_t ? div_wide_t1 : div_wide_t0;
+    div_event   = div_add ? div_wide[32] : !div_wide[32];
+    div_mq_we   = 2'b00;
+    div_mq_data = {ex_m, ex_q};
+    div_t_we    = 1'b0;
+    div_t_value = ex_t;
+
+    case(idex.div_op)
+        DIV_INIT_UNSIGNED: begin
+            div_mq_we   = 2'b11;
+            div_mq_data = 2'b00;
+            div_t_we    = 1'b1;
+            div_t_value = 1'b0;
+        end
+        DIV_INIT_SIGNED: begin
+            div_mq_we   = 2'b11;
+            div_mq_data = {ex_b[31], ex_a[31]};
+            div_t_we    = 1'b1;
+            div_t_value = ex_b[31] ^ ex_a[31];
+        end
+        DIV_STEP: begin
+            div_result     = div_wide[31:0];
+            div_mq_we      = 2'b01;
+            //Manual p.174 captures Q from Rn[31] before shifting Rn.
+            div_mq_data[0] = div_event ^ ex_a[31] ^ ex_m;
+            div_t_we       = 1'b1;
+            div_t_value    = div_mq_data[0] == ex_m;
+        end
+        default: begin end
+    endcase
+end
+
+always_comb begin
+    //SR.S for EX is a running register (r_s), latched at the EX/MA boundary like r_t; MAC.W/
+    //MAC.L read it with no forward mux (keeps the {i_SR,exma} select off the saturation path).
+    ex_s = r_s;
+end
+
+always_comb begin
+    //ARITH unit: the ADD/SUB family, NEG, and DT all reuse one carry chain.
+    //ADDC/SUBC/NEGC fold SR.T into the carry; ADDV/SUBV detect signed overflow.
+    arith_result  = ex_a + ex_b;
+    arith_t_we    = 1'b0;
+    arith_t_value = 1'b0;
+    alu_wide      = 33'd0;
+    addc_wide_t0  = {1'b0, ex_a} + {1'b0, ex_b};
+    addc_wide_t1  = {1'b0, ex_a} + {1'b0, ex_b} + 33'd1;
+    subc_wide_t0  = {1'b0, ex_a} + {1'b0, ~ex_b} + 33'd1;
+    subc_wide_t1  = {1'b0, ex_a} + {1'b0, ~ex_b};
+    negc_wide_t0  = {1'b0, 32'd0} + {1'b0, ~ex_a} + 33'd1;
+    negc_wide_t1  = {1'b0, 32'd0} + {1'b0, ~ex_a};
+    case(idex.alu_op)
+        ALU_ADD: arith_result = ex_a + ex_b;
+        ALU_ADDC: begin
+            //The 33rd sum bit becomes T; see ADDC in manual table 2.7.
+            alu_wide      = ex_t ? addc_wide_t1 : addc_wide_t0;
+            arith_result  = alu_wide[31:0];
+            arith_t_we    = 1'b1;
+            arith_t_value = alu_wide[32];
+        end
+        ALU_ADDV: begin
+            arith_result  = ex_a + ex_b;
+            arith_t_we    = 1'b1;
+            arith_t_value = (~(ex_a[31] ^ ex_b[31])) & (ex_a[31] ^ arith_result[31]);
+        end
+        ALU_SUB: arith_result = ex_a - ex_b;
+        ALU_SUBC: begin
+            alu_wide      = ex_t ? subc_wide_t1 : subc_wide_t0;
+            arith_result  = alu_wide[31:0];
+            arith_t_we    = 1'b1;
+            arith_t_value = !alu_wide[32];
+        end
+        ALU_SUBV: begin
+            arith_result  = ex_a - ex_b;
+            arith_t_we    = 1'b1;
+            arith_t_value = (ex_a[31] ^ ex_b[31]) & (ex_a[31] ^ arith_result[31]);
+        end
+        ALU_NEG:  arith_result = 32'd0 - ex_a;
+        ALU_NEGC: begin
+            alu_wide      = ex_t ? negc_wide_t1 : negc_wide_t0;
+            arith_result  = alu_wide[31:0];
+            arith_t_we    = 1'b1;
+            arith_t_value = ex_a != 32'd0 || ex_t;
+        end
+        ALU_DT: begin
+            arith_result  = ex_a - 32'd1;
+            arith_t_we    = 1'b1;
+            arith_t_value = arith_result == 32'd0;
+        end
+        ALU_DIV1: arith_result = div_result;
+        default: arith_result = ex_a + ex_b;
+    endcase
+end
+
+always_comb begin
+    //LOGIC unit: each bitwise op is one 6-LUT deep with no carry chain.
+    case(idex.alu_op)
+        ALU_OR:  logic_result = ex_a | ex_b;
+        ALU_XOR: logic_result = ex_a ^ ex_b;
+        ALU_NOT: logic_result = ~ex_a;
+        default: logic_result = ex_a & ex_b; //ALU_AND
+    endcase
+end
+
+/*
+    SHAD/SHLD dynamic shifter. A naive case infers four separate 32-bit barrels
+    (<<<, >>>, <<, >>) and muxes them, the dominant EX critical path. Instead one
+    logarithmic right barrel serves every case: left shifts feed the bit-reversed
+    operand and reverse the result, so only five 2:1 mux stages sit on the path.
+    Negative Rm right-shifts by magnitude (~Rm[4:0]+1); Rm<0 with Rm[4:0]==0 is a
+    full 32-bit shift producing pure fill. See software manual pp.244 (SHAD), 248.
+*/
+always_comb begin
+    shdyn_left   = ~ex_b[31];                       //Rm>=0 selects a left shift
+    shdyn_full32 = ex_b[31] & (ex_b[4:0] == 5'd0);  //Rm<0, low bits zero -> shift by 32
+    shdyn_amt    = ex_b[31] ? ((~ex_b[4:0]) + 5'd1) : ex_b[4:0];
+    //SHAD right shift fills the sign bit; left shifts and SHLD always fill zero.
+    shdyn_fill   = (idex.alu_op == ALU_SHAD) & ex_b[31] & ex_a[31];
+
+    //Left shifts reuse the right barrel by reversing the operand into it.
+    shdyn_in = shdyn_left ? shift_reverse32(ex_a) : ex_a;
+
+    shdyn_s0 = shdyn_amt[0] ? {{1{shdyn_fill}},  shdyn_in[31:1]}  : shdyn_in;
+    shdyn_s1 = shdyn_amt[1] ? {{2{shdyn_fill}},  shdyn_s0[31:2]}  : shdyn_s0;
+    shdyn_s2 = shdyn_amt[2] ? {{4{shdyn_fill}},  shdyn_s1[31:4]}  : shdyn_s1;
+    shdyn_s3 = shdyn_amt[3] ? {{8{shdyn_fill}},  shdyn_s2[31:8]}  : shdyn_s2;
+    shdyn_s4 = shdyn_amt[4] ? {{16{shdyn_fill}}, shdyn_s3[31:16]} : shdyn_s3;
+
+    shdyn_shifted = shdyn_full32 ? {32{shdyn_fill}} : shdyn_s4;
+    //Reverse left-shift results back to natural order; right shifts pass through.
+    shdyn_result  = shdyn_left ? shift_reverse32(shdyn_shifted) : shdyn_shifted;
+end
+
+always_comb begin
+    //SHIFT unit: constant shifts are wiring; only SHAD/SHLD need the barrel
+    //shifter, computed once above and selected here for both directions.
+    shift_t_we    = 1'b0;
+    shift_t_value = 1'b0;
+    case(idex.alu_op)
+        ALU_SHLL:  begin shift_result = {ex_a[30:0], 1'b0};     shift_t_we = 1'b1; shift_t_value = ex_a[31]; end
+        ALU_SHLR:  begin shift_result = {1'b0, ex_a[31:1]};     shift_t_we = 1'b1; shift_t_value = ex_a[0];  end
+        ALU_SHAR:  begin shift_result = {ex_a[31], ex_a[31:1]}; shift_t_we = 1'b1; shift_t_value = ex_a[0];  end
+        ALU_ROTL:  begin shift_result = {ex_a[30:0], ex_a[31]}; shift_t_we = 1'b1; shift_t_value = ex_a[31]; end
+        ALU_ROTR:  begin shift_result = {ex_a[0], ex_a[31:1]};  shift_t_we = 1'b1; shift_t_value = ex_a[0];  end
+        ALU_ROTCL: begin shift_result = {ex_a[30:0], ex_t};     shift_t_we = 1'b1; shift_t_value = ex_a[31]; end
+        ALU_ROTCR: begin shift_result = {ex_t, ex_a[31:1]};     shift_t_we = 1'b1; shift_t_value = ex_a[0];  end
+        ALU_SHLL2:       shift_result = ex_a << 2;
+        ALU_SHLL8:       shift_result = ex_a << 8;
+        ALU_SHLL16:      shift_result = ex_a << 16;
+        ALU_SHLR2:       shift_result = ex_a >> 2;
+        ALU_SHLR8:       shift_result = ex_a >> 8;
+        ALU_SHLR16:      shift_result = ex_a >> 16;
+        //SHAD/SHLD: the barrel's result (shdyn_result) joins at EX/MA's own select instead (ex_dyn, at ex_result),
+        //one LUT before the register rather than this case, the class select and MAC's (2026-12-04, build b's
+        //forwarded operand -> shifter -> exma.gpr0_data path); the value here is never written for them
+        default:         shift_result = ex_a;
+    endcase
+end
+
+always_comb begin
+    //MISC unit: bypass, MOVT, sign/zero extension, byte/word swap, and extract.
+    case(idex.alu_op)
+        ALU_PASS_B: misc_result = ex_b;
+        ALU_MOVT:   misc_result = {31'd0, ex_t};
+        ALU_EXTU_B: misc_result = {24'd0, ex_a[7:0]};
+        ALU_EXTU_W: misc_result = {16'd0, ex_a[15:0]};
+        ALU_EXTS_B: misc_result = {{24{ex_a[7]}}, ex_a[7:0]};
+        ALU_EXTS_W: misc_result = {{16{ex_a[15]}}, ex_a[15:0]};
+        ALU_SWAP_B: misc_result = {ex_a[31:16], ex_a[7:0], ex_a[15:8]};
+        ALU_SWAP_W: misc_result = {ex_a[15:0], ex_a[31:16]};
+        ALU_XTRCT:  misc_result = {ex_b[15:0], ex_a[31:16]};
+        default:    misc_result = ex_a; //ALU_PASS_A and operand-A default
+    endcase
+end
+
+always_comb begin
+    //CEU: condition evaluation produces SR.T only and writes no register result.
+    //CMP_STR sets T when any byte pair matches; TST tests a bitwise AND for zero.
+    ceu_t_we    = 1'b0;
+    ceu_t_value = 1'b0;
+    case(idex.alu_op)
+        ALU_TST:     begin ceu_t_we = 1'b1; ceu_t_value = (ex_a & ex_b) == 32'd0; end
+        ALU_CMP_EQ:  begin ceu_t_we = 1'b1; ceu_t_value = ex_a == ex_b; end
+        ALU_CMP_HS:  begin ceu_t_we = 1'b1; ceu_t_value = ex_a >= ex_b; end
+        ALU_CMP_GE:  begin ceu_t_we = 1'b1; ceu_t_value = $signed(ex_a) >= $signed(ex_b); end
+        ALU_CMP_HI:  begin ceu_t_we = 1'b1; ceu_t_value = ex_a > ex_b; end
+        ALU_CMP_GT:  begin ceu_t_we = 1'b1; ceu_t_value = $signed(ex_a) > $signed(ex_b); end
+        ALU_CMP_PZ:  begin ceu_t_we = 1'b1; ceu_t_value = !ex_a[31]; end
+        ALU_CMP_PL:  begin ceu_t_we = 1'b1; ceu_t_value = !ex_a[31] && ex_a != 32'd0; end
+        ALU_CMP_STR: begin
+            ceu_t_we    = 1'b1;
+            ceu_t_value = (ex_a[31:24] == ex_b[31:24]) || (ex_a[23:16] == ex_b[23:16]) ||
+                          (ex_a[15:8] == ex_b[15:8]) || (ex_a[7:0] == ex_b[7:0]);
+        end
+        default: begin end
+    endcase
+end
+
+always_comb begin
+    //Final 4-to-1 result mux; alu_class is the two-bit selector decoded in ID.
+    //Four 32-bit inputs and two selects map to one 6-LUT per result bit.
+    case(idex.alu_class)
+        ALU_CLASS_ARITH: alu_result = arith_result;
+        ALU_CLASS_LOGIC: alu_result = logic_result;
+        ALU_CLASS_SHIFT: alu_result = shift_result;
+        default:         alu_result = misc_result;
+    endcase
+end
+
+always_comb begin
+    //T selector: SETT/CLRT from decode, otherwise the active unit's flag.
+    //Exactly one source asserts its write enable for any given instruction.
+    alu_t_we = idex.t_write_decode | arith_t_we | shift_t_we | ceu_t_we | div_t_we;
+    if(arith_t_we)      alu_t_value = arith_t_value;
+    else if(shift_t_we) alu_t_value = shift_t_value;
+    else if(ceu_t_we)   alu_t_value = ceu_t_value;
+    else if(div_t_we)   alu_t_value = div_t_value;
+    else                alu_t_value = idex.t_decode_value;
+end
+
+//EX's T as the running T takes it (2026-12-05). Build p's worst CPU paths ran from a forwarded operand through a
+//CMP/HS, HI, GE or GT, the CEU's case and the selector above into r_t: five gates after the comparison. The four
+//magnitude compares come here from two subtractions on the carry chain (the borrow of a - b is a < b, of b - a is
+//a > b, unsigned; a signed compare is the unsigned one turned over when the signs differ) and one gate (t_mag), which
+//the register's input chooses last (r_t_d). Every other T from EX (t_ex_rest) is the selector above with the CEU's
+//other compares (ceu_rest). alu_t_value stays as the reference the simulation checks t_ex against.
+wire    [32:0]  cmp_ab  = {1'b0, ex_a} - {1'b0, ex_b};
+wire    [32:0]  cmp_ba  = {1'b0, ex_b} - {1'b0, ex_a};
+wire            cmp_mag = idex.alu_op == ALU_CMP_HS || idex.alu_op == ALU_CMP_HI ||
+                          idex.alu_op == ALU_CMP_GE || idex.alu_op == ALU_CMP_GT;
+wire            cmp_gt  = idex.alu_op == ALU_CMP_HI || idex.alu_op == ALU_CMP_GT;
+wire            cmp_sgn = idex.alu_op == ALU_CMP_GE || idex.alu_op == ALU_CMP_GT;
+(* keep *) wire t_mag   = (cmp_gt ? cmp_ba[32] : !cmp_ab[32]) ^ (cmp_sgn && (ex_a[31] ^ ex_b[31]));
+logic           ceu_rest, t_ex_rest_c;
+always_comb begin
+    case(idex.alu_op)
+        ALU_TST:     ceu_rest = (ex_a & ex_b) == 32'd0;
+        ALU_CMP_EQ:  ceu_rest = ex_a == ex_b;
+        ALU_CMP_PZ:  ceu_rest = !ex_a[31];
+        ALU_CMP_PL:  ceu_rest = !ex_a[31] && ex_a != 32'd0;
+        ALU_CMP_STR: ceu_rest = (ex_a[31:24] == ex_b[31:24]) || (ex_a[23:16] == ex_b[23:16]) ||
+                                (ex_a[15:8] == ex_b[15:8]) || (ex_a[7:0] == ex_b[7:0]);
+        default:     ceu_rest = 1'b0;
+    endcase
+    if(arith_t_we)      t_ex_rest_c = arith_t_value;
+    else if(shift_t_we) t_ex_rest_c = shift_t_value;
+    else if(ceu_t_we)   t_ex_rest_c = ceu_rest;
+    else if(div_t_we)   t_ex_rest_c = div_t_value;
+    else                t_ex_rest_c = idex.t_decode_value;
+end
+(* keep *) wire t_ex_rest = t_ex_rest_c;
+wire            t_ex    = cmp_mag ? t_mag : t_ex_rest;
+
+always_comb begin
+    //Address modes implement manual table 2.2, pp.28-31.
+    case(idex.mem_size)
+        SIZE_BYTE: ea_step = 32'd1;
+        SIZE_WORD: ea_step = 32'd2;
+        default:   ea_step = 32'd4;
+    endcase
+
+    //AGU base: agu_base_q keeps the idex.src_a leg role (same D/CE plus the MAC/RMW
+    //second-access hold-load); the EX-head lanes patch it exactly like ex_a. A
+    //second-access DISPATCH forces the held address via ma_second_pending_agu
+    //(= second_access && !req_sent, both FFs), so no live handshake rides this
+    //select; the lane/dep terms read the AGU-cluster (* preserve *) duplicates.
+    case(ma_second_pending_agu ? FWD_NONE : (fwd_wbsel_a_agu ? FWD_WB : fwd_lane_a_agu))
+        FWD_EXMA_G0: ea_addr_base = exma.gpr0_data;
+        FWD_EXMA_G1: ea_addr_base = exma.gpr1_data;
+        FWD_WB:      ea_addr_base = agu_wb_a;
+        default:     ea_addr_base = agu_base_q;   //ID-resolved base / held 2nd-access addr
+    endcase
+    //Addend: same lane patch on the b port, from its own AGU-cluster duplicates
+    //(ea_addr_addend used to alias ex_b; a shared net dragged the ALU cluster's
+    //placement onto the adder). The en-gate (PRE-DECODED idex.agu_en_mode) still
+    //NULLs it for REG/POSTINC/MAC, so no EX addr_op decode sits on the carry cone.
+    case(fwd_wbsel_b_agu ? FWD_WB : fwd_lane_b_agu)
+        FWD_EXMA_G0: ea_addr_addend = exma.gpr0_data;
+        FWD_EXMA_G1: ea_addr_addend = exma.gpr1_data;
+        FWD_WB:      ea_addr_addend = agu_wb_b;
+        default:     ea_addr_addend = idex.src_b_value;
+    endcase
+    ea_update_addend = ea_step;
+
+    //effective_addr is exactly that one sum (= ex_a when the addend is zero), so no
+    //post-adder select sits on the half-cycle address path to the cache. ea_addr_sum is
+    //driven by the shared AGU instance (u_agu_d) below - the addend is already nulled in
+    //the case above, so the AGU runs en_mode=FORCE (i_USE_BASE=1, no PC+2 carry).
+    effective_addr        = {ea_addr_sum[31:3], ea_addr_sum[2] | (idex_pair4_agu && !ma_second_pending_agu),
+                             ea_addr_sum[1:0]};
+    //Equal MAC pointer registers expose the first increment to the second read.
+    effective_addr_second = (idex.addr_op == ADDR_MAC &&
+                             idex.src_a_id == idex.src_b_id) ? ex_a + ea_step : ex_b;
+    ea2_low               = (idex.addr_op == ADDR_MAC &&
+                             idex.src_a_id == idex.src_b_id) ? ex_a[1:0] : ex_b[1:0];
+    //Address updates: ONE bare adder each, no addr_op decode in EX. au_addend_q is the
+    //ID-pre-decoded addend (PREDEC's old effective_addr leg == ex_a - step, base = src_a).
+    //update_second is consumed only by a MAC gpr1 writeback, so it is unconditional.
+    address_update        = ex_a + au_addend_q;
+    address_update_second = ex_b + ea_step;
+
+    //Byte accesses are always aligned; word and longword accesses are constrained.
+    //PREF addresses the line containing Rn, so it never raises an address error.
+    address_error = 1'b0;
+    if(idex.mem_op != MEM_NONE && idex.mem_op != MEM_PREF) begin
+        if(idex.mem_size == SIZE_WORD) address_error = effective_addr[0];
+        if(idex.mem_size == SIZE_LONG) address_error = |effective_addr[1:0];
+        //(the second address's low bits without its adder: ex_a + ea_step has ex_a's own, the step being the
+        //access's size, 2 for a word and 4 for a longword; this check sat behind that carry chain on the forwarded
+        //ex_a, a path into early_d_req_valid and the fetch's fire)
+        if(idex.mem_op == MEM_MAC && idex.mem_size == SIZE_WORD) address_error |= ea2_low[0];
+        if(idex.mem_op == MEM_MAC && idex.mem_size == SIZE_LONG) address_error |= |ea2_low;
+    end
+end
+
+//The MAC/RMW second access presents its address from the AGU only while it is being DISPATCHED
+//(second_access && !req_sent). Keying on !req_sent - not the whole MA residency - is what frees
+//the AGU on the completion cycle (req_sent is still 1 when the 2nd response lands), so the next
+//EX instruction gets the AGU that cycle instead of being forced to the second address.
+//Built from the preserved *_agu duplicates: the AGU is its only consumer.
+assign  ma_second_pending_agu = ma_second_access_agu && !data_req_sent_agu;
+//index-slice twin of the same gate, off the _idx duplicates (sole load: l_addr_idx cone)
+wire            ma_second_pending_idx = ma_second_access_idx && !data_req_sent_idx;
+
+//SHALLOW "data access presented this cycle" (was the o_D_REQ_RAW sideband). Drives the L bus
+//req_fetch: a fetch is presented only when this is 0 (DATA priority). The AGU time-share select
+//rides l_is_data_agu below (same expression off the preserved low-fanout duplicates).
+//idex.is_data = (valid && mem_op!=NONE) is PRE-DECODED in ID (a flop), so the AGU base-select sees
+//flop + one OR, NOT the mem_op decode - keeps the mem_op->l_is_data->agu_x cone off the 5 ns cen_n
+//bram_addr path. ma_second_access is live MA-seq state (MAC/RMW 2nd access) and cannot pre-register.
+wire            l_is_data     = idex.is_data || ma_second_access;
+wire            l_is_data_agu = idex_is_data_agu || ma_second_access_agu; //AGU-only copy (i_USE_BASE/i_EN_MODE)
+//Early branch target on the AGU (see br_spec): the base leg carries the target base
+//(0 / Rn with lanes / PR / SPC, loaded by ID like a data EA) and the addend gate adds
+//the immediate for the PC-relative and BRAF/BSRF forms. AGU-cluster copy of br_spec.
+wire            br_spec_agu   = (br_mode_agu == 2'd1 ||
+                                 (br_mode_agu == 2'd2 &&  r_t_agu) ||
+                                 (br_mode_agu == 2'd3 && !r_t_agu)) && (!idex_br_dslot_agu || ifid_valid_agu);
+wire            use_base_agu  = l_is_data_agu || br_spec_agu;          //i_USE_BASE: data EA / 2nd access / early target
+
+//Shared time-shared AGU (agu.sv) - the SINGLE address source for the L bus. On a data cycle
+//(l_is_data=1) i_USE_BASE=1 selects agu_base_q (EA base, or the held EA2/write addr while a 2nd
+//access dispatches) and en_mode=FORCE/NULL adds the offset. On a fetch cycle (l_is_data=0)
+//i_USE_BASE=0 selects i_FETCH_PC=fetch_pc with en_mode=NULL, so o_ADDR = fetch_pc: the cache reads
+//the fetch address off the SAME adder, no separate I address.
+//NOTE (1a): folding the fetch PC INTO agu_base_q (to delete this per-bit fetch mux and pack each AGU
+//bit into 1 ALM) was attempted and REVERTED - the shared base register clobbers the held second-access
+//address on MAC/RMW/TAS.B cycles that branch1 does not preload (BYTE_TST is excluded). Kept the mux.
+//effective_addr = ea_addr_sum is only consumed by the data path when idex has a mem op, so the
+//fetch_pc value leaking onto it on a fetch cycle is masked (address_error etc. gate on mem_op).
+agu u_agu_d (
+    .i_AGU_A    (ea_addr_base                  ),  //pre-selected base: EA base / EA2 (agu_base_q)
+    .i_AGU_B    (ea_addr_addend                ),
+    .i_FETCH_PC (fetch_pc                      ),  //IF sequential PC (data/fetch time-share mux)
+    .i_USE_BASE (use_base_agu                  ),  //1: EX/2nd base (MA) or early branch target; 0: fetch PC (IF)
+    .i_EN_MODE  (((l_is_data_agu && !ma_second_pending_agu) || br_spec_agu) ? idex.agu_en_mode : 2'd0),  //ID-decoded gate; NULL on 2nd/fetch
+    .i_R_T      (1'b0                          ),
+    .i_PC_INC   (fpc_lag_agu                   ),  //fetch PC lags the target by 2 (gated by !USE_BASE inside)
+    .o_ADDR     (ea_addr_sum                   )
+);
+
+//CACHE-INDEX SLICE TWIN: a 12-bit copy of the whole u_agu_d cone (operand muxes +
+//adder), re-rooted on the private (* preserve *) _idx select/state duplicates. Sum
+//bits [11:0] depend only on operand bits [11:0], so l_addr_idx == ea_addr_sum[11:0]
+//every cycle (sim-asserted below). Its ONLY consumer is L_BUS.req_addr_idx -> the
+//cache RAM read index + WT-bypass compares, so the fitter can drop the whole slice
+//at the RAM block instead of routing the shared adder across the die (Wall A/B).
+//en mirror: u_agu_d runs i_R_T=0, so agu.sv's en = mode[0] exactly.
+logic   [11:0]  ea_base_idx, ea_addend_idx;
+always_comb begin
+    case(ma_second_pending_idx ? FWD_NONE : (fwd_wbsel_a_idx ? FWD_WB : fwd_lane_a_idx))
+        FWD_EXMA_G0: ea_base_idx = exma.gpr0_data[11:0];
+        FWD_EXMA_G1: ea_base_idx = exma.gpr1_data[11:0];
+        FWD_WB:      ea_base_idx = agu_wb_a_idx;
+        default:     ea_base_idx = agu_base_q[11:0];
+    endcase
+    case(fwd_wbsel_b_idx ? FWD_WB : fwd_lane_b_idx)
+        FWD_EXMA_G0: ea_addend_idx = exma.gpr0_data[11:0];
+        FWD_EXMA_G1: ea_addend_idx = exma.gpr1_data[11:0];
+        FWD_WB:      ea_addend_idx = agu_wb_b_idx;
+        default:     ea_addend_idx = idex.src_b_value[11:0];
+    endcase
+end
+wire            l_is_data_idx = idex_is_data_idx || ma_second_access_idx;
+wire            br_spec_idx   = (br_mode_idx == 2'd1 ||
+                                 (br_mode_idx == 2'd2 &&  r_t_idx) ||
+                                 (br_mode_idx == 2'd3 && !r_t_idx)) && (!idex_br_dslot_idx || ifid_valid_idx);
+wire            use_base_idx  = l_is_data_idx || br_spec_idx;
+wire            agu_en_idx    = ((l_is_data_idx && !ma_second_pending_idx) || br_spec_idx) && idex.agu_en_mode[0];
+wire    [11:0]  agu_x_idx     = use_base_idx ? ea_base_idx : fetch_pc[11:0];
+wire    [11:0]  l_addr_idx    = agu_x_idx + (agu_en_idx ? ea_addend_idx :
+                                             {10'd0, fpc_lag_idx && !use_base_idx, 1'b0}); //lagging fetch PC +2
+
+`ifdef HS3_TEST
+// synthesis translate_off
+//Index-slice equivalence: the twin must equal the shared AGU's low bits every cycle -
+//proves the _idx duplicate set and the 12-bit slice against the original cone.
+always_comb begin
+    if(l_addr_idx !== ea_addr_sum[11:0])
+        $fatal(1, "cache-index slice twin mismatch: idx=%03x agu=%03x",
+               l_addr_idx, ea_addr_sum[11:0]);
+    //Early-target invariants: the duplicates equal the originals; a tagged fire presents
+    //exactly the EX branch target; a tagged redirect finds fetch_pc == that target.
+    if(br_spec_agu !== br_spec || br_spec_idx !== br_spec)
+        $fatal(1, "br_spec duplicate mismatch: %b %b %b", br_spec, br_spec_agu, br_spec_idx);
+    if(br_spec !== ((idex.br_mode == 2'd1 || (idex.br_mode == 2'd2 && r_t) || (idex.br_mode == 2'd3 && !r_t)) &&
+                    !tgt_fired_q && agu_base_own && (!idex.branch_delayed || (ifid.valid && !ifid.pred))))
+        $fatal(1, "br_spec != reference (mode_q=%0d mode=%0d own=%b fired=%b)", br_mode_q, idex.br_mode, agu_base_own, tgt_fired_q);
+    if(tgt_fire && (ea_addr_sum !== branch_target))
+        $fatal(1, "early target fire address %08x != branch_target %08x (op %0d)",
+               ea_addr_sum, branch_target, idex.branch_op);
+    if(branch_redirect && tgt_pend && (fetch_pc !== branch_target))
+        $fatal(1, "tagged redirect: fetch_pc %08x != branch_target %08x", fetch_pc, branch_target);
+end
+// synthesis translate_on
+`endif
+
+always_comb begin
+    //Convert the register value into normalized 32-bit memory lanes.
+    aligned_store_data = ex_store;
+    store_strobe       = 4'b0000;
+    store_lane         = ea_addr_sum[1:0];
+    case(idex.mem_size)
+        SIZE_BYTE: begin
+            if(BIG_ENDIAN) begin
+                aligned_store_data = {4{ex_store[7:0]}};
+                store_strobe       = 4'b1000 >> store_lane;
+            end
+            else begin
+                aligned_store_data = {4{ex_store[7:0]}};
+                store_strobe       = 4'b0001 << store_lane;
+            end
+        end
+        SIZE_WORD: begin
+            aligned_store_data = {2{ex_store[15:0]}};
+            if(BIG_ENDIAN) store_strobe = store_lane[1] ? 4'b0011 : 4'b1100;
+            else           store_strobe = store_lane[1] ? 4'b1100 : 4'b0011;
+        end
+        default: begin
+            aligned_store_data = ex_store;
+            store_strobe       = 4'b1111;
+        end
+    endcase
+end
+
+//Kill-product duplicate for the EX request cluster (see wb_kill_issue).
+(* keep *) wire wb_kill_ex = wb_valid && mawb.fault;
+always_comb begin
+    //EX assembles the primary (first) data request. u_ma_seq phase-selects it
+    //against its own second access onto the single D bus.
+    early_ex_fault = idex.fetch_fault || idex.illegal ||
+                     (idex.privileged && !ex_md_view) || address_error;
+    //Request-valid base: everything except the exma_allow qualifier, which carries the
+    //cache late bits and is ANDed in per rail (see the 4-rail block below u_ma_seq).
+    //!i_REDIRECT_VALID: a D request granted AT a kill edge runs wrong-path and its
+    //response is orphaned (the fetch drop_d leak's D-side twin). !(data_response &&
+    //d_rsp_fault): the elder MA op's SAME-EDGE fault response must block this fire -
+    //wb_kill_ex sees the fault one cycle too late; the unfired op stalls in MA until
+    //the fault redirect kills it. Both found by the exception/interrupt sweeps.
+    early_d_req_base = idex.valid &&
+                        !fault_hold && !wb_kill_ex &&
+                        !early_ex_fault && idex.mem_op != MEM_NONE &&
+                        !i_REDIRECT_VALID &&
+                        !(data_response && d_rsp_fault);
+    ex_req       = '0;
+    ex_req.valid = early_d_req_valid;
+    ex_req.write = idex.mem_op == MEM_STORE;
+    ex_req.size  = idex.mem_size;
+    ex_req.addr  = effective_addr;
+    ex_req.wdata = aligned_store_data;
+    ex_req.wstrb = idex.mem_op == MEM_STORE ? store_strobe : 4'b0000;
+    ex_req.lock  = idex.mem_op == MEM_RMW && idex.byte_op != BYTE_TST;
+    ex_req.pref  = idex.mem_op == MEM_PREF;
+    ex_req.cbop  = idex.mem_op == MEM_PREF ? idex.inst[5:4] : 2'd0;                //SH-4 port
+    ex_req.movca = idex.mem_op == MEM_STORE && idex.inst[15:12] == 4'h0 && idex.inst[7:0] == 8'hC3;
+end
+
+always_comb begin
+    //PC-relative targets (BT/BF/BRA/BSR) are precomputed in ID as idex.immediate = pc+4+disp,
+    //so EX needs NO branch adder for them. BRAF/BSRF carry pc+4 in immediate and add Rn here
+    //(one 2-input add). Register/return targets (JMP/JSR/RTS/RTE) are plain register reads.
+    branch_taken   = 1'b0;
+    branch_delayed = idex.branch_delayed;
+    branch_target  = idex.immediate;            //PC-relative full target, precomputed in ID
+    case(idex.branch_op)
+        BR_BT:   branch_taken = ex_t;
+        BR_BF:   branch_taken = !ex_t;
+        BR_BRA:  branch_taken = 1'b1;
+        BR_BSR:  branch_taken = 1'b1;
+        BR_BRAF: begin branch_taken = 1'b1; branch_target = idex.immediate + ex_a; end  //pc+4 + Rn
+        BR_BSRF: begin branch_taken = 1'b1; branch_target = idex.immediate + ex_a; end  //pc+4 + Rn
+        BR_JMP:  begin branch_taken = 1'b1; branch_target = ex_a; end
+        BR_JSR:  begin branch_taken = 1'b1; branch_target = ex_a; end
+        BR_RTS:  begin branch_taken = 1'b1; branch_target = idex_pr; end
+        BR_RTE:  begin branch_taken = 1'b1; branch_target = i_SPC; end
+        default: begin branch_taken = 1'b0; branch_target = idex.pc + 32'd4; end
+    endcase
+end
+
+assign branch_event    = ex_advance && idex.branch_op != BR_NONE;
+assign branch_redirect = branch_event && branch_taken;
+
+//Prediction check (see the note at bq_first's declaration). redir_eff is what the fetch side follows.
+wire            ex_nd_br   = (idex.branch_op == BR_BT || idex.branch_op == BR_BF) && !idex.branch_delayed;
+wire            pred_ok_nd = idex.valid && idex_pred && idex_pred_m && branch_taken;
+//BRAF/BSRF's target is an add of a forwarded register: checking a prediction against it was the CPU clock's longest
+//path, so those two never count as predicted (a predicted one redirects as a wrong target does). For the others the
+//predicted target is compared with every word the operand's forward could pick (all registers) beside that pick, and
+//the pick selects one bit: the compare is not behind ex_a's mux.
+wire            ex_braf    = idex.branch_op == BR_BRAF || idex.branch_op == BR_BSRF;
+wire            pq_x0  = ifid_ptgt == exma.gpr0_data[31:1];
+wire            pq_x1  = ifid_ptgt == exma.gpr1_data[31:1];
+wire            pq_m0  = ifid_ptgt == mawb.gpr0_data[31:1];
+wire            pq_m1  = ifid_ptgt == mawb.gpr1_data[31:1];
+wire            pq_sh  = ifid_ptgt == fwd_shadow_a[31:1];
+wire            pq_src = ifid_ptgt == idex.src_a_value[31:1];
+wire            pq_pr  = ifid_ptgt == idex_pr[31:1];
+wire            pq_spc = ifid_ptgt == i_SPC[31:1];
+wire            pq_imm = ifid_ptgt == idex.immediate[31:1];
+logic           pq_a, pred_eq;
+always_comb begin
+    case(fwd_wbsel_a ? FWD_WB : fwd_lane_a)     //ex_a's own pick
+        FWD_EXMA_G0: pq_a = pq_x0;
+        FWD_EXMA_G1: pq_a = pq_x1;
+        FWD_WB:      pq_a = fwd_dep_a ? pq_sh : (fwd_lane_a == FWD_EXMA_G1 ? pq_m1 : pq_m0);
+        default:     pq_a = pq_src;
+    endcase
+    case(idex.branch_op)
+        BR_JMP, BR_JSR: pred_eq = pq_a;
+        BR_RTS:         pred_eq = pq_pr;
+        BR_RTE:         pred_eq = pq_spc;
+        default:        pred_eq = pq_imm;
+    endcase
+end
+wire            pred_ok_d  = idex.branch_delayed && idex.branch_op != BR_NONE && branch_taken && !ex_braf &&
+                             ifid.valid && ifid.pred && pred_eq;
+wire            ex_repair  = idex.valid && idex_pred && !(ex_nd_br && branch_taken);
+wire            redir_eff  = (branch_redirect && !pred_ok_nd && !pred_ok_d) || (ex_advance && ex_repair);
+wire    [31:0]  redir_target = ex_repair ? idex.pc + 32'd2 : branch_target;
+wire    [31:0]  id_bt_tgt  = ifid.pc + 32'd4 + {{23{ifid.inst[7]}}, ifid.inst[7:0], 1'b0};
+
+/*
+    EARLY TARGET FETCH. A taken branch in EX presents its target on the L bus in
+    this very cycle (the AGU base/addend legs carry it, see u_agu_d), one cycle
+    before branch_redirect updates fetch_pc: the target reaches ID one slot after
+    the delay slot, which is the manual's 1-bubble BF/S / BRA cost (SW manual figs
+    10.42/10.44) and 2 bubbles for non-delayed BT/BF (fig 10.40). The request is
+    speculative w.r.t. ex_advance only: it fires whether or not the branch leaves EX
+    this cycle, and is tagged (tgt_pend) so the later redirect keeps it instead of
+    dropping it. br_spec is SHALLOW on purpose (registered mode + r_t + two flags):
+    the deep ex_advance / hazard cones never touch the AGU select or the L-bus valid.
+      !tgt_pend     : the target is already in flight - fetch sequentially from it
+      agu_base_own  : agu_base_q is this branch's own ID-loaded base (an older MAC /
+                      byte-RMW second-access hold-load clobbers it -> late path)
+      slot secured  : a delayed branch fires only once its slot sits in IF/ID - the
+                      fetch stream must not jump to the target before the slot
+    Stale T: r_t lags ex_t only inside a byte-RMW evaluate slot (TAS/TST in MA); a
+    tagged fetch that speculated across one is killed there (tgt_kill). The tagged
+    response is HELD in the cache until the redirect edge (tgt_open): before it, IF/ID
+    belongs to the slot / the fall-through, and inserting the target there would run
+    it as the slot (seen on RTE with an unfetched slot).
+*/
+wire            br_spec = (br_mode_q == 2'd1 ||
+                           (br_mode_q == 2'd2 &&  r_t) ||
+                           (br_mode_q == 2'd3 && !r_t)) && (!idex.branch_delayed || (ifid.valid && !ifid.pred));
+
+always_comb begin
+    //Build one registered EX result; fault handling below removes every side effect.
+    ex_result = '0;
+    ex_result.valid         = idex.valid;
+    ex_result.pc            = idex.pc;
+    ex_result.inst          = idex.inst;
+    ex_result.delay_slot    = idex.delay_slot;
+    ex_result.gpr0_we       = idex.gpr0_we;
+    ex_result.gpr0_dst      = idex.gpr0_dst;
+    ex_result.gpr0_data     = idex.mem_op == MEM_MAC ? address_update : ex_dyn ? shdyn_result : alu_result;
+    ex_result.gpr1_we       = idex.gpr1_we;
+    ex_result.gpr1_dst      = idex.gpr1_dst;
+    ex_result.gpr1_data     = idex.mem_op == MEM_MAC ? address_update_second : address_update;
+    ex_result.mem_op        = idex.mem_op;
+    ex_result.dbr           = idex.branch_delayed ||    //interrupt-defer marker (pair atomicity)
+                              idex.fpu_first;           //SH-4 port: also the first half of a pair FMOV
+    ex_result.fpu_first     = idex.fpu_first;
+    ex_result.fv_m          = idex.inst[3] ? idex.inst[9:8] : idex.inst[7:6];  //FIPR (..1101): FVm; FCMP (..010x): FRm's
+    ex_result.nd_taken      = idex.branch_op != BR_NONE && !idex.branch_delayed &&
+                              branch_taken;         //commit successor = redirect target
+    ex_result.pair_taken    = idex.pair_taken;      //taken-pair slot marker (see arch_next_pc)
+    ex_result.mem_size      = idex.mem_size;
+    ex_result.load_signed   = idex.load_signed;
+    ex_result.byte_op       = idex.byte_op;
+    ex_result.mem_addr      = effective_addr;
+    ex_result.mem_addr_second = effective_addr_second;
+    ex_result.store_wdata   = aligned_store_data;
+    ex_result.store_wstrb   = store_strobe;
+    ex_result.mac_cmd       = idex.mac_cmd;
+    ex_result.mac_a         = ex_a; //multiplicand for MUL; load data for LDS to MACH/MACL
+    ex_result.mac_b         = idex.addr_op == ADDR_GBR_INDEX ? ex_store : ex_b; //RMW immediate
+    ex_result.mac_saturate  = ex_s;
+    ex_result.pr_we         = idex.pr_we || idex.pr_link;
+    ex_result.pr_data       = idex.pr_link ? idex.pc + 32'd4 : alu_result;
+    ex_result.ctrl_dst      = idex.ctrl_dst;
+    ex_result.ctrl_data     = alu_result;
+    ex_result.t_we          = alu_t_we;
+    ex_result.t_data        = t_ex;
+    ex_result.s_we          = idex.s_write_decode;
+    ex_result.s_data        = idex.s_decode_value;
+    ex_result.mq_we         = div_mq_we;
+    ex_result.mq_data       = div_mq_data;
+    ex_result.fpu_op        = idex.fpu_op;     //SH-4 port; data rides gpr0_data (alu_result / load)
+    ex_result.fpu_dst       = idex.fpu_dst;
+    ex_result.event_trapa   = idex.event_trapa;
+    ex_result.trapa_imm     = idex.trapa_imm;
+    ex_result.event_rte     = idex.event_rte;
+    ex_result.event_sleep   = idex.event_sleep;
+    ex_result.event_ldtlb   = idex.event_ldtlb;
+    // Address-error events need read/write and faulting address metadata.
+    ex_result.fault_write   = idex.mem_op == MEM_STORE;
+    ex_result.fault_addr    = idex.mem_op == MEM_NONE ? idex.pc : effective_addr;
+
+    //Fault priority follows pipeline age: fetch, decode legality, privilege, address.
+    if(idex.fetch_fault) begin
+        ex_result.fault       = 1'b1;
+        ex_result.fault_cause = EXC_IFETCH;
+        ex_result.fault_write = 1'b0;
+        ex_result.fault_addr  = idex.pc;
+    end
+    else if(idex.illegal) begin
+        ex_result.fault       = 1'b1;
+        ex_result.fault_cause = EXC_ILLEGAL;
+        ex_result.fault_write = 1'b0;
+        ex_result.fault_addr  = idex.pc;
+    end
+    else if(idex.privileged && !ex_md_view) begin
+        ex_result.fault       = 1'b1;
+        ex_result.fault_cause = EXC_PRIVILEGE;
+        ex_result.fault_write = 1'b0;
+        ex_result.fault_addr  = idex.pc;
+    end
+    else if(address_error) begin
+        ex_result.fault       = 1'b1;
+        ex_result.fault_cause = EXC_ADDRESS;
+    end
+
+    //A faulting instruction may report metadata but cannot change architectural state.
+    if(ex_result.fault) begin
+        ex_result.gpr0_we    = 1'b0;
+        ex_result.gpr1_we    = 1'b0;
+        ex_result.mem_op     = MEM_NONE;
+        ex_result.mac_cmd    = MAC_NONE;
+        ex_result.pr_we      = 1'b0;
+        ex_result.ctrl_dst   = CTRL_NONE;
+        ex_result.t_we       = 1'b0;
+        ex_result.s_we       = 1'b0;
+        ex_result.mq_we      = 2'b00;
+        ex_result.fpu_op     = FOP_NONE;
+    end
+end
+
+
+
+///////////////////////////////////////////////////////////
+//////  Memory Access
+////
+
+/*
+    EX issues the primary ordered request before EX/MA captures context.
+    MA waits for the matching completion response.
+    The response contains the aligned 32-bit word surrounding the byte address.
+    Byte/word selection and sign extension follow manual section 2.2,
+    p.25. Stores also wait for acknowledgement before retirement.
+*/
+
+logic   [31:0]  load_value;
+logic   [7:0]   selected_byte; //addressed byte from the returned longword
+logic   [31:0]  memory_read_addr;
+logic   [7:0]   sel_byte_hit, sel_byte_miss;  //per-source addressed byte
+logic   [15:0]  sel_word_hit, sel_word_miss;  //per-source addressed halfword
+logic   [31:0]  load_hit,     load_miss;      //per-source aligned/extended load word
+
+//DUAL ALIGNER: lane-select + sign-extend computed ONCE PER SOURCE (the CEN_n-late cache
+//hit word and the CEN_p-early registered miss word), and the hit select re-applied at the
+//END. Every aligner select (address low bits, size, sign) is an early registered field,
+//so the late word crosses the same two mux levels the early word does - in parallel -
+//instead of stacking the cache 2:1 UNDER the aligner. Boolean-identical: the aligner is
+//pure per-bit muxing, so align(hit ? A : B) == hit ? align(A) : align(B).
+function automatic logic [7:0] pick_byte(input logic [31:0] w, input logic [1:0] a);
+    case(a)
+        2'd0: pick_byte = BIG_ENDIAN ? w[31:24] : w[7:0];
+        2'd1: pick_byte = BIG_ENDIAN ? w[23:16] : w[15:8];
+        2'd2: pick_byte = BIG_ENDIAN ? w[15:8]  : w[23:16];
+        default: pick_byte = BIG_ENDIAN ? w[7:0] : w[31:24];
+    endcase
+endfunction
+
+function automatic logic [15:0] pick_word(input logic [31:0] w, input logic a1);
+    pick_word = (BIG_ENDIAN ^ a1) ? w[31:16] : w[15:0];
+endfunction
+
+function automatic logic [31:0] ld_extend(
+    input logic [31:0] w,       //full source word
+    input logic [7:0]  b,       //its addressed byte
+    input logic [15:0] h,       //its addressed halfword
+    input mem_size_t   sz,
+    input logic        sgn
+);
+    //SH register loads sign-extend byte and word operands; see p.25.
+    case(sz)
+        SIZE_BYTE: ld_extend = sgn ? {{24{b[7]}},  b} : {24'd0, b};
+        SIZE_WORD: ld_extend = sgn ? {{16{h[15]}}, h} : {16'd0, h};
+        default:   ld_extend = w;
+    endcase
+endfunction
+
+always_comb begin
+    memory_read_addr = exma.mem_op == MEM_MAC && ma_second_access ?
+                       exma.mem_addr_second : exma.mem_addr;
+    //Address bits select lanes differently for big-endian and little-endian memory.
+    sel_byte_hit  = pick_byte(L_BUS.rsp_rdata_hit,  memory_read_addr[1:0]);
+    sel_byte_miss = pick_byte(L_BUS.rsp_rdata_miss, memory_read_addr[1:0]);
+    sel_word_hit  = pick_word(L_BUS.rsp_rdata_hit,  memory_read_addr[1]);
+    sel_word_miss = pick_word(L_BUS.rsp_rdata_miss, memory_read_addr[1]);
+    load_hit  = ld_extend(L_BUS.rsp_rdata_hit,  sel_byte_hit,  sel_word_hit,
+                          exma.mem_size, exma.load_signed);
+    load_miss = ld_extend(L_BUS.rsp_rdata_miss, sel_byte_miss, sel_word_miss,
+                          exma.mem_size, exma.load_signed);
+    load_value    = L_BUS.rsp_hit_d ? load_hit     : load_miss;
+    selected_byte = L_BUS.rsp_hit_d ? sel_byte_hit : sel_byte_miss;
+end
+
+//MAC-leg twin of load_value, word/long ONLY: MAC.W/MAC.L never issue byte reads, so the
+//shared aligner's byte-extend stage is unreachable on this leg (= load_value whenever
+//exma.mem_op==MEM_MAC, the only condition both consumers test). keep hands the fitter a
+//copy it can place at the DSP columns (fit8: byp_q/bram_addr -> dsp_b, 13/20 top paths).
+wire    [15:0]  mac_word_sel = L_BUS.rsp_hit_d ? sel_word_hit : sel_word_miss;
+(* keep *) wire [31:0] mac_load_value =
+    exma.mem_size == SIZE_WORD ? 
+                         (exma.load_signed ? 
+                             {{16{mac_word_sel[15]}}, mac_word_sel} : 
+                              {16'd0, mac_word_sel}) : 
+                         (L_BUS.rsp_hit_d ? L_BUS.rsp_rdata_hit : L_BUS.rsp_rdata_miss);
+
+//MA sequencer: owns the second-access phase and builds the one D request. The
+//first access of every memory op is the EX primary (ex_req); the sequencer issues
+//the MAC second read or the RMW write. EX and second access are mutually
+//exclusive, so the request is a parallel phase-select, not a priority overlay.
+//Kill-product duplicate for the MA cluster (see wb_kill_issue).
+(* keep *) wire wb_kill_ma = wb_valid && mawb.fault;
+assign  ma_flush         = i_REDIRECT_VALID || wb_kill_ma;
+assign  ma_active        = exma.valid && !exma.fault && !fault_hold && !wb_kill_ma;
+assign  ma_capture_value = exma.mem_op == MEM_MAC ? mac_load_value : {24'd0, selected_byte};
+
+ma_seq #(.BIG_ENDIAN(BIG_ENDIAN)) u_ma_seq (
+    .i_CLK          (i_CLK                ),
+    .i_RST_n        (i_RST_n              ),
+    .i_CEN          (cen                  ),
+    .i_ADVANCE      (exma_allow           ),
+    .i_FLUSH        (ma_flush             ),
+    .i_EX_REQ       (ex_req               ),
+    .i_EX_VALID     (early_d_req_valid    ),
+    .o_EX_ACCEPT    (ex_data_req_accept   ),
+    .i_MA_ACTIVE    (ma_active            ),
+    .i_MA_OP        (exma.mem_op          ),
+    .i_MA_BYTE_OP   (exma.byte_op         ),
+    .i_MA_SIZE      (exma.mem_size        ),
+    .i_MA_ADDR      (exma.mem_addr        ),
+    .i_MA_ADDR2     (exma.mem_addr_second ),
+    .i_MA_IMM       (exma.mac_b[7:0]      ),
+    .i_MA_CAPTURE   (ma_capture_value     ),
+    .i_REQ_READY    (L_BUS.req_ready && !i_DBG_HOLD_D),  //D ready whenever a D request is up (l_is_data)
+    .i_RSP_VALID    (d_rsp_valid          ),
+    .i_RSP_FAULT    (d_rsp_fault          ),
+    .o_REQ          (early_bus_d_req      ),
+    .o_SECOND       (ma_second_access     ),
+    .o_SECOND_AGU   (ma_second_access_agu ),
+    .o_SECOND_IDX   (ma_second_access_idx ),
+    .o_REQ_SENT     (data_req_sent        ),
+    .o_REQ_SENT_AGU (data_req_sent_agu    ),
+    .o_REQ_SENT_IDX (data_req_sent_idx    ),
+    .o_FIRST_VALUE  (ma_first_value       )
+);
+
+///////////////////////////////////////////////////////////
+//////  Handshake Tail (scalar; the dual-CEN 4-rail machinery is deleted)
+////
+
+//AGU base-shadow hold-load, early factors (see the agu_base_q capture): a held MA
+//MAC / byte-RMW (not TAS) packet reloads the base with its 2nd-access address.
+wire            agu_hold_base = exma.valid && !exma.fault &&
+                                (exma.mem_op == MEM_MAC ||
+                                 (exma.mem_op == MEM_RMW && exma.byte_op != BYTE_TST));
+wire            agu_hold_mac  = exma.mem_op == MEM_MAC;   //2nd-addr source select (early)
+
+//WB-recognized fault this edge - kills younger packets (see the fault block).
+//keep: identical product to wb_fault_pending/wb_kill_* - blocks the merge so the fetch
+//cluster owns a local copy (fit4: one merged node, 1060 loads, whole-pipe centroid).
+(* keep *) wire wb_fault_kill = wb_valid && mawb.fault;
+
+//IF/ID + fetch-slot capture compositions. Each is the register's whole CE (or data
+//select) with every term folded in - external redirect, WB fault kill, branch clear,
+//drop/pending flags - priorities preserved exactly from the pre-rail procedural code:
+//redirect > WB fault kill > branch clear > response insert > issue clear (ifid);
+//fault > accept > branch redirect (fetch_drop, last-write-wins order).
+//Insert leg gated on !pair_ready: the held sibling is OLDER than any waiting response,
+//so it must reach IF/ID first (the response holds loss-free in the cache meanwhile).
+//The drop/redirect consume legs stay pair-blind.
+//A tagged target response is held until its branch redirects (tgt_open, or the redirect
+//edge itself); after that it inserts under the normal IF/ID-free rule.
+assign  i_rsp_ready = fetch_pending &&
+                      (fetch_drop || ((!ifid.valid || id_consume) && !pair_ready && !(tgt_pend && !tgt_open)) ||
+                       i_REDIRECT_VALID || (redir_eff && !(split_keep && tgt_pend)));
+assign  if_accept   = i_rsp_valid && i_rsp_ready;
+
+//Prediction, fetch side. bp_byp: the outstanding response delivers F first, so a fetch fired as it is accepted goes
+//to the target (registers only: such a fetch fires only with the accept). An early target of the branch in EX
+//(br_spec) comes first and, the instructions behind that branch being most likely the wrong path, nothing is
+//predicted while it is up.
+wire            bp_byp    = fetch_pending && !fetch_drop && bq_first;
+wire            bp_sel    = arm_v || bp_byp;
+wire    [31:0]  bp_tgt    = {arm_v ? arm_tgt : bq_tgt, 1'b0};
+wire    [31:0]  bp_key    = bp_sel ? bp_tgt : fetch_pc_eff;         //the address a fetch fired now has (br_spec aside)
+wire            bt_hit    = BPRED && bt_meta_q[10] && (bt_meta_q[7:0] == bp_key[17:10]);
+
+//A usable pair rides the live fetch response: the same-edge request fire MUST be
+//suppressed - fetch_pc is the sibling's own PC, which the pair slot satisfies.
+//Kill-gated only (NOT insert-gated: an unconsumed paired response keeps suppressing);
+//under a redirect the fire is the TARGET fetch and proceeds (drop_d marks wrong-path).
+wire            rsp_pair_ok = i_rsp_valid && L_IBUS.rsp_pair && !i_rsp_fault &&
+                              fetch_pending && !fetch_drop &&
+                              !i_REDIRECT_VALID && !(redir_eff && !tgt_pend) && !wb_fault_kill;
+
+//Pipelined fetch "want to issue". A wrong-path fetch is marked via fetch_drop and its
+//line fill aborted (o_I_SQUASH).
+assign  early_i_req_raw_valid = (!fetch_pending || if_accept) && (!rsp_pair_ok || (bp_byp && !br_spec)) &&
+                                !i_REDIRECT_VALID && !fault_hold && !wb_fault_kill;
+//SH-4 port: on its own bus a fetch fires whatever the data side does, except an early branch target, which needs the
+//AGU a data access has (with HS3's one bus, lbus_merge's ready carries HS3's !l_is_data).
+wire            i_req_agu   = br_spec && l_is_data;
+assign  i_req_fire  = early_i_req_raw_valid && !i_req_agu && L_IBUS.req_ready;
+
+wire            ifid_clr  = redir_eff;
+//A tagged (early-target) response is INSERTED at its branch's redirect edge instead of
+//being cleared with the wrong path: the clear applies only to untagged fetches.
+wire            ifid_clr_u = ifid_clr && !tgt_pend;   //clear that also blocks the insert
+wire            ifid_ld   = !i_REDIRECT_VALID && !wb_fault_kill && !ifid_clr_u &&
+                            if_accept && !fetch_drop;               //response insert into IF/ID
+//(its data-cluster CE copy, ifid_ld_dat, and the hz_*_id flops' ifid_ld_hz: late selects, see the advance rails)
+
+//Pair slot events. Capture = the response inserts into IF/ID this edge AND pairs
+//(ifid_ld already folds every kill term); at that edge fetch_pc == the sibling's PC
+//(it only advances on fire/capture, and any redirect in between killed the capture).
+//Serve = IF/ID can take the held sibling (kill terms mirror ifid_ld; exclusive with
+//ifid_ld by the i_rsp_ready gate above).
+//F delivered first (a delayed branch or a faulted fetch is never F: a fetch already fired to the target is then
+//dropped, bp_bogus, and the stream goes on as it was).
+wire            bp_p1_bad = pd_fetch.is_dbr || i_rsp_fault;
+wire            bp_p1_ok  = bq_first && !br_spec && !bp_p1_bad;
+wire            bp_bogus  = i_req_fire && !br_spec && !arm_v && bp_byp && bp_p1_bad;
+wire            bp_fire   = i_req_fire && !br_spec && bp_sel && !bp_bogus;
+wire            pair_capture = ifid_ld && L_IBUS.rsp_pair && !bp_p1_ok;
+wire            bp_p2_ok  = bq_second && !br_spec && pair_capture && !pd_fetch_sib.is_dbr;   //F is the sibling
+wire            pair_serve   = pair_ready && !i_REDIRECT_VALID && !wb_fault_kill && !ifid_clr &&
+                               (!ifid.valid || id_consume);
+wire            ifid_zero = i_REDIRECT_VALID || wb_fault_kill ||
+                            (ifid_clr && !split_keep && !(tgt_pend && if_accept)) ||
+                            (id_consume && !ifid_ld && !pair_serve);  //every '0 load of the IF/ID packet
+//fetch_pc: an UNTAGGED redirect loads the target (late path); a tagged redirect leaves it
+//alone (fetch_pc already lags behind the fetched target). An early-target fire loads the
+//target too and sets fpc_lag; a sequential fire / pair capture advances past the lag.
+wire            tgt_fire  = i_req_fire && br_spec;   //this edge's request is the EX branch's target
+wire            fpc_ce    = i_REDIRECT_VALID || (redir_eff && !tgt_pend) || (i_req_fire && !bp_bogus) ||
+                            pair_capture;             //capture advances fetch_pc PAST the sibling
+wire            fpc_selbr = !tgt_pend && (redir_eff || tgt_fire); //fetch_pc source: branch target (over pc+2)
+//An early target fired for the branch in EX while a predicted target was still to be asked for: the prediction
+//is dropped whole (flags and all), so the stream behind F is the sequential one again.
+wire            bp_cancel = tgt_fire && arm_v;
+wire            fp_ce     = i_req_fire || if_accept;                //fetch_pending capture
+//Stale-T guard: a byte-RMW evaluate slot (TAS/TST in MA) is the one window where the
+//running r_t the early fire used can differ from ex_t; a tagged fetch of a T-conditional
+//branch STILL IN EX (idex.br_mode[1]) that crossed it is dropped and the branch takes the
+//late path. Cheap over-approximation: any 2nd access. Never after the redirect - fetch_pc
+//already lags past the target then, so the pending fetch is the only copy of it.
+wire            tgt_kill  = ma_second_access && tgt_pend && idex.br_mode[1] &&
+                            fetch_pending && !if_accept;
+wire            drop_ce   = i_REDIRECT_VALID || wb_fault_kill || redir_eff || if_accept || tgt_kill;
+
+//accept arm: a request FIRED at a branch-redirect edge still carries the old fetch_pc
+//(the target loads at this edge) - mark it dropped, else its response inserts as if it
+//were the branch target and a wrong-path instruction RETIRES (found by the cacheable
+//squash sweep: the +3-ahead slot leaked on every full-speed taken branch). A request
+//fired WITH the target (tgt_fire) and a pending tagged target are kept.
+wire    drop_d    = i_REDIRECT_VALID ? (if_accept ? 1'b0 : fetch_pending) :
+                    wb_fault_kill    ? fetch_pending :
+                    tgt_kill         ? 1'b1 :
+                    if_accept        ? ((redir_eff && !tgt_pend && i_req_fire && !br_spec) || bp_bogus) :
+                                       (!tgt_pend && (fetch_pending ||
+                                                      (i_req_fire && !br_spec)));   //fetch_drop next value
+wire    agu_hold_sel = agu_hold_base && !ma_complete; //agu_base_q source: MA 2nd-access addr
+wire    agu_ce    = agu_hold_sel || idex_allow;       //agu_base_q capture (hold-load | advance)
+
+//GPR NEXT-cycle read addresses (declared at the GPR file section). Bank select: the one
+//writer that can change the active bank without a pipeline redirect is a retiring
+//LDC ...,SR (RTE and exception entry both redirect, flushing IF/ID); its new bank bits
+//must address the read captured at its own commit edge, one cycle before i_SR shows them.
+wire            sr_wr_wb  = wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                            mawb.ctrl_dst == CTRL_SR;
+
+//An RTE restores SR from SSR with NO external redirect (its PC redirect is
+//internal, and the serialized target WAITS live in IF/ID), so the mirror must
+//snoop the restore like the LDC arm - found by the RB-flip SR-race sweep and the
+//random-interrupt oracle (an RTE back into the OTHER bank read the target's
+//operands from the handler bank). TWO phases are needed: the WB-cycle arm
+//(rte_wr_wb) gives the one-cycle LOOKAHEAD the read-address capture needs - the
+//serialized target can issue on the cycle right after the pulse, and its GPR
+//BRAM read is addressed AT the pulse edge; the pulse arm (o_RTE_VALID) then
+//holds the value through the cycle where ctrl_reg commits SR<=SSR. A general
+//exception cannot share the pulse (one commit point), and the RTE's own dbr
+//defer blocks an interrupt redirect there, so both arms always mean "the
+//restore commits". SSR is stable across both cycles (nothing else commits).
+wire            rte_wr_wb = wb_valid && !i_REDIRECT_VALID && !mawb.fault &&
+                            mawb.event_rte;
+//RTE-slot bank lookahead (sw manual 8.2.53 p.241: the slot uses the restored SR,
+//RB/MD included): the slot's GPR read is ADDRESSED while its RTE occupies
+//ID-issue/EX/MA, long before the WB arms. In-order issue means every read
+//addressed under these terms belongs to the slot - or to the serialized target,
+//for which the restored bank is equally the architectural one. A killed RTE
+//flushes IF/ID and r_bank1 re-converges off the live SR before any refetch.
+//The ID arm keys on the SHALLOW decode field, not id_issue (the deep hazard cone
+//must stay off the GPR address path): while the RTE occupies IF/ID the only
+//meaningful read addressed is its pair-sibling slot's, at the issue edge.
+wire            rte_pre_wb = (ifid.valid  && id_decode.event_rte) ||
+                             (idex.valid && idex.event_rte)       ||
+                             (exma.valid && exma.event_rte);
+wire            bank1_nx  = (rte_pre_wb || rte_wr_wb || o_RTE_VALID)
+                                        ? (i_SSR[30] && i_SSR[29]) :
+                            sr_wr_wb    ? (mawb.ctrl_data[30] && mawb.ctrl_data[29]) :
+                                          gpr_active_bank1;
+
+//r_bank1 declared at the GPR section; SR resets to MD=1/RB=1 (ctrl_reg 32'h7000_00F0).
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) r_bank1 <= 1'b1;
+    else begin if(cen) begin
+        r_bank1 <= bank1_nx;
+    end end
+end
+
+//NEXT-ifid instruction/predecode: what IF/ID will hold during the read-data cycle.
+//Pair-serve leads: pair_inst/pair_pd are REGISTERS, so that arm is shallower than
+//the live response arm (exclusive with ifid_ld by construction). Feeds the hz_*
+//captures; the GPR read ADDRESSES use the per-arm late-select tail below instead.
+wire    [15:0]  nx_inst = pair_serve ? pair_inst :
+                          ifid_ld    ? i_rsp_inst : ifid.inst;
+pd_route_t      nx_pd;
+assign  nx_pd   = pair_serve ? pair_pd :
+                  ifid_ld    ? pd_fetch : ifid.pd;
+wire    [4:0]   nx_n_id    = active_gpr_id(nx_inst[11:8], bank1_nx);
+wire    [4:0]   nx_m_id    = active_gpr_id(nx_inst[7:4],  bank1_nx);
+wire    [4:0]   nx_bank_id = inactive_bank_id(nx_inst[6:4], bank1_nx);
+wire    [4:0]   nx_r0_id   = active_gpr_id(4'd0, bank1_nx);
+
+//GPR read-address TAIL LATE-SELECT (advance-loop/Wall A headline class, see
+//eval_ooc/timing_campaign_log.md): pair_serve/ifid_ld carry the whole advance loop
+//(idex_allow, fo 346) and the cache hit resolve (if_accept), yet used to cross the
+//id-map LUTs plus the rib/need_a muxes before the M10K address pin. Each arm's
+//addresses now come from its OWN inst/pd (pair/hold arms fully registered; rsp arm
+//is the live response = Wall A data leg, unavoidable), so the late selects cross
+//exactly ONE 3:1 mux level at the pin (2 sel + 3 data = 5 inputs/bit, one ALM).
+//readb = read port B (port 1) address; read0 = read port 0 (need_a folds port A).
+wire    [4:0]   nx_pair_readb = pair_pd.rib ? inactive_bank_id(pair_inst[6:4], bank1_nx) :
+                                              active_gpr_id(pair_inst[7:4], bank1_nx);
+wire    [4:0]   nx_pair_read0 = pair_pd.need_a ? active_gpr_id(pair_inst[11:8], bank1_nx) :
+                                                 nx_pair_readb;
+wire    [4:0]   nx_rsp_readb  = pd_fetch.rib ? inactive_bank_id(i_rsp_inst[6:4], bank1_nx) :
+                                               active_gpr_id(i_rsp_inst[7:4], bank1_nx);
+wire    [4:0]   nx_rsp_read0  = pd_fetch.need_a ? active_gpr_id(i_rsp_inst[11:8], bank1_nx) :
+                                                  nx_rsp_readb;
+wire    [4:0]   nx_hold_readb = ifid.pd.rib ? inactive_bank_id(ifid.inst[6:4], bank1_nx) :
+                                              active_gpr_id(ifid.inst[7:4], bank1_nx);
+wire    [4:0]   nx_hold_read0 = ifid.pd.need_a ? active_gpr_id(ifid.inst[11:8], bank1_nx) :
+                                                 nx_hold_readb;
+
+//Select twins for the GPR M10K cluster (merge-blocked, like idex_allow_opa/opb and
+//ifid_ld_dat): id_issue re-rooted on a private idex_allow copy; the ifid_ld twin
+//folds its own !drop/!redirect/!clr terms into i_rsp_ready, whose drop/redirect/
+//branch arms then drop out dead (!ifid_clr implies !branch_redirect). Sim-checked
+//against the shared-mux original below.
+(* keep *) wire idex_allow_gpr = !idex.valid || (ex_complete && exma_allow);
+(* keep *) wire id_issue_gpr   = ifid.valid && idex_allow_gpr && !id_hazard &&
+                                 !fault_hold && !wb_kill_issue &&
+                                 !(btbf_cancel_base && exma_allow);
+(* keep *) wire pair_serve_gpr = pair_ready && !i_REDIRECT_VALID && !wb_fault_kill &&
+                                 !ifid_clr && (!ifid.valid || (id_issue_gpr && !id_split_first));
+//SH-4 port: the twin had lost i_rsp_ready's redirect arm ("!ifid_clr implies !branch_redirect", but the term here is
+//!ifid_clr_u): a tagged early-target response inserts at its branch's redirect edge even with a wrong-path pair
+//sibling still held (pair_ready), and the twin said "hold", so the target instruction's registers were read at the
+//delay slot's addresses (Animal Basket, WaiWai Drive: MOV.L @R14,R2 after RTS / FMOV.S FR3,@(R0,R5) loaded from
+//R5). Now i_rsp_ready's own terms, with the tagged-response hold.
+(* keep *) wire ifid_ld_gpr    = !i_REDIRECT_VALID && !wb_fault_kill && !ifid_clr_u &&
+                                 !fetch_drop && i_rsp_valid && fetch_pending &&
+                                 (((!ifid.valid || (id_issue_gpr && !id_split_first)) && !pair_ready &&
+                                   !(tgt_pend && !tgt_open)) ||
+                                  (redir_eff && !(id_issue_gpr && id_split_first && tgt_pend)));
+
+assign  nx_read0 = pair_serve_gpr ? nx_pair_read0 :
+                   ifid_ld_gpr    ? nx_rsp_read0  : nx_hold_read0;
+assign  nx_read1 = pair_serve_gpr ? nx_pair_readb :
+                   ifid_ld_gpr    ? nx_rsp_readb  : nx_hold_readb;
+
+// synthesis translate_off
+//Late-select equivalence: the per-arm composition must equal the shared-mux original
+//(nx_pd/nx_*_id above) every cycle - proves the twins and the dead-arm reduction.
+//SH-4 port: sampled at the clock edge, and it reports instead of stopping. As an always_comb, Verilator evaluated it
+//between two updates of its inputs and it stopped HS3's own bench on equal values (test 104). At the edge it still
+//differs once in that bench (group 12b, random interrupts), where the bench's own end-state check passes: open
+//whether that read is ever used (docs/sh4.md). The trace bench checks the results instead.
+int nx_late_mismatch = 0;
+always @(posedge i_CLK) begin
+    logic [4:0] ref_readb, ref_read0;
+    ref_readb = nx_pd.rib ? nx_bank_id : nx_m_id;
+    ref_read0 = nx_pd.need_a ? nx_n_id : ref_readb;
+    if(i_RST_n && (nx_read0 !== ref_read0 || nx_read1 !== ref_readb)) begin
+        nx_late_mismatch <= nx_late_mismatch + 1;
+        $display("NOTE nx_read late-select mismatch at %0t: r0=%02x ref=%02x r1=%02x refb=%02x",
+                 $time, nx_read0, ref_read0, nx_read1, ref_readb);
+    end
+end
+// synthesis translate_on
+
+//NEXT-cycle hazard identities, captured with the read addresses: every input's next
+//value is what this cone computes (nx_inst/nx_pd = the coming IF/ID data, bank1_nx =
+//the coming r_bank1), so the registered ids equal the old live pd_qualify(ifid, r_bank1)
+//recompute EVERY cycle - the ifid.inst -> id -> dst-compare -> sel legs (fit9/10
+//ifid.inst -> idex.src class) now launch from these flops. Sim-asserted below.
+//Per-arm LATE SELECT (2026-12-05), as the GPR read addresses above: each arm's ids from its OWN inst/pd (pair and
+//hold arms registered, the response arm the live fetch), kept apart, so pair_serve/ifid_ld (the advance loop:
+//idex_allow, the cache hit resolve) cross one 3:1 mux at the flops instead of the nx mux, the id maps and the
+//qualify mux. The common tail of the 73.6 MHz worst CPU paths (the IMASK interrupt accept, the T-driven early branch
+//target, through early_d_req_valid -> idex_allow -> ifid_ld -> hz_*_id) ended there, 1-2 ns of it after ifid_ld.
+function automatic logic [4:0] hz_id_of(input pd_src_sel_t sel, input logic [15:0] inst, input logic b1);
+    hz_id_of = pd_qualify(sel, active_gpr_id(inst[11:8], b1), active_gpr_id(inst[7:4], b1),
+                          active_gpr_id(4'd0, b1), inactive_bank_id(inst[6:4], b1));
+endfunction
+(* keep *) wire [4:0] hz_a_pair  = hz_id_of(pair_pd.a_sel,   pair_inst,  bank1_nx);
+(* keep *) wire [4:0] hz_b_pair  = hz_id_of(pair_pd.b_sel,   pair_inst,  bank1_nx);
+(* keep *) wire [4:0] hz_st_pair = hz_id_of(pair_pd.st_sel,  pair_inst,  bank1_nx);
+(* keep *) wire [4:0] hz_a_rsp   = hz_id_of(pd_fetch.a_sel,  i_rsp_inst, bank1_nx);
+(* keep *) wire [4:0] hz_b_rsp   = hz_id_of(pd_fetch.b_sel,  i_rsp_inst, bank1_nx);
+(* keep *) wire [4:0] hz_st_rsp  = hz_id_of(pd_fetch.st_sel, i_rsp_inst, bank1_nx);
+(* keep *) wire [4:0] hz_a_hold  = hz_id_of(ifid.pd.a_sel,   ifid.inst,  bank1_nx);
+(* keep *) wire [4:0] hz_b_hold  = hz_id_of(ifid.pd.b_sel,   ifid.inst,  bank1_nx);
+(* keep *) wire [4:0] hz_st_hold = hz_id_of(ifid.pd.st_sel,  ifid.inst,  bank1_nx);
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        //= pd_qualify of the all-zero IF/ID under the reset bank (MD=RB=1): R0_BANK1.
+        hz_a_id  <= 5'd8;
+        hz_b_id  <= 5'd8;
+        hz_st_id <= 5'd8;
+    end
+    else begin if(cen) begin
+        hz_a_id  <= pair_serve_hz ? hz_a_pair  : ifid_ld_hz ? hz_a_rsp  : hz_a_hold;
+        hz_b_id  <= pair_serve_hz ? hz_b_pair  : ifid_ld_hz ? hz_b_rsp  : hz_b_hold;
+        hz_st_id <= pair_serve_hz ? hz_st_pair : ifid_ld_hz ? hz_st_rsp : hz_st_hold;
+    end end
+end
+// synthesis translate_off
+//the per-arm composition against the shared-mux original, every clock
+always_ff @(posedge i_CLK) begin
+    if(i_RST_n && cen &&
+       ((pair_serve ? hz_a_pair : ifid_ld ? hz_a_rsp : hz_a_hold) !==
+            pd_qualify(nx_pd.a_sel,  nx_n_id, nx_m_id, nx_r0_id, nx_bank_id) ||
+        (pair_serve ? hz_b_pair : ifid_ld ? hz_b_rsp : hz_b_hold) !==
+            pd_qualify(nx_pd.b_sel,  nx_n_id, nx_m_id, nx_r0_id, nx_bank_id) ||
+        (pair_serve ? hz_st_pair : ifid_ld ? hz_st_rsp : hz_st_hold) !==
+            pd_qualify(nx_pd.st_sel, nx_n_id, nx_m_id, nx_r0_id, nx_bank_id)))
+        $fatal(1, "hz_* late select differs from the shared-mux original");
+end
+// synthesis translate_on
+
+//Request-valid for the EX primary access (the exma_allow leg carries the live response).
+assign  early_d_req_valid  = early_d_req_base && exma_allow;
+
+always_comb begin
+    ex_data_req_valid = early_d_req_valid;
+
+    //L bus request: ONE address (the AGU output effective_addr = ea_addr_sum), req_fetch selects
+    //the role (DATA priority). The data control/data fields come straight from the sequencer
+    //descriptor; they are inert on a fetch (the cache gates them on !req_fetch), so no address or
+    //data multiplexer is needed - only req_valid / req_fetch arbitrate IF vs MA.
+    L_BUS.req_fetch = !l_is_data;
+    //SH-4 port: i_DBG_HOLD_D (sim only, 0 in the core) holds data requests off the L bus, so the
+    //trace bench can keep an access ungranted - and so killable - until an interrupt is taken.
+    L_BUS.req_valid = l_is_data && early_bus_d_req.valid && !i_DBG_HOLD_D;
+    L_BUS.req_addr  = effective_addr;                  //= ea_addr_sum: data EA (MA) or fetch PC (IF)
+    L_BUS.req_addr_idx = {l_addr_idx[11:3], l_addr_idx[2] | (idex_pair4_idx && !ma_second_pending_idx)};
+                                                       //cache-index slice twin (== req_addr[11:2])
+    L_BUS.req_write = early_bus_d_req.write;
+    L_BUS.req_size  = early_bus_d_req.size;
+    L_BUS.req_wdata = early_bus_d_req.wdata;
+    L_BUS.req_wstrb = early_bus_d_req.wstrb;
+    L_BUS.req_lock  = early_bus_d_req.lock;
+
+    //Response ready routed by the type the cache is delivering (rsp_fetch): IF vs MA consume.
+    d_rsp_ready     = exma.valid && data_req_sent;
+    L_BUS.rsp_ready = d_rsp_ready;
+
+    //Fetches: fetch_pc (plus the lag after an early target), or the early target off the AGU.
+    L_IBUS.req_valid    = early_i_req_raw_valid && !i_req_agu;
+    L_IBUS.req_addr     = br_spec ? effective_addr : bp_key;
+    L_IBUS.req_addr_idx = br_spec ? effective_addr[11:2] : bp_key[11:2];
+    L_IBUS.req_fetch    = 1'b1;
+    L_IBUS.req_write    = 1'b0;
+    L_IBUS.req_size     = 2'd1;
+    L_IBUS.req_wdata    = 32'd0;
+    L_IBUS.req_wstrb    = 4'd0;
+    L_IBUS.req_lock     = 1'b0;
+    L_IBUS.rsp_ready    = i_rsp_ready;
+end
+
+//Sideband prefetch qualifier for PREF. SHALLOW: rides only the registered request descriptor
+//(early_bus_d_req.pref = second_access ? 0 : idex PREF-decode), NOT early_bus_d_req.valid. The
+//deep valid used to drag mawb.fault -> wb_fault_pending -> early valid onto the cache's bram_pref
+//cen_n latch (the 5 ns -1.471 path). The cache ANDs this with grant_d (data cycle), and every D
+//response the pipe consumes is gated by data_req_sent, so a squashed-PREF transient here is inert
+//(no accept, no bus cycle, no cache state change) - see the bram_pref benign-spurious analysis.
+assign  o_D_PREF = early_bus_d_req.pref;
+assign  o_D_CBOP  = early_bus_d_req.cbop;      //SH-4 port: rides the same registered descriptor
+assign  o_D_MOVCA = early_bus_d_req.movca;
+
+//SH-4 port: the L bus's data request, for the trace bench's interrupt alignment (no hardware use)
+assign  o_DBG_DREQ      = l_is_data && early_bus_d_req.valid;
+assign  o_DBG_DADDR     = effective_addr;
+assign  o_DBG_DACC      = L_BUS.req_valid && L_BUS.req_ready && !L_BUS.req_fetch;
+assign  o_DBG_DACC_ADDR = L_BUS.req_addr;
+
+//Sideband squash qualifier - the one outstanding fetch is being discarded, so the
+//cache may abort its line fill instead of allocating wrong-path instructions.
+assign  o_I_SQUASH = fetch_drop;
+
+///////////////////////////////////////////////////////////
+//////  Branch target table: what EX learned, written a clock later
+////
+
+//A taken branch writes F and its target: strong if it was predicted right, weak otherwise. A wrong prediction of
+//"taken" makes a strong entry weak and removes a weak one (the target stays). RTE is left out.
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        tr_v         <= 1'b0;
+        tr_meta_only <= 1'b0;
+        tr_idx       <= 8'd0;
+        tr_meta      <= 11'd0;
+        tr_tgt       <= '0;
+    end
+    else begin if(cen) begin
+        tr_v <= 1'b0;
+        if(branch_redirect && !idex.event_rte) begin
+            tr_v         <= 1'b1;
+            tr_meta_only <= 1'b0;
+            tr_idx       <= branch_delayed ? ifid.pc[9:2] : idex.pc[9:2];
+            tr_meta      <= {1'b1, pred_ok_nd || pred_ok_d,
+                             branch_delayed ? ifid.pc[1] : idex.pc[1],
+                             branch_delayed ? ifid.pc[17:10] : idex.pc[17:10]};
+            tr_tgt       <= branch_target[31:1];
+        end
+        else if(ex_advance && ex_repair) begin
+            tr_v         <= 1'b1;
+            tr_meta_only <= 1'b1;
+            tr_idx       <= idex.pc[9:2];
+            tr_meta      <= {idex_pstrong, 1'b0, idex.pc[1], idex.pc[17:10]};
+        end
+    end end
+end
+`ifdef BP_CHAOS
+//Simulation only: false entries for the addresses about to be fetched (any instruction becomes "the last before a
+//target" somewhere near), so the checks in EX and the fetch side's ways out are exercised all the time.
+logic [31:0] chaos = 32'hACE1_2345;
+always_ff @(posedge i_CLK) chaos <= {chaos[30:0], chaos[31] ^ chaos[21] ^ chaos[1] ^ chaos[0]};
+wire         chaos_we  = cen && !tr_v && chaos[3:0] == 4'd0;
+wire  [7:0]  bt_wa     = tr_v ? tr_idx : fetch_pc[9:2] + {5'd0, chaos[6:4]};
+wire  [10:0] bt_wmeta  = tr_v ? tr_meta : {1'b1, chaos[7], chaos[8], fetch_pc[17:10]};
+wire  [31:1] bt_wtgt   = tr_v ? tr_tgt : fetch_pc[31:1] + {{25{chaos[16]}}, chaos[15:10]};
+wire         bt_mwe    = (cen && tr_v) || chaos_we;
+wire         bt_twe    = (cen && tr_v && !tr_meta_only) || (chaos_we && !chaos[9]);
+`else
+wire  [7:0]  bt_wa     = tr_idx;
+wire  [10:0] bt_wmeta  = tr_meta;
+wire  [31:1] bt_wtgt   = tr_tgt;
+wire         bt_mwe    = cen && tr_v;
+wire         bt_twe    = cen && tr_v && !tr_meta_only;
+`endif
+bp_mlab #(.W(11)) u_bt_meta (.i_CLK(i_CLK), .i_WE(bt_mwe), .i_WADDR(bt_wa), .i_DI(bt_wmeta), .i_RADDR(bp_key[9:2]), .o_DO(bt_meta_q));
+bp_mlab #(.W(31)) u_bt_tgt  (.i_CLK(i_CLK), .i_WE(bt_twe), .i_WADDR(bt_wa), .i_DI(bt_wtgt),  .i_RADDR(bp_key[9:2]), .o_DO(bt_tgt_q));
+
+///////////////////////////////////////////////////////////
+//////  Interrupt Restart PC (commit-time architectural register)
+////
+
+//o_INT_NEXT_PC = the PC of the next instruction to execute after the last COMMIT,
+//maintained AT the commit point instead of scanning the pipe for its oldest live
+//PC. The old scan needed one patched arm per frontier state (taken-branch loss,
+//dropped-fetch, held pair - two of those shipped as bugs); the register makes the
+//whole class unreachable. Update per retiring packet X:
+//  X.nd_taken                    -> the EX redirect target (taken non-delayed BT/BF)
+//  X.delay_slot && X.pair_taken  -> the EX redirect target (slot of a TAKEN pair)
+//  otherwise                     -> X.pc + 2
+//rdir_target_q holds the ONE outstanding EX redirect target: in-order EX with the
+//1-deep fetch cannot resolve a second taken branch before the first's consumer
+//commits (the target's first instruction reaches EX no earlier than that edge; a
+//same-edge re-arm is read-old/write-new safe). pair_taken is a PER-PACKET bit set
+//on the slot at issue, the same edge its branch resolves in EX. Its predecessor -
+//a shared in-flight flag armed at EX and cleared at any slot commit - was cleared
+//by an OLDER NOT-taken pair's slot committing one edge after a younger taken
+//branch armed it (bt/s-not-taken then bra, back to back at IPC 1): an interrupt
+//at the bra-slot boundary then restarted at slot.pc+2, and one at the not-taken
+//slot boundary jumped to the young target early (the ibara/vec_0 crash, see
+//hs3_vec0_repro.md). Packet state dies with kills, so no cross-pair coupling.
+logic   [31:0]  arch_next_pc;   //next PC to execute, as of the last commit
+//SH-4 port: with predicted branches a second taken branch can resolve before the first one's packet commits,
+//so the targets wait in order (at most three: EX, MA and WB each hold one packet that will read its own).
+logic   [31:0]  rdir_q [0:3];
+logic   [1:0]   rdir_w, rdir_r;
+wire            rdir_use = mawb.nd_taken || (mawb.delay_slot && mawb.pair_taken);
+
+wire            commit_fire = wb_valid && !i_REDIRECT_VALID && !mawb.fault;
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        arch_next_pc  <= RESET_PC;
+        rdir_w        <= 2'd0;
+        rdir_r        <= 2'd0;
+    end
+    else begin if(cen) begin
+        if(branch_redirect) begin rdir_q[rdir_w] <= branch_target; rdir_w <= rdir_w + 2'd1; end
+        if(commit_fire) begin
+            arch_next_pc <= rdir_use ? rdir_q[rdir_r] : mawb.pc + 32'd2;
+            if(rdir_use && !mawb.fpu_first) rdir_r <= rdir_r + 2'd1;   //a pair's two halves read the same one
+        end
+        if(i_REDIRECT_VALID || wb_fault_kill) begin rdir_w <= 2'd0; rdir_r <= 2'd0; end
+    end end
+end
+
+assign  o_INT_NEXT_PC = arch_next_pc;
+
+//The former o_D_REQ_RAW sideband is now L_BUS.req_fetch (= !l_is_data), driven above; the
+//former o_I_REQ_RAW cold-accept sideband died with the cache's reqn machinery (the single
+//clock accepts live - accept and fire are the same edge decision, no phase race remains).
+
+always_comb begin
+    //MA substitutes formatted load data, then copies all other pending commit fields.
+    ma_result = '0;
+    ma_result.valid         = exma.valid;
+    ma_result.pc            = exma.pc;
+    ma_result.inst          = exma.inst;
+    ma_result.delay_slot    = exma.delay_slot;
+    ma_result.dbr           = exma.dbr;
+    ma_result.nd_taken      = exma.nd_taken;
+    ma_result.pair_taken    = exma.pair_taken;
+    //Interrupt-defer marker for the WB stage: the access is already on the bus.
+    ma_result.mem_done      = exma.valid && !exma.fault && exma.mem_op != MEM_NONE;
+    ma_result.gpr0_we       = exma.gpr0_we;
+    ma_result.gpr0_dst      = exma.gpr0_dst;
+    ma_result.gpr0_data     = exma.mem_op == MEM_LOAD ? load_value : exma.gpr0_data;
+    ma_result.gpr1_we       = exma.gpr1_we;
+    ma_result.gpr1_dst      = exma.gpr1_dst;
+    ma_result.gpr1_data     = exma.gpr1_data;
+    ma_result.mac_cmd       = exma.mac_cmd;
+    ma_result.mac_a         = exma.mem_op == MEM_LOAD ? load_value : exma.mac_a;
+    ma_result.mac_b         = exma.mac_b;
+    ma_result.mac_saturate  = exma.mac_saturate;
+    //PR/ctrl memory sources are LDS.L / LDC.L ONLY (longword, manual sec 6: no .B/.W memory
+    //forms), so the raw response word == load_value here - skipping the byte/word aligner
+    //takes these mawb captures off the deep align cone. A non-ctrl load leaves garbage in
+    //these fields, but WB ignores them unless pr_we/ctrl_dst is set (long-only ops).
+    ma_result.pr_we         = exma.pr_we;
+    ma_result.pr_data       = exma.mem_op == MEM_LOAD ? d_rsp_rdata : exma.pr_data;
+    ma_result.ctrl_dst      = exma.ctrl_dst;
+    ma_result.ctrl_data     = exma.mem_op == MEM_LOAD ? d_rsp_rdata : exma.ctrl_data;
+    ma_result.t_we          = exma.t_we;
+    ma_result.t_data        = exma.t_data;
+    ma_result.s_we          = exma.s_we;
+    ma_result.s_data        = exma.s_data;
+    ma_result.mq_we         = exma.mq_we;
+    ma_result.mq_data       = exma.mq_data;
+    ma_result.fpu_op        = exma.fpu_op;
+    ma_result.fpu_dst       = exma.fpu_dst;
+    ma_result.fpu_first     = exma.fpu_first;
+    //SH-4 port: FPU arithmetic leaves MA with its result (the done clock completes MA)
+    if(exma.fpu_op == FOP_ARITH) begin
+        ma_result.gpr0_data = fpu_res;
+        if(fpu_is_fcmp(exma.inst)) begin
+            ma_result.fpu_op = FOP_NONE;
+            ma_result.t_we   = 1'b1;
+            ma_result.t_data = fcmp_t;
+        end
+        else if(fpu_bg_op) ma_result.fpu_op = FOP_NONE;     //the result comes from the background
+        else ma_result.fpu_op = FOP_DATA;
+    end
+    ma_result.event_trapa   = exma.event_trapa;
+    ma_result.trapa_imm     = exma.trapa_imm;
+    ma_result.event_rte     = exma.event_rte;
+    ma_result.event_sleep   = exma.event_sleep;
+    ma_result.event_ldtlb   = exma.event_ldtlb;
+    ma_result.fault         = exma.fault;
+    ma_result.fault_cause   = exma.fault_cause;
+    ma_result.fault_write   = exma.fault_write;
+    ma_result.fault_addr    = exma.fault_addr;
+
+    //T commits in WB from the byte captured during the read slot (ma_first_value),
+    //matching Fig 10.36/10.37 and keeping the live cache read off the commit path.
+    if(exma.byte_op == BYTE_TST) begin
+        ma_result.t_we   = 1'b1;
+        ma_result.t_data = (ma_first_value[7:0] & exma.mac_b[7:0]) == 8'd0;
+    end
+    else if(exma.byte_op == BYTE_TAS) begin
+        ma_result.t_we   = 1'b1;
+        ma_result.t_data = ma_first_value[7:0] == 8'd0;
+    end
+
+    //A memory fault suppresses both possible GPR writes from this instruction.
+    //PREF never faults (the cache suppresses it), so it is excluded here too.
+    if(exma.mem_op != MEM_NONE && exma.mem_op != MEM_PREF && data_response && d_rsp_fault) begin
+        ma_result.fault       = 1'b1;
+        ma_result.fault_cause = EXC_DATA;
+        ma_result.fault_write = exma.mem_op == MEM_STORE ||
+                                (exma.mem_op == MEM_RMW && ma_second_access);
+        ma_result.fault_addr  = memory_read_addr;
+        ma_result.gpr0_we     = 1'b0;
+        ma_result.gpr1_we     = 1'b0;
+        ma_result.fpu_op      = FOP_NONE;
+    end
+    //SH-4 port: WB's FPU register writes and move port entry decoded as the packet leaves MA, FR, SZ and PR as WB will
+    //have them (fw_fr, fw_sz, fw_pr)
+    ma_result.fw_mva  = mv_entry(exma.inst, fw_fr, fw_sz);
+    ma_result.fw_pair = exma.inst[3:0] == 4'hC && fw_sz;
+    ma_result.fw_ie   = fwi_half(exma.inst, fw_sz, fw_pr, 1'b0);
+    ma_result.fw_io   = fwi_half(exma.inst, fw_sz, fw_pr, 1'b1);
+    ma_result.fw_he   = !ma_result.fault &&
+                        ((ma_result.fpu_op == FOP_DATA && !ma_result.fpu_dst[5] && !ma_result.fpu_dst[0]) ||
+                         (ma_result.fpu_op == FOP_INT && ma_result.fw_ie));
+    ma_result.fw_ho   = !ma_result.fault &&
+                        ((ma_result.fpu_op == FOP_DATA && !ma_result.fpu_dst[5] && ma_result.fpu_dst[0]) ||
+                         (ma_result.fpu_op == FOP_INT && ma_result.fw_io));
+end
+
+///////////////////////////////////////////////////////////
+//////  FPU arithmetic (SH-4 port)
+////
+//An FOP_ARITH packet starts sh4_fpu.sv in MA once the unit has no operation of an older one, running
+//or with its result unwritten (bgf_busy); FDIV, FSQRT and FSRRA start the divider instead (u_fdiv, below).
+//Its operands come straight from the FPU registers: exact, because it left ID only with no older write of
+//them in EX or MA (fpu_val_hz), so every older one has committed by the time it starts, and nothing
+//younger commits ahead of it.
+//Most arithmetic finishes in the background (2026-12-03): FADD, FSUB, FMUL, FDIV, FMAC, FSQRT, FSRRA,
+//FLOAT and FIPR leave MA in the clock they start, with nothing for WB to write; the unit's result goes
+//to its one register when done, through the single-register port in a clock WB leaves it free
+//(bgf_wr). Until then a younger FPU move naming that register waits in ID (id_hazard_early), and the
+//next arithmetic in MA. The unit reads every operand of these in its first clock. FTRV reads its
+//operands over four clocks (one row of XMTRX each): it holds MA for those, then goes to the background
+//too, its four results written together. FCMP (T) and FTRC (FPUL) hold MA until done as before, their
+//result leaving with the packet (ma_result). A redirect or WB fault that drops the
+//packet cancels the unit: in MA before it starts, or for one in the background in its WB clock
+//(bgf_armed). The unit runs on every clock: it assumes i_CEN = 1, as the 2D core has it.
+logic           fpu_started;
+logic           fpu_t;
+wire            fpu_arith_ma = exma.valid && !exma.fault && exma.fpu_op == FOP_ARITH;
+wire            ftrv_ma      = exma.fpu_dst[5:4] == 2'b11;                    //FTRV: fpu_dst 11_00nn
+wire            fpu_bg_op    = !fpu_is_fcmp(exma.inst) && (!exma.fpu_dst[5] || exma.fpu_dst[4]);  //(not FTRC: FPUL)
+//The divider (2026-12-05): FDIV, FSQRT and FSRRA run in a unit of their own (u_fdiv, sh4_fpu with DIVU), so that
+//the main unit's work goes on beside a division (17 clocks; a square root 30, FSRRA 47): the arithmetic behind one
+//held MA for all of it, and everything behind that. A division starts with both units free of a background result
+//(its operands may be the main unit's); an operation of the main unit, with no division running whose register it
+//reads or writes (div_cf: by register number, either bank; FIPR and FTRV wait for any).
+wire            ma_div       = exma.inst[3:0] == 4'h3 ||
+                               (exma.inst[3:0] == 4'hD && (exma.inst[7:4] == 4'h6 || exma.inst[7:4] == 4'h7));
+wire            ma_vec       = exma.inst[3:0] == 4'hD && exma.inst[7:4] >= 4'hE;
+wire            div_cf       = bgd_busy && (ma_vec || exma.inst[11:8] == bgd_dst[3:0] || exma.inst[7:4] == bgd_dst[3:0] ||
+                                            (exma.inst[3:0] == 4'hE && bgd_dst[3:0] == 4'd0));
+//An operation of the main unit may start in the clock the result before it is written (2026-12-05: a clock sooner;
+//main_wr_now, not FTRV's four): the unit takes it, where it is an operand, from its result register (byp_*, from
+//registered compares a clock ahead), the other operands from its latch (taken in every clock). Not FIPR and FTRV, which
+//read the registers themselves, and not a division (the divider has no such bypass).
+wire            main_wr_now  = bgf_wr && !bgf_dst[5];
+wire            fpu_go       = fpu_arith_ma && !fpu_started && (!bgf_busy || (main_wr_now && !ma_vec)) && !ma_div &&
+                               !div_cf && !ma_fcmp;
+//FCMP/EQ and FCMP/GT (2026-12-05) compare in MA, from the register file's reads, without the unit (it took two clocks
+//there): once no result is in the main unit's background and no division writes one of their registers, all their
+//operands are in the file (fcmp_ok). Their T leaves MA with the packet into the running T (r_t).
+wire            ma_fcmp      = fpu_is_fcmp(exma.inst);
+logic           fc_wbhit_q;     //WB writes one of this FCMP's registers in its first MA clock (below, at fc_a)
+wire            fcmp_ok      = (!bgf_busy || main_wr_now) && !div_cf && !fc_wbhit_q;   //(the written result forwarded: fpu_opnd)
+wire    [2:0]   id_fc_m      = idex.inst[7:5], id_fc_n = idex.inst[11:9];
+wire            ex_fc_wr     = exma.valid &&
+                               ((exma.fpu_op == FOP_DATA && !exma.fpu_dst[5] &&
+                                 (exma.fpu_dst[3:1] == id_fc_m || exma.fpu_dst[3:1] == id_fc_n)) ||
+                                (exma.fpu_op == FOP_INT && (exma.inst[11:9] == id_fc_m || exma.inst[11:9] == id_fc_n)));
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) fc_wbhit_q <= 1'b0;
+    else         fc_wbhit_q <= ex_advance && idex.fpu_op == FOP_ARITH && fpu_is_fcmp(idex.inst) && ex_fc_wr;
+end
+wire            div_go       = fpu_arith_ma && ma_div && !bgf_busy && !bgd_busy;
+wire            div_bg_go    = !fpu_kill && div_go;
+wire            bgd_kill     = bgd_armed && i_REDIRECT_VALID;
+wire            fpu_kill     = i_REDIRECT_VALID || wb_fault_kill;
+//FTRV's four rows read FVn and XMTRX in the start clock and the three after it (sh4_fvec.sv): it holds MA
+//through the last (fv_last), then goes to the background
+logic   [1:0]   fv_n;
+wire            fv_last      = ftrv_ma && fpu_started && fv_n == 2'd2;
+wire            fpu_bg_go    = !fpu_kill && fpu_arith_ma && (ftrv_ma ? fv_last : fpu_go && fpu_bg_op);
+wire            bgf_kill     = bgf_armed && i_REDIRECT_VALID;
+//Debug only (tb_trace -stall): what the FPU packet holding MA does. [0] waits for the unit (an older result in the
+//background), [1] FTRC, [2] FCMP, [3] FTRV's rows
+wire    [3:0]   dbg_ma_fpu   = {ftrv_ma, fpu_is_fcmp(exma.inst), exma.fpu_dst == FPU_DST_FPUL,
+                                fpu_arith_ma && !fpu_started && !fpu_go && !div_go && !(ma_fcmp && fcmp_ok)};
+//Debug only (tb_trace -stall): a clock that waits for a background result in the very clock it is written. [0] an
+//FPU op in MA waiting for a unit, [1] a value reader in ID waiting for a background result
+wire    [1:0]   dbg_gap      = {fpu_bg_hz && (op_bgwr || bgd_wr), dbg_ma_fpu[0] && (op_bgwr || bgd_wr)};
+wire    [3:0]   ma_fn = exma.inst[11:8];
+wire    [3:0]   ma_fm = exma.inst[7:4];
+wire            ma_fb = fpscr_r[21];
+//The unit's scalar operands (2026-12-03): one read port, for the arithmetic waiting in MA (op_ma) or else
+//the instruction in EX, which the unit latches in every idle clock and works from. Between EX and its
+//start an arithmetic packet's operands change only by a result written from the background (bgf_wr),
+//forwarded here: it left ID with no older write of its operands in EX or MA (fpu_val_hz), so none is in MA
+//or WB while it is in EX, and none in WB while it waits in MA; FPSCR and FPUL writes are among those (an
+//operand it does not use may change: sh4_fpu checks the ones it uses). So when the unit was idle
+//and read for this packet in the clock before (fpu_pre), it starts at once (go), a clock sooner than
+//from start; sh4_fpu checks the promise in simulation. FIPR and FTRV still read in MA (fvn, fvm, xmtrx).
+logic           fpu_pre /*verilator public_flat_rw*/;  //(the trace bench clears it when it writes fpr)
+logic           div_pre /*verilator public_flat_rw*/;  //(the same for the divider)
+logic           fpu_busy, div_busy;
+//The background write for this port, kept as a net of its own: with bgf_wr itself read here, synthesis
+//builds every FPU register's write multiplexer anew, 21 inputs instead of 7 (+1,300 ALMs, the build did not fit)
+(* keep *) wire op_bgwr = (bgf_ready || (fpu_done && bgf_busy && !bgf_armed)) && bg_free && (!bgf_dst[5] || fr4_ph);
+wire            op_ma  = fpu_arith_ma && !fpu_started;
+wire    [15:0]  op_i   = op_ma ? exma.inst : idex.inst;
+wire    [3:0]   op_fn  = op_i[11:8];
+wire    [3:0]   op_fm  = op_i[7:4];
+wire    [4:0]   op_ra  = {ma_fb, op_i[3:0] == 4'hD ? op_fn : op_fm};   //FRm (FTRC's sits in the n field)
+wire    [4:0]   op_rb  = {ma_fb, op_fn};                                //FRn
+wire    [4:0]   op_rc  = {ma_fb, 4'd0};                                 //FR0 (FMAC)
+function automatic logic [31:0] fpu_opnd(input logic [4:0] r, input logic [31:0] v, input logic wr,
+                                         input logic [5:0] dst, input logic [31:0] res, input logic [127:0] res4);
+    if(wr && !dst[5] && r == dst[4:0])          fpu_opnd = res;
+    else if(wr && dst[5] && r[4:2] == dst[4:2]) fpu_opnd = res4[32 * r[1:0] +: 32];
+    else                                        fpu_opnd = v;
+endfunction
+//the scalar operands both units take (FCMP compares them here: b > a, b == a, as sh4_fpu does: denormals as zero,
+//+0 == -0, a NaN never)
+function automatic logic [31:0] fpu_wbf(input logic [4:0] r, input logic [31:0] v, input logic he, input logic [3:0] ea,
+                                        input logic [31:0] ed, input logic ho, input logic [3:0] oa, input logic [31:0] od);
+    if(!r[0] && he && ea == {r[4], r[3:1]})     fpu_wbf = ed;
+    else if(r[0] && ho && oa == {r[4], r[3:1]}) fpu_wbf = od;
+    else                                        fpu_wbf = v;
+endfunction
+wire    [31:0]  fpu_a = fpu_wbf(op_ra, fpu_opnd(op_ra, fr_a, op_bgwr, bgf_dst, fpu_res, fpu_res4),
+                                wb_he, wbf_ea, wbf_ed, wb_ho, wbf_oa, wbf_od);
+wire    [31:0]  fpu_b = fpu_wbf(op_rb, fpu_opnd(op_rb, fr_b, op_bgwr, bgf_dst, fpu_res, fpu_res4),
+                                wb_he, wbf_ea, wbf_ed, wb_ho, wbf_oa, wbf_od);
+wire    [31:0]  fpu_c = fpu_wbf(op_rc, fpu_opnd(op_rc, fr_c, op_bgwr, bgf_dst, fpu_res, fpu_res4),
+                                wb_he, wbf_ea, wbf_ed, wb_ho, wbf_oa, wbf_od);
+//The bypass: an operand of the operation presented now is the main unit's pending single result (registered, for the
+//unit's next clock: if it starts then, in the clock that result is written, the latch has the register's old word)
+logic           byp_a_q, byp_b_q, byp_c_q;
+logic           bgf_wr_q /*verilator public_flat_rd*/;      //(the trace bench: the main result written a clock ago,
+logic   [5:0]   bgf_wq_dst /*verilator public_flat_rd*/;    // and its register)
+always_ff @(posedge i_CLK) begin
+    byp_a_q    <= bgf_busy && !bgf_dst[5] && op_ra == bgf_dst[4:0];
+    byp_b_q    <= bgf_busy && !bgf_dst[5] && op_rb == bgf_dst[4:0];
+    byp_c_q    <= bgf_busy && !bgf_dst[5] && op_rc == bgf_dst[4:0];
+    bgf_wr_q   <= bgf_wr;
+    bgf_wq_dst <= bgf_dst;
+end
+//the operands the units latch from EX may still be a load's or move's in MA (ex_stale): no go from that latch
+wire            ex_stale = !op_ma && exma.valid && exma_wbfwd &&
+                           (exma.fpu_dst[3:1] == op_ra[3:1] || exma.fpu_dst[3:1] == op_rb[3:1] ||
+                            (op_i[3:0] == 4'hE && exma.fpu_dst[3:1] == 3'd0));
+function automatic logic fcmp_res(input logic [31:0] a, input logic [31:0] b, input logic gt);
+    logic an, bn, az, bz;
+    an = a[30:23] == 8'hFF && a[22:0] != 23'd0;
+    bn = b[30:23] == 8'hFF && b[22:0] != 23'd0;
+    az = a[30:23] == 8'd0;
+    bz = b[30:23] == 8'd0;
+    if(an || bn)      fcmp_res = 1'b0;
+    else if(az && bz) fcmp_res = !gt;
+    else if(!gt)      fcmp_res = a == b;
+    else if(bz)       fcmp_res = a[31];
+    else if(az)       fcmp_res = !b[31];
+    else if(b[31] != a[31]) fcmp_res = !b[31];
+    else              fcmp_res = b[31] ? (b[30:0] < a[30:0]) : (b[30:0] > a[30:0]);
+endfunction
+//(an FCMP's own operands, fc_a and fc_b, are below the vector ports they come from)
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin fpu_pre <= 1'b0; div_pre <= 1'b0; end
+    else begin
+        //(the packet in MA stays there unless a unit takes it or it is an FCMP comparing; a division's result
+        //written this clock is not in the operands the units latch: they read again)
+        //(the main unit latches in every clock, busy or not)
+        fpu_pre <= (op_ma ? !fpu_go && !div_go && !(ma_fcmp && fcmp_ok) : ex_advance && !ex_stale) && !bgd_wr;
+        div_pre <= !div_busy && (op_ma ? !fpu_go && !div_go && !(ma_fcmp && fcmp_ok) : ex_advance && !ex_stale) && !bgd_wr;
+    end
+end
+logic   [3:0]   fpu_opc;
+always_comb begin
+    case(op_i[3:0])
+        4'h0:    fpu_opc = 4'd0;   //FADD
+        4'h1:    fpu_opc = 4'd1;   //FSUB
+        4'h2:    fpu_opc = 4'd2;   //FMUL
+        4'h3:    fpu_opc = 4'd3;   //FDIV
+        4'h4:    fpu_opc = 4'd8;   //FCMP/EQ
+        4'h5:    fpu_opc = 4'd9;   //FCMP/GT
+        4'hE:    fpu_opc = 4'd5;   //FMAC
+        default: fpu_opc = op_fm == 4'h2 ? 4'd6 :      //FLOAT
+                           op_fm == 4'h3 ? 4'd7 :      //FTRC
+                           op_fm == 4'h7 ? 4'd10 :     //SH-4 port: FSRRA
+                           op_fm == 4'hE ? 4'd11 :     //FIPR
+                           op_fm == 4'hF ? 4'd12 : 4'd4; //FTRV, FSQRT
+    endcase
+end
+//FIPR / FTRV operands: FVn and FVm of the current bank (inst[11:10], inst[9:8]), XMTRX the other bank
+wire    [1:0]   ma_vn = exma.inst[11:10];
+wire    [1:0]   ma_vm = exma.fv_m;              //(inst[9:8] for FIPR, inst[7:6] for an FCMP)
+wire    [127:0] fpu_fvn = fr_fvn;
+wire    [127:0] fpu_fvm = fr_fvm;
+//An FCMP's operands (2026-12-05) come through these two ports: FRn is FVn's word inst[9:8], FRm the word inst[5:4]
+//of the FV that exma.fv_m names, and both ports' numbers are registers. The scalar port's op_ra / op_rb are the same
+//registers whenever an FCMP compares (op_ma), but two gates later (MA's instruction or EX's, then FTRC's case), and
+//build p's worst FCMP paths ran through them into r_t. The two writes of this clock forwarded as fpu_a has them:
+//the main unit's single result (fpu_opnd; an FCMP never compares while a vector result waits: fcmp_ok) and WB's.
+wire    [4:0]   fc_ra = {ma_fb, ma_fm};
+wire    [4:0]   fc_rb = {ma_fb, ma_fn};
+//No WB forward into an FCMP (2026-12-06, the Atomiswave session's suggestion): WB's word and its hit were the late
+//inputs of builds s28 to s29 (-0.091 to -0.860 ns into r_t). An FCMP whose operand WB writes as it enters MA waits
+//that clock instead (fc_wbhit_q, in fcmp_ok) and reads the written register from the file in the next; the hit is
+//registered, from the packet then in MA against the FCMP's two register pairs, either bank (a superset: a wait
+//too many costs a clock, never a wrong T). Only that FCMP: after its first MA clock nothing new is in WB behind it.
+wire    [31:0]  fc_a  = fpu_opnd(fc_ra, fpu_fvm[32 * ma_fm[1:0] +: 32], op_bgwr && !bgf_dst[5], bgf_dst, fpu_res, 128'd0);
+wire    [31:0]  fc_b  = fpu_opnd(fc_rb, fpu_fvn[32 * ma_fn[1:0] +: 32], op_bgwr && !bgf_dst[5], bgf_dst, fpu_res, 128'd0);
+wire            fcmp_t = fcmp_res(fc_a, fc_b, exma.inst[0]);
+// synthesis translate_off
+always_ff @(posedge i_CLK) begin
+    if(i_RST_n && fpu_arith_ma && ma_fcmp && fcmp_ok && (fc_a !== fpu_a || fc_b !== fpu_b))
+        $fatal(1, "an FCMP's operands through the vector ports differ from the scalar port's: inst=%04x", exma.inst);
+end
+// synthesis translate_on
+//XMTRX: the file gives one row a clock, the row FTRV reads (sh4_fvec.sv's row_now: 0 in its start clock, then 1, 2,
+//3 in the three it holds MA after: fv_n + 1), put at every row's place of the matrix the unit takes
+wire    [1:0]   fv_row = fpu_started ? fv_n + 2'd1 : 2'd0;
+logic   [511:0] fpu_xmtrx;
+always_comb for(int k = 0; k < 16; k++) fpu_xmtrx[32 * k +: 32] = fr_xrow[32 * (k >> 2) +: 32];
+sh4_fpr u_fpr (
+    .clk(i_CLK),
+    .e_we(fr_e_we), .e_wa(fr_e_wa), .e_wd(fr_e_wd), .o_we(fr_o_we), .o_wa(fr_o_wa), .o_wd(fr_o_wd),
+    .st_r({st_fbank, st_fidx}), .st(fr_st), .a_r(op_ra), .a(fr_a), .b_r(op_rb), .b(fr_b), .c_bank(ma_fb), .c(fr_c),
+    .mv_ea(mv_en), .mv_oa(mv_en), .mv_e(fr_mv_e), .mv_o(fr_mv_o),
+    .v_bank(ma_fb), .vn(ma_vn), .vm(ma_vm), .fvn(fr_fvn), .fvm(fr_fvm), .xr(fv_row), .xrow(fr_xrow), .dbg(fr_dbg)
+);
+//Round toward zero (2026-12-05): FPSCR.RM = 1 (RM 2 and 3 are reserved: to nearest). The units take it with the
+//operands, from EX on: an FPSCR write holds every FPU reader in ID while it is in EX or MA (fpu_val_hz).
+wire            fpu_rz = fpscr_r[1:0] == 2'b01;
+sh4_fpu u_fpu (
+    .clk    (i_CLK),
+    .rst    (!i_RST_n),
+    .start  (fpu_go && !fpu_kill),
+    .go     (fpu_go && fpu_pre),                    //(no kill in it: a kill cancels in the same clock)
+    .cancel ((fpu_kill && (fpu_started || fpu_go)) || bgf_kill),
+    .op     (fpu_opc),
+    .a      (fpu_a),
+    .b      (fpu_b),
+    .c      (fpu_c),
+    .byp_a  (byp_a_q),
+    .byp_b  (byp_b_q),
+    .byp_c  (byp_c_q),
+    .i      (fpul_r),                                                //FPUL (FLOAT)
+    .rz     (fpu_rz),                                                //FPSCR.RM = 1: round toward zero
+    .fvn    (fpu_fvn),
+    .fvm    (fpu_fvm),
+    .xmtrx  (fpu_xmtrx),
+    .busy   (fpu_busy),
+    .done   (fpu_done),
+    .res    (fpu_res),
+    .res4   (fpu_res4),
+    .t      (fpu_t)
+);
+sh4_fpu #(.DIVU(1'b1)) u_fdiv (
+    .clk    (i_CLK),
+    .rst    (!i_RST_n),
+    .start  (div_go && !fpu_kill),
+    .go     (div_go && div_pre),
+    .cancel ((fpu_kill && div_go) || bgd_kill),
+    .op     (fpu_opc),
+    .a      (fpu_a),
+    .b      (fpu_b),
+    .c      (32'd0),
+    .byp_a  (1'b0),
+    .byp_b  (1'b0),
+    .byp_c  (1'b0),
+    .i      (32'd0),
+    .rz     (fpu_rz),
+    .fvn    (128'd0),
+    .fvm    (128'd0),
+    .xmtrx  (512'd0),
+    .busy   (div_busy),
+    .done   (div_done),
+    .res    (div_res),
+    .res4   (),
+    .t      ()
+);
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        bgd_busy  <= 1'b0;
+        bgd_armed <= 1'b0;
+        bgd_ready <= 1'b0;
+        bgd_dst   <= 5'd0;
+    end
+    else begin
+        bgd_armed <= div_bg_go;
+        if(div_bg_go) begin
+            bgd_busy <= 1'b1;
+            bgd_dst  <= {ma_fb ^ exma.fpu_dst[4], exma.fpu_dst[3:0]};
+        end
+        else if(bgd_kill || bgd_wr) bgd_busy <= 1'b0;
+        if(bgd_kill || bgd_wr)        bgd_ready <= 1'b0;
+        else if(div_done && bgd_busy) bgd_ready <= 1'b1;
+    end
+end
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) fpu_started <= 1'b0;
+    else if(fpu_kill || !fpu_arith_ma || fpu_done || fv_last) fpu_started <= 1'b0;
+    else if(fpu_go && (!fpu_bg_op || ftrv_ma)) fpu_started <= 1'b1;
+end
+always_ff @(posedge i_CLK) fv_n <= fpu_started ? fv_n + 2'd1 : 2'd0;
+//The operation in the background: its result is written in the done clock, or the first after it in
+//which WB does not write a single register (bgf_ready). Done never comes in the WB clock (bgf_armed):
+//the quickest, FMUL and FLOAT, take 2.
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        bgf_busy  <= 1'b0;
+        bgf_armed <= 1'b0;
+        bgf_ready <= 1'b0;
+        bgf_dst   <= 6'd0;
+    end
+    else begin
+        bgf_armed <= fpu_bg_go;
+        if(fpu_bg_go) begin
+            bgf_busy <= 1'b1;
+            bgf_dst  <= ftrv_ma ? {1'b1, ma_fb, exma.fpu_dst[1:0], 2'b00}
+                                : {1'b0, ma_fb ^ exma.fpu_dst[4], exma.fpu_dst[3:0]};
+        end
+        else if(bgf_kill || bgf_wr) bgf_busy <= 1'b0;
+        if(bgf_kill || bgf_wr)         bgf_ready <= 1'b0;
+        else if(fpu_done && bgf_busy)  bgf_ready <= 1'b1;
+    end
+end
+
+///////////////////////////////////////////////////////////
+//////  MAC DSP Unit
+////
+
+/*
+    The multiply/MAC datapath lives in u_mac_dsp so the product maps to an FPGA
+    DSP block instead of the EX result mux. MACH/MACL are owned there.
+    A 16x16 operation completes after one architectural clock; 32x32 completes
+    after two. The accumulator addition shares the final multiply cycle.
+    The instruction does not wait for it: it leaves MA as its operands and command
+    are captured, launches the next cycle and retires in WB that same cycle; u_mac_dsp
+    writes MACH/MACL when the product is done (a 16x16 one at once), and an instruction
+    that uses MACH/MACL waits in ID until then (mac_armed, mac_dsp_busy). Only one
+    multiply is ever in flight: every multiply also uses the MAC state. In the clock a
+    32x32 product without accumulation is written, STS takes it from the product
+    register already (mach_id/macl_id, mac_dsp_fwd): MUL.L then STS MACL issue four
+    clocks apart, as on the SH-4 (software manual: MUL.L latency 4 to MACL).
+*/
+
+logic           mac_capture;     //operands are ready; latch them into the DSP pipeline stage
+logic           mac_start;       //launch one multiply or multiply-accumulate operation
+logic           mac_commit;      //retire one MACH/MACL command
+logic   [31:0]  mac_operand_a;   //register operand or first formatted memory operand
+logic   [31:0]  mac_operand_b;   //register operand or second formatted memory operand
+
+//The multiplicand path mac_operand_a -> DSP was the sole setup-violating endpoint:
+//the exma.mem_op select is fed by the deep decode/advance cone and retimed into the
+//DSP input register. The operands (and the command) take one cycle in dedicated
+//registers before the multiply launches, so the DSP input is a clean register read.
+//mac_capture latches them as the instruction leaves MA; mac_start fires one cycle later.
+assign  mac_capture  = exma.valid && !exma.fault && mac_dsp_operation &&
+                       (exma.mem_op != MEM_MAC ||
+                        (ma_second_access && data_response && !d_rsp_fault));
+assign  mac_start     = mac_armed;
+assign  mac_operand_a = exma.mem_op == MEM_MAC ? ma_first_value : exma.mac_a;
+assign  mac_operand_b = exma.mem_op == MEM_MAC ? mac_load_value : exma.mac_b;
+
+assign  mac_commit = !i_REDIRECT_VALID && wb_valid && !mawb.fault &&
+                     mawb.mac_cmd != MAC_NONE;
+
+mac_dsp u_mac_dsp (
+    .i_CLK                  (i_CLK                                          ),
+    .i_RST_n                (i_RST_n                                        ),
+    .i_CEN                  (cen                                            ),
+    .i_CANCEL               (i_REDIRECT_VALID                               ),
+    .i_START                (mac_start                                      ),
+    .i_COMMIT               (mac_commit                                     ),
+    .i_CLEAR                (mawb.mac_cmd == MAC_CLEAR                      ),
+    .i_LOAD_MACH            (mawb.mac_cmd == MAC_LOAD_MACH                  ),
+    .i_LOAD_MACL            (mawb.mac_cmd == MAC_LOAD_MACL                  ),
+    .i_ACCUMULATE           (dsp_acc                                        ),
+    .i_FULL_LONG_RESULT     (dsp_full                                       ),
+    .i_WORD                 (dsp_word                                       ),
+    .i_SIGNED               (dsp_signed                                     ),
+    .i_SATURATE             (dsp_sat                                        ),
+    .i_LOAD_DATA            (mawb.mac_a                                     ),
+    .i_A                    (dsp_a                                          ),
+    .i_B                    (dsp_b                                          ),
+    .o_DONE                 (mac_dsp_done                                   ),
+    .o_BUSY                 (mac_dsp_busy                                   ),
+    .o_FWD                  (mac_dsp_fwd                                    ),
+    .o_MACH_ID              (mach_id                                        ),
+    .o_MACL_ID              (macl_id                                        ),
+    .o_MACH                 (mach                                           ),
+    .o_MACL                 (macl                                           )
+);
+
+
+//The whole GPR read-context register group is gone. gpr_read_ready: with its clear and
+//ports_ready both proven away it was a bare cen_n resample of ifid.valid, equal to it at
+//every cen_p consumer edge, its one hazard term constant-0. gpr_read_ctx_address_a/b:
+//cen_n resamples of gpr_read0/1_address off an ifid/SR that cannot change again before
+//the consuming cen_p edge - the routing compares (doa/dob_hit_*) now use the live
+//addresses on the 10 ns budget. The read-context guarantee is structural: every cen_n
+//relaunches the read for whatever IF/ID holds, so data always matches by the next cen_p.
+
+
+///////////////////////////////////////////////////////////
+//////  Pipeline State Update
+////
+
+/*
+    This block owns architectural-edge advancement and WB commit.
+    MA completion loads mawb first; only the registered WB packet commits.
+    WB samples architectural state and writes GPR storage on the next edge.
+    External redirect flushes all packets and restarts IF at the supplied PC.
+    A precise fault flushes younger work and waits for that redirect.
+    Reset values follow manual table 2.1, p.22.
+*/
+
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        //R7 reset strip: pure VALUE lanes (pc/inst/operand/data/address words) carry NO
+        //reset arm - every consumer is gated by a valid/we/armed control bit that IS
+        //reset, so pre-first-load garbage is never architecturally consumed. Dropping
+        //the async-clear pin off the wide lanes shrinks the core_rst_n tree (3291 loads)
+        //and unblocks physical-synthesis retiming across the data registers.
+        ifid.valid       <= 1'b0;
+        ifid.fetch_fault <= 1'b0;
+        ifid.delay_slot  <= 1'b0;
+        ifid.pd          <= '0;
+        idex.valid          <= 1'b0;
+        idex.delay_slot     <= 1'b0;
+        idex.pair_taken     <= 1'b0;
+        fwd_lane_a          <= FWD_NONE;   //EX-head lane picks (shadow words = R7 strip)
+        fwd_lane_b          <= FWD_NONE;
+        fwd_lane_st         <= FWD_NONE;
+        fwd_lane_a_agu      <= FWD_NONE;
+        fwd_lane_b_agu      <= FWD_NONE;
+        fwd_lane_a_idx      <= FWD_NONE;
+        fwd_lane_b_idx      <= FWD_NONE;
+        fwd_wbsel_a         <= 1'b0;
+        fwd_wbsel_b         <= 1'b0;
+        fwd_wbsel_st        <= 1'b0;
+        fwd_wbsel_a_agu     <= 1'b0;
+        fwd_wbsel_b_agu     <= 1'b0;
+        fwd_wbsel_a_idx     <= 1'b0;
+        fwd_wbsel_b_idx     <= 1'b0;
+        fwd_dep_a           <= 1'b0;
+        fwd_dep_b           <= 1'b0;
+        fwd_dep_st          <= 1'b0;
+        fwd_dep_a_agu       <= 1'b0;
+        fwd_dep_b_agu       <= 1'b0;
+        fwd_dep_a_idx       <= 1'b0;
+        fwd_dep_b_idx       <= 1'b0;
+        idex.src_a_used     <= 1'b0;
+        idex.src_a_id       <= 5'd0;
+        idex.src_b_used     <= 1'b0;
+        idex.src_b_id       <= 5'd0;
+        idex.store_used     <= 1'b0;
+        idex.store_id       <= 5'd0;
+        idex.gpr0_we        <= 1'b0;
+        idex.gpr0_dst       <= 5'd0;
+        idex.gpr1_we        <= 1'b0;
+        idex.gpr1_dst       <= 5'd0;
+        idex.alu_op         <= alu_op_t'(0);
+        idex.alu_class      <= alu_class_t'(0);
+        idex.mem_op         <= mem_op_t'(0);
+        idex.mem_size       <= mem_size_t'(0);
+        idex.addr_op        <= addr_op_t'(0);
+        idex.load_signed    <= 1'b0;
+        idex.byte_op        <= byte_op_t'(0);
+        idex.is_data        <= 1'b0;
+        idex.agu_en_mode    <= 2'd0;
+        idex.br_mode        <= 2'd0;
+        idex.branch_op      <= branch_op_t'(0);
+        idex.branch_delayed <= 1'b0;
+        idex.pr_link        <= 1'b0;
+        idex.pr_we          <= 1'b0;
+        idex.ctrl_dst       <= ctrl_dst_t'(0);
+        idex.mac_cmd        <= mac_cmd_t'(0);
+        idex.div_op         <= div_op_t'(0);
+        idex.t_write_decode <= 1'b0;
+        idex.t_decode_value <= 1'b0;
+        idex.s_write_decode <= 1'b0;
+        idex.s_decode_value <= 1'b0;
+        idex.fpu_op         <= FOP_NONE;
+        idex.fpu_dst        <= 6'd0;
+        idex.fpu_first      <= 1'b0;
+        idex.event_trapa    <= 1'b0;
+        idex.trapa_imm      <= 8'd0;
+        idex.event_rte      <= 1'b0;
+        idex.event_sleep    <= 1'b0;
+        idex.event_ldtlb    <= 1'b0;
+        idex.fetch_fault    <= 1'b0;
+        idex.illegal        <= 1'b0;
+        idex.privileged     <= 1'b0;
+        idex_is_data_agu <= 1'b0;
+        idex_is_data_idx <= 1'b0;
+        idex_pair4_agu   <= 1'b0;
+        idex_pair4_idx   <= 1'b0;
+        br_mode_q        <= 2'd0;
+        br_mode_agu      <= 2'd0;
+        br_mode_idx      <= 2'd0;
+        idex_br_dslot_agu <= 1'b0;
+        idex_br_dslot_idx <= 1'b0;
+        agu_base_own     <= 1'b0;
+        tgt_fired_q      <= 1'b0;
+        ifid_valid_agu   <= 1'b0;
+        ifid_valid_idx   <= 1'b0;
+        exma.valid        <= 1'b0;
+        exma.delay_slot   <= 1'b0;
+        exma.gpr0_we      <= 1'b0;
+        exma.gpr0_dst     <= 5'd0;
+        exma.gpr1_we      <= 1'b0;
+        exma.gpr1_dst     <= 5'd0;
+        exma.mem_op       <= mem_op_t'(0);
+        exma.mem_size     <= mem_size_t'(0);
+        exma.load_signed  <= 1'b0;
+        exma.byte_op      <= byte_op_t'(0);
+        exma.store_wstrb  <= 4'd0;
+        exma.mac_cmd      <= mac_cmd_t'(0);
+        exma.mac_saturate <= 1'b0;
+        exma.pr_we        <= 1'b0;
+        exma.ctrl_dst     <= ctrl_dst_t'(0);
+        exma.t_we         <= 1'b0;
+        exma.t_data       <= 1'b0;
+        exma.s_we         <= 1'b0;
+        exma.s_data       <= 1'b0;
+        exma.mq_we        <= 2'd0;
+        exma.mq_data      <= 2'd0;
+        exma.fpu_op       <= FOP_NONE;
+        exma.fpu_dst      <= 6'd0;
+        exma.fpu_first    <= 1'b0;
+        exma.event_trapa  <= 1'b0;
+        exma.trapa_imm    <= 8'd0;
+        exma.event_rte    <= 1'b0;
+        exma.event_sleep  <= 1'b0;
+        exma.event_ldtlb  <= 1'b0;
+        exma.fault        <= 1'b0;
+        exma.fault_cause  <= 3'd0;
+        exma.fault_write  <= 1'b0;
+        mawb.valid        <= 1'b0;
+        mawb.delay_slot   <= 1'b0;
+        mawb.gpr0_we      <= 1'b0;
+        mawb.gpr0_dst     <= 5'd0;
+        mawb.gpr1_we      <= 1'b0;
+        mawb.gpr1_dst     <= 5'd0;
+        mawb.mac_cmd      <= mac_cmd_t'(0);
+        mawb.mac_saturate <= 1'b0;
+        mawb.pr_we        <= 1'b0;
+        mawb.ctrl_dst     <= ctrl_dst_t'(0);
+        mawb.t_we         <= 1'b0;
+        mawb.t_data       <= 1'b0;
+        mawb.s_we         <= 1'b0;
+        mawb.s_data       <= 1'b0;
+        mawb.mq_we        <= 2'd0;
+        mawb.mq_data      <= 2'd0;
+        mawb.fpu_op       <= FOP_NONE;
+        mawb.fpu_dst      <= 6'd0;
+        mawb.fpu_first    <= 1'b0;
+        mawb.event_trapa  <= 1'b0;
+        mawb.trapa_imm    <= 8'd0;
+        mawb.event_rte    <= 1'b0;
+        mawb.event_sleep  <= 1'b0;
+        mawb.event_ldtlb  <= 1'b0;
+        mawb.fault        <= 1'b0;
+        mawb.fault_cause  <= 3'd0;
+        mawb.fault_write  <= 1'b0;
+        fetch_pending   <= 1'b0;
+        fetch_drop      <= 1'b0;
+        tgt_pend        <= 1'b0;
+        tgt_open        <= 1'b0;
+        fpc_lag         <= 1'b0;
+        fpc_lag_agu     <= 1'b0;
+        fpc_lag_idx     <= 1'b0;
+        fault_hold      <= 1'b0;
+        fetch_pc        <= RESET_PC;
+        fpp_s           <= 1'b0;
+        fpp_h           <= 32'd0;
+        pair_ready      <= 1'b0;
+        pair_s          <= 1'b0;
+        pair_pc_h       <= 32'd0;
+        pair_inst_h     <= 16'd0;
+        pair_pd_h       <= '0;
+        bq_first        <= 1'b0;
+        bq_second       <= 1'b0;
+        bq_s            <= 1'b0;
+        bq_strong_h     <= 1'b0;
+        bq_tgt_h        <= '0;
+        arm_v           <= 1'b0;
+        arm_s           <= 1'b0;
+        arm_tgt_h       <= '0;
+        pair_pred       <= 1'b0;
+        pair_pstrong_h  <= 1'b0;
+        pair_ptgt_h     <= '0;
+        ifid.pred       <= 1'b0;
+        ifid_ptgt       <= '0;
+        ifid_pstrong    <= 1'b0;
+        idex_pred       <= 1'b0;
+        idex_pred_m     <= 1'b0;
+        idex_pstrong    <= 1'b0;
+        mac_armed         <= 1'b0;
+        agu_base_q        <= 32'd0;
+        au_addend_q       <= 32'd0;
+        r_s             <= 1'b0;   //running SR.S flag; resyncs to committed SR on first drain
+        r_m             <= 1'b0;   //running SR.M flag; resyncs to committed SR on first drain
+        r_q             <= 1'b0;   //running SR.Q flag; resyncs to committed SR on first drain
+        pr              <= 32'd0; //MACH/MACL reset inside u_mac_dsp
+        o_EXC_VALID          <= 1'b0;
+        o_EXC_CAUSE          <= EXC_NONE;
+        o_EXC_PC             <= 32'd0;
+        o_EXC_IN_DELAY_SLOT  <= 1'b0;
+        o_EXC_ACCESS_WRITE   <= 1'b0;
+        o_EXC_ACCESS_ADDR    <= 32'd0;
+        o_TRAPA_VALID        <= 1'b0;
+        o_TRAPA_IMM          <= 8'd0;
+        o_RTE_VALID          <= 1'b0;
+        o_SLEEP_VALID        <= 1'b0;
+        o_LDTLB_VALID        <= 1'b0;
+        o_RETIRE_VALID       <= 1'b0;
+        retire_int_defer     <= 1'b0;
+        o_RETIRE_PC          <= 32'd0;
+        o_RETIRE_INST        <= 16'd0;
+
+        o_RETIRE_GPR_WE      <= 1'b0;
+        o_RETIRE_GPR         <= 5'd0;
+        o_RETIRE_GPR_DATA    <= 32'd0;
+        o_RETIRE_GPR1_WE     <= 1'b0;
+        o_RETIRE_GPR1        <= 5'd0;
+        o_RETIRE_GPR1_DATA   <= 32'd0;
+        o_RETIRE_PART        <= 1'b0;
+    end
+    else begin if(cen) begin
+        //Event and trace outputs pulse for one enabled clock.
+        o_EXC_VALID         <= 1'b0;
+        o_EXC_ACCESS_WRITE  <= 1'b0;
+        o_TRAPA_VALID       <= 1'b0;
+        o_RTE_VALID         <= 1'b0;
+        o_SLEEP_VALID       <= 1'b0;
+        o_LDTLB_VALID       <= 1'b0;
+        o_RETIRE_VALID      <= 1'b0;
+        retire_int_defer    <= 1'b0;
+        o_RETIRE_GPR_WE     <= 1'b0;
+        o_RETIRE_GPR1_WE    <= 1'b0;
+
+        //External reset/exception control has priority over all internal advancement.
+        //ifid / fetch_pc / fetch_pending / fetch_drop moved to the railed capture block
+        //at the tail of this process (their redirect terms are folded into the rails).
+        if(i_REDIRECT_VALID) begin
+            idex          <= '0;
+            idex_is_data_agu <= 1'b0;
+            idex_is_data_idx <= 1'b0;
+            idex_pair4_agu   <= 1'b0;
+            idex_pair4_idx   <= 1'b0;
+            idex_br_dslot_agu <= 1'b0;
+            idex_br_dslot_idx <= 1'b0;
+            fwd_lane_a    <= FWD_NONE;
+            fwd_lane_b    <= FWD_NONE;
+            fwd_lane_st   <= FWD_NONE;
+            fwd_lane_a_agu<= FWD_NONE;
+            fwd_lane_b_agu<= FWD_NONE;
+            fwd_lane_a_idx<= FWD_NONE;
+            fwd_lane_b_idx<= FWD_NONE;
+            fwd_wbsel_a   <= 1'b0;
+            fwd_wbsel_b   <= 1'b0;
+            fwd_wbsel_st  <= 1'b0;
+            fwd_wbsel_a_agu <= 1'b0;
+            fwd_wbsel_b_agu <= 1'b0;
+            fwd_wbsel_a_idx <= 1'b0;
+            fwd_wbsel_b_idx <= 1'b0;
+            fwd_dep_a     <= 1'b0;
+            fwd_dep_b     <= 1'b0;
+            fwd_dep_st    <= 1'b0;
+            fwd_dep_a_agu <= 1'b0;
+            fwd_dep_b_agu <= 1'b0;
+            fwd_dep_a_idx <= 1'b0;
+            fwd_dep_b_idx <= 1'b0;
+            exma          <= '0;
+            mawb          <= '0;
+            fault_hold    <= 1'b0;
+            r_s           <= i_SR[1];   //SR.S (exception/RTE entry: resync running flags to committed SR)
+            r_m           <= i_SR[9];   //SR.M
+            r_q           <= i_SR[8];   //SR.Q
+            mac_armed         <= 1'b0;  //(u_mac_dsp drops what was not retired: i_CANCEL)
+        end
+        else begin
+            //WB is the sole normal commit point for registers and state events.
+            if(wb_valid) begin
+                if(mawb.fault) begin
+                    //Fault metadata identifies the instruction and delay-slot state.
+                    o_EXC_VALID         <= 1'b1;
+                    o_EXC_CAUSE         <= mawb.fault_cause;
+                    o_EXC_PC            <= mawb.pc;
+                    o_EXC_IN_DELAY_SLOT <= mawb.delay_slot;
+                    o_EXC_ACCESS_WRITE  <= mawb.fault_write;
+                    o_EXC_ACCESS_ADDR   <= mawb.fault_addr;
+                end
+                else begin
+                    //Write lane zero normally carries the instruction's main result.
+                    if(mawb.gpr0_we) begin
+                        if(mawb.gpr0_dst == 5'd0) gpr_r0_bank0 <= mawb.gpr0_data;
+                        if(mawb.gpr0_dst == 5'd8) gpr_r0_bank1 <= mawb.gpr0_data;
+                        o_RETIRE_GPR_WE   <= 1'b1;
+                        o_RETIRE_GPR      <= mawb.gpr0_dst;
+                        o_RETIRE_GPR_DATA <= mawb.gpr0_data;
+                    end
+                    //Write lane one carries address updates from pre/post addressing.
+                    if(mawb.gpr1_we) begin
+                        if(mawb.gpr1_dst == 5'd0) gpr_r0_bank0 <= mawb.gpr1_data;
+                        if(mawb.gpr1_dst == 5'd8) gpr_r0_bank1 <= mawb.gpr1_data;
+                        if(!mawb.gpr0_we) begin
+                            o_RETIRE_GPR_WE   <= 1'b1;
+                            o_RETIRE_GPR      <= mawb.gpr1_dst;
+                            o_RETIRE_GPR_DATA <= mawb.gpr1_data;
+                        end
+                        //SH-4 port: lane one always on its own trace port too (the trace bench)
+                        o_RETIRE_GPR1_WE   <= 1'b1;
+                        o_RETIRE_GPR1      <= mawb.gpr1_dst;
+                        o_RETIRE_GPR1_DATA <= mawb.gpr1_data;
+                    end
+                    //MACH/MACL commit inside u_mac_dsp, driven by mac_commit below.
+                    if(mawb.pr_we) pr <= mawb.pr_data;
+                    o_TRAPA_VALID <= mawb.event_trapa;
+                    o_TRAPA_IMM   <= mawb.trapa_imm;
+                    o_RTE_VALID   <= mawb.event_rte;
+                    o_SLEEP_VALID <= mawb.event_sleep;
+                    o_LDTLB_VALID <= mawb.event_ldtlb;
+                end
+
+                if(!mawb.fault) begin
+                    o_RETIRE_VALID <= 1'b1;
+                    o_RETIRE_PC    <= mawb.pc;
+                    o_RETIRE_INST  <= mawb.inst;
+                    o_RETIRE_PART  <= mawb.fpu_first;
+                    retire_int_defer <= mawb.dbr;    //slot still owed: defer acceptance
+                end
+            end
+
+            //MA/WB is a real stage register; WB commits the previous packet.
+            if(ma_complete) begin
+                mawb       <= ma_result;
+                mawb.valid <= exma.valid;
+            end
+            else begin
+                mawb <= '0;
+            end
+
+            //EX/MA advances after non-memory work or a completed memory response.
+            //EX/MA uses exma_allow as a direct clock-enable and loads ex_result
+            //unconditionally; only valid is gated by ex_advance, keeping the deep
+            //ex_advance cone off the exma data paths (notably exma.mem_op, which
+            //selects the DSP operand). A non-advancing slot is valid=0; the else
+            //memory state machine only runs when exma.valid is set, and every other
+            //consumer gates on exma.valid, so the data fields are don't-care.
+            //u_ma_seq owns data_req_sent / ma_second_access / ma_first_value and the
+            //phase-two request; this block keeps only the DSP arming state.
+            if(exma_allow) begin
+                exma             <= ex_result;
+                exma.valid       <= ex_advance;
+            end
+            //Latch the operands and the command as the multiply leaves MA (mac_capture
+            //implies ma_complete); it launches from dsp_a/dsp_b the next cycle, when
+            //exma already holds the next instruction.
+            mac_armed <= mac_capture;
+            if(mac_capture) begin
+                dsp_a      <= mac_operand_a;
+                dsp_b      <= mac_operand_b;
+                dsp_acc    <= exma.mac_cmd == MAC_ACCUM_L || exma.mac_cmd == MAC_ACCUM_W;
+                dsp_full   <= exma.mac_cmd == MAC_DMULS_L || exma.mac_cmd == MAC_DMULU_L;
+                dsp_word   <= exma.mac_cmd == MAC_MULS_W || exma.mac_cmd == MAC_MULU_W ||
+                              exma.mac_cmd == MAC_ACCUM_W;
+                dsp_signed <= !(exma.mac_cmd == MAC_MULU_W || exma.mac_cmd == MAC_DMULU_L);
+                dsp_sat    <= exma.mac_saturate;
+            end
+
+            //(the running SR.T, r_t and its copies: their own block after this one, r_t_d)
+
+            //Running SR.S/M/Q latches - same model as r_t (deposit leaving EX, hold across
+            //bubbles, resync to committed SR on drain). SETS/CLRS (S) and DIV0S/DIV0U/DIV1
+            //(M/Q) all produce in EX, so unlike r_t there is no byte-RMW (MA) producer. Drain
+            //listed first so an EX write the same edge wins (newest). Closes the 2-ahead hole
+            //that the old i_SR+exma forward still left open for S/M/Q (would mis-run a cacheable
+            //DIV1 or MAC chain at 2-apart spacing - the same flavor as the cached DT;BF bug).
+            if(!exma.valid && !mawb.valid) begin r_s <= i_SR[1]; r_m <= i_SR[9]; r_q <= i_SR[8]; end
+            if(ex_advance && idex.s_write_decode) r_s <= idex.s_decode_value;
+            if(ex_advance && div_mq_we[1])        r_m <= div_mq_data[1];
+            if(ex_advance && div_mq_we[0])        r_q <= div_mq_data[0];
+
+            //RTE flag deposit AT THE RTE'S OWN EX EXIT: the manual orders the restore
+            //BEFORE the delay slot (sw manual 8.2.53 p.241 - "the slot uses the SR
+            //restored"), so RTE deposits the SSR flags like any EX flag writer and the
+            //slot (next in EX) reads them restored. This also fixes the ibara stale-T
+            //wrong-branch bug (hs3_interrupt_tbit_bug.md): a handler's T/S/M/Q clobber
+            //leaked into the first post-RTE consumer, one cycle ahead of the drain
+            //resync. A same-edge ALU deposit cannot coexist (one packet in EX); a later
+            //kill of the RTE heals through the i_REDIRECT_VALID resync above.
+            if(ex_advance && idex.event_rte) begin
+                r_s <= i_SSR[1];
+                r_m <= i_SSR[9];
+                r_q <= i_SSR[8];
+            end
+
+            //ID/EX uses idex_allow as a direct clock-enable and loads operands
+            //unconditionally; only valid is gated by id_issue. This keeps the deep
+            //id_issue cone off the 32-bit operand data paths (it previously selected
+            //the bubble-clear mux). An unissued slot is valid=0, and every consumer
+            //gates on idex.valid, so its data fields are don't-care.
+            if(idex_allow) begin
+                idex             <= id_decode;
+                idex.valid       <= id_issue;
+                idex.is_data     <= id_issue && (id_decode.mem_op != MEM_NONE);  //AGU select, pre-decoded in ID (mirrors valid)
+                //AGU addend gate, pre-decoded in ID: base-only modes (REG/POSTINC/MAC, and NONE)
+                //NULL the addend, all others FORCE it. Registered so the EX addr_op decode leaves the
+                //idex.addr_op -> AGU i_AGU_B/o_ADDR carry cone (the 5 ns bram_addr path). See 1a/1b.
+                //Branches (addr_op NONE) reuse the gate for their EARLY TARGET: PC-relative
+                //forms and BRAF/BSRF add the immediate (target / pc+4) to the base (0 / Rn);
+                //JMP/JSR/RTS/RTE take the base alone.
+                idex.agu_en_mode <= (id_decode.addr_op == ADDR_NONE) ? {1'b0, id_br_addend} :
+                                    (id_decode.addr_op == ADDR_REG     ||
+                                     id_decode.addr_op == ADDR_POSTINC ||
+                                     id_decode.addr_op == ADDR_MAC) ? 2'd0 : 2'd1;
+                idex.br_mode     <= id_issue ? id_br_mode : 2'd0;
+                //Prediction: checked in EX unless this is the slot of a branch that is taken at this edge (then the
+                //branch has checked it, or redirects); a pair's first half leaves it to the second.
+                idex_pred        <= id_issue && ifid.pred && !id_split_first &&
+                                    !(branch_event && branch_delayed && branch_taken) &&
+                                    !(split_q && split_slot && split_taken);
+                idex_pred_m      <= ifid.pred && !id_decode.branch_delayed &&
+                                    (id_decode.branch_op == BR_BT || id_decode.branch_op == BR_BF) &&
+                                    (ifid_ptgt == id_bt_tgt[31:1]);
+                idex_pstrong     <= ifid_pstrong;
+                idex_pr          <= pr_id;
+                //preserved AGU-only duplicate: same cone as idex.is_data above
+                idex_is_data_agu <= id_issue && (id_decode.mem_op != MEM_NONE);
+                idex_is_data_idx <= id_issue && (id_decode.mem_op != MEM_NONE);
+                idex_pair4_agu   <= id_issue && id_pair4;
+                idex_pair4_idx   <= id_issue && id_pair4;
+                idex_br_dslot_agu <= id_decode.branch_delayed;
+                idex_br_dslot_idx <= id_decode.branch_delayed;
+                //Pre-decoded address-update addend (see au_addend_q declaration).
+                au_addend_q <= (id_decode.addr_op == ADDR_PREDEC)  ? (~id_mem_step + 32'd1) :
+                               (id_decode.addr_op == ADDR_POSTINC) ? id_mem_step :
+                               (id_decode.addr_op == ADDR_MAC)     ?
+                                   ((id_decode.src_a_id == id_decode.src_b_id)
+                                        ? {id_mem_step[30:0], 1'b0} : id_mem_step) :
+                               32'd0;
+                //Slot marking, same edge its branch resolves in EX (a delayed branch
+                //cannot leave EX without the slot issuing - see ex_complete). The taken
+                //bit rides the PACKET: shared in-flight state was cleared by an older
+                //NOT-taken pair's slot commit (the vec_0 wrong-resume bug).
+                if(id_issue && branch_event && branch_delayed) begin
+                    idex.delay_slot <= 1'b1;
+                    idex.pair_taken <= branch_taken;
+                    //Illegal-slot law (sw manual section 8, Delay_Slot): every
+                    //PC-changer - BF/BT/BRA/BSR/JMP/JSR/RTS/RTE/TRAPA/BF-S/BT-S/
+                    //BRAF/BSRF - faults BEFORE execution in a delay slot. Degrade
+                    //to a plain illegal op (branch/event effects neutralized); the
+                    //delay_slot flag just set maps it to EV_ILLEGAL_SLOT (0x1A0).
+                    if(id_decode.branch_op != BR_NONE || id_decode.event_trapa) begin
+                        idex.illegal        <= 1'b1;
+                        idex.branch_op      <= BR_NONE;
+                        idex.branch_delayed <= 1'b0;
+                        idex.event_rte      <= 1'b0;
+                        idex.event_trapa    <= 1'b0;
+                    end
+                end
+                //SH-4 port: the second half of a micro-op pair whose first half was a slot
+                //is the rest of the slot (its successor is the branch's).
+                if(id_issue && split_q && split_slot) begin
+                    idex.delay_slot <= 1'b1;
+                    idex.pair_taken <= split_taken;
+                end
+            end
+            //Operand captures on the PER-CLUSTER idex_allow duplicates (identical value,
+            //placement-local enables). Written after the main load so they own the field.
+            if(idex_allow_opa) idex.src_a_value <= id_src_a_value;
+            if(idex_allow_opb) begin
+                idex.src_b_value <= id_src_b_value;
+                idex.store_value <= id_store_value;
+            end
+
+            //AGU base shadow load. agu_base_q is the registered i_AGU_A base (the fetch PC rides the
+            //separate i_FETCH_PC mux, so this carries ONLY the data EA base / MAC/RMW 2nd-access addr):
+            //  1. MAC/RMW 2nd access (EA2 / RMW write addr) - rides the REGISTERED exma field, NOT the
+            //     live AGU output (keeps idex.addr_op->o_ADDR off this load, Route A). That cycle is
+            //     always a stall (exma incomplete -> idex_allow=0), so it is caught here first. NOTE:
+            //     TAS.B (BYTE_TST) is excluded here and instead HOLDS its base (else branch below).
+            //  2. Otherwise, on an advance, load id_src_a_value (the fresh EA base); a stalled data op
+            //     holds (idex_allow=0). Non-data instrs load a harmless base (unused, i_USE_BASE=0).
+            //CE/select are the railed picks (lp_agu_ce / rl_agu_hold): hold-load wins,
+            //else an idex_allow advance loads the fresh EA base - same priority as the
+            //old if/else-if chain, with do_*_valid on ONE final LUT of the CE.
+            if(agu_ce)
+                agu_base_q <= agu_hold_sel ? (agu_hold_mac ? exma.mem_addr_second
+                                                           : exma.mem_addr)
+                                           : id_src_a_value;
+
+            //EX-head forward state. Lanes latch at issue. fwd_wbsel_* REGISTERS the
+            //"read the WB view" pick so the operand/AGU mux selects are single FFs:
+            //set at issue for a load release (id_lane == FWD_WB), or at the
+            //producer's drain edge (exma_allow under a held consumer; self-holds).
+            //The shadow captures the mawb word on the first wbsel cycle (reg->reg,
+            //CE from FFs only); fwd_dep_* = wbsel one held-cycle later flips the
+            //fold from the one-live-cycle mawb word to the parked shadow. The deep
+            //idex_allow/exma_allow cones ride ONLY these 1-bit Ds.
+            if(!fwd_dep_a  && fwd_wbsel_a ) fwd_shadow_a  <= fwd_mawb_word_a;
+            if(!fwd_dep_b  && fwd_wbsel_b ) fwd_shadow_b  <= fwd_mawb_word_b;
+            if(!fwd_dep_st && fwd_wbsel_st) fwd_shadow_st <= fwd_mawb_word_st;
+            if(idex_allow) begin
+                fwd_lane_a      <= id_lane_a;
+                fwd_lane_b      <= id_lane_b;
+                fwd_lane_st     <= id_lane_st;
+                fwd_lane_a_agu  <= id_lane_a;
+                fwd_lane_b_agu  <= id_lane_b;
+                fwd_lane_a_idx  <= id_lane_a;
+                fwd_lane_b_idx  <= id_lane_b;
+                fwd_wbsel_a     <= id_lane_a  == FWD_WB;
+                fwd_wbsel_b     <= id_lane_b  == FWD_WB;
+                fwd_wbsel_st    <= id_lane_st == FWD_WB;
+                fwd_wbsel_a_agu <= id_lane_a  == FWD_WB;
+                fwd_wbsel_b_agu <= id_lane_b  == FWD_WB;
+                fwd_wbsel_a_idx <= id_lane_a  == FWD_WB;
+                fwd_wbsel_b_idx <= id_lane_b  == FWD_WB;
+                fwd_dep_a       <= 1'b0;
+                fwd_dep_b       <= 1'b0;
+                fwd_dep_st      <= 1'b0;
+                fwd_dep_a_agu   <= 1'b0;
+                fwd_dep_b_agu   <= 1'b0;
+                fwd_dep_a_idx   <= 1'b0;
+                fwd_dep_b_idx   <= 1'b0;
+            end
+            else begin
+                //held consumer: the drain edge switches the port to the WB view
+                if(fwd_lane_a  != FWD_NONE && exma_allow) begin
+                    fwd_wbsel_a <= 1'b1; fwd_wbsel_a_agu <= 1'b1; fwd_wbsel_a_idx <= 1'b1; end
+                if(fwd_lane_b  != FWD_NONE && exma_allow) begin
+                    fwd_wbsel_b <= 1'b1; fwd_wbsel_b_agu <= 1'b1; fwd_wbsel_b_idx <= 1'b1; end
+                if(fwd_lane_st != FWD_NONE && exma_allow) fwd_wbsel_st <= 1'b1;
+                if(fwd_wbsel_a ) begin fwd_dep_a  <= 1'b1; fwd_dep_a_agu <= 1'b1; fwd_dep_a_idx <= 1'b1; end
+                if(fwd_wbsel_b ) begin fwd_dep_b  <= 1'b1; fwd_dep_b_agu <= 1'b1; fwd_dep_b_idx <= 1'b1; end
+                if(fwd_wbsel_st) fwd_dep_st <= 1'b1;
+            end
+
+            //Recognized WB fault kills younger packets and blocks further requests.
+            //u_ma_seq clears its own state from ma_flush (= this same condition).
+            //ifid / fetch_drop moved to the railed capture block below (folded in).
+            if(wb_valid && mawb.fault) begin
+                idex          <= '0;
+                idex_is_data_agu <= 1'b0;
+                idex_is_data_idx <= 1'b0;
+                idex_pair4_agu   <= 1'b0;
+                idex_pair4_idx   <= 1'b0;
+                idex_br_dslot_agu <= 1'b0;
+                idex_br_dslot_idx <= 1'b0;
+                fwd_lane_a    <= FWD_NONE;
+                fwd_lane_b    <= FWD_NONE;
+                fwd_lane_st   <= FWD_NONE;
+                fwd_lane_a_agu<= FWD_NONE;
+                fwd_lane_b_agu<= FWD_NONE;
+                fwd_lane_a_idx<= FWD_NONE;
+                fwd_lane_b_idx<= FWD_NONE;
+                fwd_wbsel_a   <= 1'b0;
+                fwd_wbsel_b   <= 1'b0;
+                fwd_wbsel_st  <= 1'b0;
+                fwd_wbsel_a_agu <= 1'b0;
+                fwd_wbsel_b_agu <= 1'b0;
+                fwd_wbsel_a_idx <= 1'b0;
+                fwd_wbsel_b_idx <= 1'b0;
+                fwd_dep_a     <= 1'b0;
+                fwd_dep_b     <= 1'b0;
+                fwd_dep_st    <= 1'b0;
+                fwd_dep_a_agu <= 1'b0;
+                fwd_dep_b_agu <= 1'b0;
+                fwd_dep_a_idx <= 1'b0;
+                fwd_dep_b_idx <= 1'b0;
+                exma          <= '0;
+                mawb          <= '0;
+                mac_armed     <= 1'b0;  //a multiply captured behind the fault does not launch
+                fault_hold    <= 1'b1;
+            end
+        end
+
+        //IF/ID + fetch-slot captures, RAILED. One flat CE / data select per register,
+        //picked from the rl_* composition rails in two LUT levels (lp_* nets) - the old
+        //redirect-branch / branch-clear / accept / issue / fault writes above are ALL
+        //folded into these rails with their priorities preserved. Placed last in the
+        //process, replacing the last-write-wins overrides it absorbs.
+        //ifid data fields ride ifid_ld only (zero loads '0); fetch_pc selects external
+        //redirect > branch target > pc+2; fetch_pending_pc pipelines the OLD fetch_pc
+        //this same edge (NBA), as before.
+        //IF/ID valid/data SPLIT: only the valid bit needs the zero arm (redirect / WB
+        //fault / branch clear / issue drain) - every data-field consumer is gated on
+        //ifid.valid (or reads junk harmlessly: the GPR read-ahead, hazard terms under
+        //id_issue). The 89-bit data cluster rides the load-only enable (a placement-
+        //local keep duplicate), halving the deep CE net's fanout.
+        if(ifid_zero)    ifid.valid <= 1'b0;
+        else if(ifid_ld || pair_serve) ifid.valid <= 1'b1;
+        if(pair_serve_dat) begin
+            //Held sibling insert: register-sourced, exclusive with the response insert.
+            ifid.pc          <= pair_pc;
+            ifid.inst        <= pair_inst;
+            ifid.fetch_fault <= 1'b0;     //a pair is never captured from a faulted response
+            ifid.delay_slot  <= 1'b0;
+            ifid.pd          <= pair_pd;
+            ifid.pred        <= pair_pred;
+            ifid_ptgt        <= pair_ptgt;
+            ifid_pstrong     <= pair_pstrong;
+        end
+        else if(ifid_ld_dat) begin
+            ifid.pc          <= tgt_pend ? fetch_pc : fetch_pending_pc; //a tagged target's PC is fetch_pc itself (lagging)
+            ifid.inst        <= i_rsp_inst;
+            ifid.fetch_fault <= i_rsp_fault;
+            ifid.delay_slot  <= 1'b0;
+            ifid.pd          <= pd_fetch; //predecoded source routing rides the instruction
+            ifid.pred        <= bp_p1_ok;
+            ifid_ptgt        <= bq_tgt;
+            ifid_pstrong     <= bq_strong;
+        end
+
+        //Fetch-pair slot: kill > capture > serve-consume. A tagged-target capture at its
+        //branch's redirect edge wins over the branch clear (the held wrong-path pair dies,
+        //the target's sibling takes the slot); pair_capture is 0 on every untagged clear.
+        if(i_REDIRECT_VALID || wb_fault_kill) pair_ready <= 1'b0;
+        else if(pair_capture)                 pair_ready <= 1'b1;
+        else if(ifid_clr)                     pair_ready <= 1'b0;
+        else if(pair_serve)                   pair_ready <= 1'b0;
+        if(pair_capture) pair_pred <= bp_p2_ok;
+        pair_s         <= pair_capture;
+        pair_pc_c      <= fetch_pc_eff;    //= the sibling's PC (see the rails invariant)
+        pair_inst_c    <= i_rsp_sib;
+        pair_pd_c      <= pd_fetch_sib;
+        pair_ptgt_c    <= bq_tgt;
+        pair_pstrong_c <= bq_strong;
+        pair_pc_h      <= pair_pc;
+        pair_inst_h    <= pair_inst;
+        pair_pd_h      <= pair_pd;
+        pair_ptgt_h    <= pair_ptgt;
+        pair_pstrong_h <= pair_pstrong;
+        //Prediction state. The entry of the fetch being fired; the target still to be asked for.
+        if(i_req_fire) begin
+            bq_first  <= !br_spec && bt_hit && (bt_meta_q[8] == bp_key[1]);
+            bq_second <= !br_spec && bt_hit && bt_meta_q[8] && !bp_key[1];
+        end
+        bq_s        <= i_req_fire;
+        bq_strong_c <= bt_meta_q[9];
+        bq_tgt_c    <= bt_tgt_q;
+        bq_strong_h <= bq_strong;
+        bq_tgt_h    <= bq_tgt;
+        if(i_REDIRECT_VALID || wb_fault_kill || redir_eff || tgt_fire) arm_v <= 1'b0;
+        else if(bp_fire && arm_v)                                       arm_v <= 1'b0;
+        else if((ifid_ld && bp_p1_ok && !i_req_fire) || bp_p2_ok) arm_v <= 1'b1;
+        arm_s     <= !(i_REDIRECT_VALID || wb_fault_kill || redir_eff || tgt_fire) && !(bp_fire && arm_v) &&
+                     ((ifid_ld && bp_p1_ok && !i_req_fire) || bp_p2_ok);
+        arm_tgt_c <= bq_tgt;
+        arm_tgt_h <= arm_tgt;
+        if(bp_cancel) begin
+            ifid.pred <= 1'b0;
+            pair_pred <= 1'b0;
+        end
+
+        if(fpc_ce)  fetch_pc <= i_REDIRECT_VALID ? i_REDIRECT_PC :
+                                fpc_selbr        ? redir_target :
+                                bp_fire          ? bp_tgt :
+                                                   fetch_pc + (fpc_lag ? 32'd4 : 32'd2);
+        //fpc_lag: set by an early-target fire (fetch_pc <= target = the address just
+        //fetched), cleared by any other fetch_pc load. Same CE as fetch_pc.
+        if(fpc_ce) begin
+            fpc_lag     <= !i_REDIRECT_VALID && ((tgt_fire && !tgt_pend) || (bp_fire && !fpc_selbr));
+            fpc_lag_agu <= !i_REDIRECT_VALID && ((tgt_fire && !tgt_pend) || (bp_fire && !fpc_selbr));
+            fpc_lag_idx <= !i_REDIRECT_VALID && ((tgt_fire && !tgt_pend) || (bp_fire && !fpc_selbr));
+        end
+        if(fp_ce)   fetch_pending <= i_req_fire;
+        fpp_s <= i_req_fire;                           //fetch_pending_pc <= bp_key on a fire
+        fpp_c <= bp_key;                               //(an early target's PC is fetch_pc, see ifid.pc)
+        fpp_h <= fetch_pending_pc;
+        if(drop_ce) fetch_drop <= drop_d;
+        //tgt_pend: the outstanding fetch is the EX branch's target. Set by a tagged fire,
+        //cleared at its accept, killed with the fetch on any flush or the stale-T guard.
+        if(i_REDIRECT_VALID || wb_fault_kill || tgt_kill) begin
+            tgt_pend     <= 1'b0;
+            tgt_open     <= 1'b0;
+        end
+        else if(fp_ce) begin
+            tgt_pend     <= tgt_fire;
+            tgt_open     <= tgt_fire && redir_eff;         //fired AT the redirect edge: open at once
+        end
+        else if(redir_eff && tgt_pend) begin
+            tgt_open     <= 1'b1;                          //fired earlier (stalled branch): open now
+        end
+        //Armed early-target class (three cluster copies, one D). Loaded with the issuing
+        //branch's class unless the same edge's EA2 hold-load takes agu_base_q instead;
+        //cleared by a later hold-load (base clobbered -> late path), by the target fire
+        //(one early fetch per branch; tgt_pend then guards the redirect), and by kills.
+        if(i_REDIRECT_VALID || wb_fault_kill) begin
+            br_mode_q   <= 2'd0;
+            br_mode_agu <= 2'd0;
+            br_mode_idx <= 2'd0;
+        end
+        else if(idex_allow) begin
+            br_mode_q   <= (agu_hold_sel || !id_issue) ? 2'd0 : id_br_mode;
+            br_mode_agu <= (agu_hold_sel || !id_issue) ? 2'd0 : id_br_mode;
+            br_mode_idx <= (agu_hold_sel || !id_issue) ? 2'd0 : id_br_mode;
+        end
+        else if(agu_hold_sel || tgt_fire) begin
+            br_mode_q   <= 2'd0;
+            br_mode_agu <= 2'd0;
+            br_mode_idx <= 2'd0;
+        end
+        //ifid.valid cluster copies (same rails as the IF/ID valid bit above).
+        //(SH-4 port: the copies are "valid and not pred", the slot-secured gate of br_spec's copies.)
+        if(ifid_zero) begin
+            ifid_valid_agu <= 1'b0;
+            ifid_valid_idx <= 1'b0;
+        end
+        else if(ifid_ld || pair_serve) begin
+            ifid_valid_agu <= bp_cancel || !(pair_serve ? pair_pred : bp_p1_ok);
+            ifid_valid_idx <= bp_cancel || !(pair_serve ? pair_pred : bp_p1_ok);
+        end
+        else if(bp_cancel) begin
+            ifid_valid_agu <= ifid.valid;
+            ifid_valid_idx <= ifid.valid;
+        end
+        //agu_base_own (sim reference for the br_spec assertion; no synthesized load):
+        //agu_base_q was loaded with idex's own ID base at the last agu_ce.
+        if(i_REDIRECT_VALID || wb_fault_kill) agu_base_own <= 1'b0;
+        else if(agu_ce)                       agu_base_own <= !agu_hold_sel;
+        if(i_REDIRECT_VALID || wb_fault_kill || idex_allow) tgt_fired_q <= 1'b0;
+        else if(tgt_fire)                                   tgt_fired_q <= 1'b1;
+    end end
+end
+
+//Running SR.T (r_t, and its copies for the branch's AGU and index clusters). Each leaving instruction deposits its T
+//at its own boundary so the next EX reads r_t as a plain register (no forward), and it holds across bubbles. A drained
+//pipeline (nothing in MA/WB) resyncs to the committed SR.T; ALU/compare T is known leaving EX; byte-RMW and FCMP T only
+//when leaving MA. The newest write wins when several land the same edge: a redirect's resync, then RTE's SSR.T (it
+//deposits at its own EX exit: the manual orders the restore before the delay slot, sw manual 8.2.53 p.241), EX's T,
+//MA's, the drain's.
+//2026-12-05: the choice made in the order the writers' values arrive. An EX magnitude compare's T (t_mag) is chosen
+//last, at the register; before it EX's other T or an FCMP's (t_pre), which come late too; before them the rest (t_base).
+//
+//THE ADVANCE RAILS (2026-12-05, s23's CPU clock: -0.250 ns). Two late inputs carry the operand cache's hit into the
+//advance loop: ma_complete (the hit response, rsp_hit_d) and ex_data_req_accept (the cache taking EX's request, its
+//ready behind the same hit). From them to T, and to the IF/ID packet's load selects, were 4-5 LUT levels (the stall:
+//exma_allow, idex_allow, i_rsp_ready / ex_advance, then the selects), every failing path of s23's CPU clock. Here
+//each of those selects is made four times, the two inputs fixed at 0 and 1 (rail {mc, acc}), from the early terms,
+//and the two pick the rail in one LUT at the end. Exact whatever else is late: the rail picked is the one made with
+//the true values (Shannon), the same expressions as the originals, which stay for everything else; sim-checked below
+//against them every clock (and T against r_t_ref's original order).
+logic   [3:0]   rl_t_pre, rl_t_mag_we, rl_ifid_ld, rl_pair_serve;
+genvar g_rl;   //(Quartus 17: a generate region, the genvar outside it)
+generate for(g_rl = 0; g_rl < 4; g_rl = g_rl + 1) begin : g_adv_rail
+    localparam MC = (g_rl >= 2), ACC = (g_rl % 2 == 1);    //rail g_rl = {mc, acc} (1-bit compares)
+    wire exma_allow_r  = !exma.valid || MC;
+    wire id_hazard_r   = id_hazard_early || (hz_ld_exma_hit && !MC);
+    wire ex_complete_r = (!idex.valid || !idex.branch_delayed || (ifid.valid && !id_hazard_r)) &&
+                         (!(early_d_req_base && exma_allow_r) || ACC);
+    wire idex_allow_r  = !idex.valid || (ex_complete_r && exma_allow_r);
+    wire id_issue_r    = ifid.valid && idex_allow_r && !id_hazard_r && !fault_hold && !wb_kill_issue &&
+                         !(btbf_cancel_base && exma_allow_r);
+    wire id_consume_r  = id_issue_r && !id_split_first;
+    wire split_keep_r  = id_issue_r && id_split_first;
+    wire ex_advance_r  = idex.valid && ex_complete_r && exma_allow_r && !wb_kill_issue;
+    wire redir_eff_r   = (ex_advance_r && idex.branch_op != BR_NONE && branch_taken && !pred_ok_nd && !pred_ok_d) ||
+                         (ex_advance_r && ex_repair);
+    wire i_rsp_ready_r = fetch_pending &&
+                         (fetch_drop || ((!ifid.valid || id_consume_r) && !pair_ready && !(tgt_pend && !tgt_open)) ||
+                          i_REDIRECT_VALID || (redir_eff_r && !(split_keep_r && tgt_pend)));
+    wire ifid_clr_u_r  = redir_eff_r && !tgt_pend;
+    (* keep *) wire ifid_ld_r = !i_REDIRECT_VALID && !wb_fault_kill && !ifid_clr_u_r &&
+                                i_rsp_valid && i_rsp_ready_r && !fetch_drop;
+    (* keep *) wire pair_serve_r = pair_ready && !i_REDIRECT_VALID && !wb_fault_kill && !redir_eff_r &&
+                                   (!ifid.valid || id_consume_r);
+    wire t_rte_r   = ex_advance_r && idex.event_rte;
+    wire t_ex_we_r = !i_REDIRECT_VALID && !t_rte_r && ex_advance_r && alu_t_we;
+    wire t_ma_we_r = MC && exma.valid && !exma.fault && !wb_fault_pending && ma_result.t_we;
+    wire t_fc_we_r = !i_REDIRECT_VALID && !t_rte_r && t_ma_we_r && exma.fpu_op == FOP_ARITH && fpu_is_fcmp(exma.inst);
+    wire t_base_r  = i_REDIRECT_VALID ? i_SR[0] : t_rte_r ? i_SSR[0] :
+                     (t_ma_we_r && exma.mem_op == MEM_RMW) ? ma_result.t_data :
+                     (!exma.valid && !mawb.valid) ? i_SR[0] : r_t;
+    (* keep *) wire t_pre_r    = t_ex_we_r ? t_ex_rest : t_fc_we_r ? fcmp_t : t_base_r;
+    (* keep *) wire t_mag_we_r = t_ex_we_r && cmp_mag;
+    assign rl_ifid_ld[g_rl]    = ifid_ld_r;
+    assign rl_pair_serve[g_rl] = pair_serve_r;
+    assign rl_t_pre[g_rl]      = t_pre_r;
+    assign rl_t_mag_we[g_rl]   = t_mag_we_r;
+end endgenerate
+wire    [1:0]   adv_late = {ma_complete, ex_data_req_accept};
+assign  ifid_ld_dat    = rl_ifid_ld[adv_late];
+assign  pair_serve_dat = rl_pair_serve[adv_late];
+assign  ifid_ld_hz     = rl_ifid_ld[adv_late];
+assign  pair_serve_hz  = rl_pair_serve[adv_late];
+//T: the rails pick t_pre and t_mag_we; t_mag (EX's own late compare) stays last, at the register.
+(* keep *) wire t_pre    = rl_t_pre[adv_late];
+(* keep *) wire t_mag_we = rl_t_mag_we[adv_late];
+wire            r_t_d    = t_mag_we ? t_mag : t_pre;
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        r_t     <= 1'b0;   //reset matches SR.T = 0
+        r_t_agu <= 1'b0;
+        r_t_idx <= 1'b0;
+    end
+    else if(cen) begin
+        r_t     <= r_t_d;
+        r_t_agu <= r_t_d;
+        r_t_idx <= r_t_d;
+    end
+end
+// synthesis translate_off
+//the order above against the original's statements, every clock: EX's T from the selector (alu_t_value), MA's from
+//ma_result (whose FCMP T is fcmp_t: its operands are checked against the scalar port's where they are made)
+logic           r_t_ref;
+always_comb begin
+    r_t_ref = r_t;
+    if(i_REDIRECT_VALID) r_t_ref = i_SR[0];
+    else begin
+        if(!exma.valid && !mawb.valid) r_t_ref = i_SR[0];
+        if(ma_complete && exma.valid && !exma.fault && !wb_fault_pending &&
+           (exma.mem_op == MEM_RMW || (exma.fpu_op == FOP_ARITH && fpu_is_fcmp(exma.inst))) && ma_result.t_we)
+            r_t_ref = ma_result.t_data;
+        if(ex_advance && alu_t_we) r_t_ref = alu_t_value;
+        if(ex_advance && idex.event_rte) r_t_ref = i_SSR[0];
+    end
+end
+always_ff @(posedge i_CLK) begin
+    if(i_RST_n && cen && r_t_d !== r_t_ref)
+        $fatal(1, "the running T's next value differs from the original order: r_t_d=%b ref=%b", r_t_d, r_t_ref);
+    if(i_RST_n && cen && ex_advance && alu_t_we && t_ex !== alu_t_value)
+        $fatal(1, "EX's T differs from the selector's: t_ex=%b alu_t_value=%b alu_op=%0d", t_ex, alu_t_value, idex.alu_op);
+    //the advance rails' picks against the originals (they are the same expressions, the late inputs fixed)
+    if(i_RST_n && cen && (ifid_ld_dat !== ifid_ld || ifid_ld_hz !== ifid_ld ||
+                          pair_serve_dat !== pair_serve || pair_serve_hz !== pair_serve))
+        $fatal(1, "an advance rail's pick differs from the original: ifid_ld=%b/%b pair_serve=%b/%b (mc=%b acc=%b)",
+               ifid_ld_dat, ifid_ld, pair_serve_dat, pair_serve, ma_complete, ex_data_req_accept);
+end
+// synthesis translate_on
+
+endmodule
+
+/* verilator lint_off DECLFILENAME */
+
+/*
+    MA-stage memory-access sequencer.
+
+    Owns the second-access phase and drives the single D bus request port. Every
+    memory op issues its FIRST access from EX (i_EX_REQ). For MAC.W/MAC.L and the
+    byte RMW ops this sequencer then issues the SECOND access from the held MA
+    packet: the MAC second read (mem_addr_second) or the RMW write (mem_addr).
+    TST.B has no write, so it captures the byte and retires with no second request.
+
+    The EX first access and the MA second access are mutually exclusive - EX is
+    blocked (exma_allow = 0) while this packet holds the stage - so the request is
+    a parallel phase-select, never a priority overlay. See SH3 Fig 10.29/10.35/10.37.
+*/
+
+module ma_seq import int_pipe_pkg::*; #(
+    parameter        BIG_ENDIAN = 1'b1
+) (
+    /* CLOCK AND ENABLE */
+    input   wire            i_CLK,
+    input   wire            i_RST_n,
+    input   wire            i_CEN,
+
+    /* PIPELINE CONTROL */
+    input   wire            i_ADVANCE,      //EX/MA loads a new packet this edge (exma_allow)
+    input   wire            i_FLUSH,        //redirect or recognized WB fault: drop state
+
+    /* EX PRIMARY (FIRST) REQUEST */
+    input   dbus_req_pkt_t  i_EX_REQ,       //assembled in EX; .valid gates the first access
+    input   wire            i_EX_VALID,     //i_EX_REQ.valid (early_d_req_valid)
+    output  wire            o_EX_ACCEPT,    //first access accepted with the EX/MA edge
+
+    /* HELD MA PACKET CONTEXT (SECOND ACCESS) */
+    input   wire            i_MA_ACTIVE,    //exma valid, fault-free, not flushing
+    input   mem_op_t        i_MA_OP,
+    input   byte_op_t       i_MA_BYTE_OP,
+    input   mem_size_t      i_MA_SIZE,
+    input   wire    [31:0]  i_MA_ADDR,      //RMW write / MAC first-read address
+    input   wire    [31:0]  i_MA_ADDR2,     //MAC second-read address
+    input   wire    [7:0]   i_MA_IMM,       //RMW immediate byte (exma.mac_b[7:0])
+    input   wire    [31:0]  i_MA_CAPTURE,   //value latched on the first response
+
+    /* D-BUS HANDSHAKE / RESPONSE */
+    input   wire            i_REQ_READY,    //cache accept (the muxed L-bus ready; D whenever
+                                            //a D request is up - l_is_data holds then)
+    input   wire            i_RSP_VALID,    //cache D response delivered this cycle
+    input   wire            i_RSP_FAULT,
+
+    /* OUTPUTS */
+    output  dbus_req_pkt_t  o_REQ,          //unified request to the single D bus port
+    output  wire            o_SECOND,       //second access in progress (phase)
+    output  wire            o_SECOND_AGU,   //AGU-only preserved duplicate of o_SECOND
+    output  wire            o_SECOND_IDX,   //cache-index-slice preserved duplicate of o_SECOND
+    output  wire            o_REQ_SENT,     //request accepted, response still pending
+    output  wire            o_REQ_SENT_AGU, //AGU-only preserved duplicate of o_REQ_SENT
+    output  wire            o_REQ_SENT_IDX, //cache-index-slice preserved duplicate
+    output  wire    [31:0]  o_FIRST_VALUE   //captured first operand / original RMW byte
+);
+
+logic           second_access;  //0 = first access, 1 = second access (MAC read2 / RMW write)
+logic           req_sent;       //a request has been accepted; response is pending
+logic   [31:0]  first_value;    //first MAC operand or original RMW byte
+
+//Manual register duplication for the AGU control cone. second_access fans out to ~112
+//loads; preserve stops Quartus merging these copies back into the originals, so the
+//fitter can place them beside the AGU half-cycle (cen_p->cen_n) i_USE_BASE / i_EN_MODE
+//nets. D-cones mirror the originals exactly; only the AGU loads their Q outputs.
+//The _idx pair feeds ONLY the cache-index slice twin (int_pipe l_addr_idx cone).
+(* preserve *) logic    second_access_agu;
+(* preserve *) logic    req_sent_agu;
+(* preserve *) logic    second_access_idx;
+(* preserve *) logic    req_sent_idx;
+
+//Scalar handshake products. Each next-state below composes the ORIGINAL nested-if
+//priority exactly: capture beats fire beats hold, advance reloads, flush clears.
+logic           data_resp, ex_accept, fire, cap;
+logic           req_sent_nx, second_nx, fv_ce;
+
+//Second access is valid only in phase two, for MAC reads or non-TST RMW writes.
+wire    ma_req_valid = i_MA_ACTIVE && !req_sent && second_access &&
+                       (i_MA_OP == MEM_MAC ||
+                        (i_MA_OP == MEM_RMW && i_MA_BYTE_OP != BYTE_TST));
+
+//RMW phase-two write data: modify the captured byte, replicate, enable one lane.
+logic   [7:0]   rmw_byte;
+always_comb begin
+    case(i_MA_BYTE_OP)
+        BYTE_AND: rmw_byte = first_value[7:0] & i_MA_IMM;
+        BYTE_OR:  rmw_byte = first_value[7:0] | i_MA_IMM;
+        BYTE_XOR: rmw_byte = first_value[7:0] ^ i_MA_IMM;
+        default:  rmw_byte = first_value[7:0] | 8'h80; //TAS.B sets bit seven
+    endcase
+end
+wire    [31:0]  rmw_wdata = {4{rmw_byte}};
+wire    [3:0]   rmw_wstrb = BIG_ENDIAN ? (4'b1000 >> i_MA_ADDR[1:0])
+                                       : (4'b0001 << i_MA_ADDR[1:0]);
+
+//One request descriptor. The data fields (address, size, store data/strobe, lock)
+//select on the REGISTERED phase bit second_access, NOT on the request-valid - so the
+//deep valid cone (exma_allow, alignment, idex decode) stays off the half-cycle address
+//and store paths. Only o_REQ.valid carries the qualification, which it must: it gates
+//actually issuing the access. EX first access and MA second access never overlap
+//(EX is blocked while MA holds the stage), so the valid is simply their OR.
+dbus_req_pkt_t  d_req;
+always_comb begin
+    if(second_access) begin
+        d_req.write = i_MA_OP == MEM_RMW;
+        d_req.size  = i_MA_SIZE;
+        //The second-access address now rides the AGU (i_EX_REQ.addr = agu_base_q during the
+        //dispatch), so no second-access address mux sits on the cen_n path. i_MA_ADDR/i_MA_ADDR2
+        //remain for fault_addr reporting and the RMW write-strobe lane below.
+        d_req.addr  = i_EX_REQ.addr;
+        d_req.wdata = rmw_wdata;
+        d_req.wstrb = i_MA_OP == MEM_RMW ? rmw_wstrb : 4'b0000;
+        d_req.lock  = i_MA_OP == MEM_RMW && i_MA_BYTE_OP != BYTE_TST;
+        d_req.pref  = 1'b0;
+        d_req.cbop  = 2'd0;
+        d_req.movca = 1'b0;
+    end
+    else begin
+        d_req.write = i_EX_REQ.write;
+        d_req.size  = i_EX_REQ.size;
+        d_req.addr  = i_EX_REQ.addr;
+        d_req.wdata = i_EX_REQ.wdata;
+        d_req.wstrb = i_EX_REQ.wstrb;
+        d_req.lock  = i_EX_REQ.lock;
+        d_req.pref  = i_EX_REQ.pref;
+        d_req.cbop  = i_EX_REQ.cbop;
+        d_req.movca = i_EX_REQ.movca;
+    end
+    d_req.valid = (i_EX_REQ.valid && !second_access) | ma_req_valid;  //phase gate (see ex_val)
+end
+
+//EX-valid phase gate: on the phase-two COMPLETION-response cycle exma_allow opens
+//combinationally, so the next instruction's EX request raises valid while the
+//field mux (registered second_access) still presents the stale phase-two write -
+//a one-cycle PHANTOM the bus could accept as a spurious extra locked write.
+//Found by the random-interrupt oracle's D-request stability checker. Gating with
+//the registered phase bit costs nothing legitimate: any acceptance on that cycle
+//would carry wrong fields by construction; the request presents cleanly one
+//cycle later when second_access has cleared.
+wire    ex_val = i_EX_VALID && !second_access;
+
+//Next-state tail: original priority "flush > advance(reload) > {fire sets, capture
+//clears}", with capture written LAST in the old block so it beats a same-edge fire.
+always_comb begin
+    data_resp   = req_sent && i_RSP_VALID;
+    ex_accept   = ex_val && i_REQ_READY;
+    fire        = (ex_val | ma_req_valid) && i_REQ_READY;
+    cap         = data_resp && !second_access && !i_RSP_FAULT &&
+                  (i_MA_OP == MEM_MAC || i_MA_OP == MEM_RMW);
+    req_sent_nx = i_FLUSH ? 1'b0 :
+                  i_ADVANCE ? ex_accept :
+                  cap ? 1'b0 : (fire ? 1'b1 : req_sent);
+    second_nx   = i_FLUSH ? 1'b0 :
+                  i_ADVANCE ? 1'b0 :
+                  cap ? 1'b1 : second_access;
+    fv_ce       = !i_FLUSH && !i_ADVANCE && cap;
+end
+
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        req_sent      <= 1'b0;
+        second_access <= 1'b0;
+        //first_value: R7 strip - MAC capture word, consumed only under exma MEM_MAC
+        req_sent_agu      <= 1'b0;
+        second_access_agu <= 1'b0;
+        req_sent_idx      <= 1'b0;
+        second_access_idx <= 1'b0;
+    end
+    else if(i_CEN) begin
+        req_sent          <= req_sent_nx;
+        second_access     <= second_nx;
+        req_sent_agu      <= req_sent_nx;
+        second_access_agu <= second_nx;
+        req_sent_idx      <= req_sent_nx;
+        second_access_idx <= second_nx;
+        if(fv_ce) first_value <= i_MA_CAPTURE;
+    end
+end
+
+assign  o_REQ          = d_req;
+assign  o_EX_ACCEPT    = ex_accept;
+assign  o_SECOND       = second_access;
+assign  o_SECOND_AGU   = second_access_agu;
+assign  o_SECOND_IDX   = second_access_idx;
+assign  o_REQ_SENT     = req_sent;
+assign  o_REQ_SENT_AGU = req_sent_agu;
+assign  o_REQ_SENT_IDX = req_sent_idx;
+assign  o_FIRST_VALUE  = first_value;
+
+endmodule
+
+/* verilator lint_on DECLFILENAME */
+
+/*
+    Multiply / multiply-accumulate unit owning the MACH and MACL registers.
+    Registered '*' results infer FPGA DSP hardware. Word multiplication finishes
+    in one architectural clock; long multiplication finishes in two clocks.
+    Accumulation shares the final clock and adds no extra operation latency.
+
+    SR.S selects saturation defined by the SH programming manual, pp.308-314:
+    MAC.L clamps the valid low 48-bit accumulator and preserves MACH[31:16].
+    MAC.W clamps signed MACL to 32 bits and sets MACH[0] on overflow.
+    Pending results update architectural MACH/MACL only when WB asserts commit.
+*/
+
+/* verilator lint_off DECLFILENAME */
+module mac_dsp (
+    input   wire            i_CLK,
+    input   wire            i_RST_n,
+    input   wire            i_CEN,         //architectural clock enable from int_pipe
+    input   wire            i_CANCEL,      //discard an uncommitted operation after redirect
+    input   wire            i_START,       //capture one multiply operation
+    input   wire            i_COMMIT,      //retire one MACH/MACL command this enabled cycle
+    input   wire            i_CLEAR,       //CLRMAC clears both registers
+    input   wire            i_LOAD_MACH,   //LDS Rm,MACH writes i_LOAD_DATA
+    input   wire            i_LOAD_MACL,   //LDS Rm,MACL writes i_LOAD_DATA
+    input   wire            i_ACCUMULATE,  //add product to the linked MACH:MACL value
+    input   wire            i_FULL_LONG_RESULT, //write both halves for DMULS.L/DMULU.L
+    input   wire            i_WORD,        //16x16 operation when set; otherwise 32x32
+    input   wire            i_SIGNED,      //select signed multiplication for word or long input
+    input   wire            i_SATURATE,    //captured SR.S for MAC.W or MAC.L
+    input   wire    [31:0]  i_LOAD_DATA,   //LDS source value applied at precise WB
+    input   wire    [31:0]  i_A,           //multiplicand
+    input   wire    [31:0]  i_B,           //multiplier
+    output  logic           o_DONE,        //(benches) a multiply's result was finished this cycle
+    output  logic           o_BUSY,        //a multiply's result is still to be written to MACH/MACL
+    output  logic           o_FWD,         //...and it is written this clock, o_MACH_ID/o_MACL_ID carry it
+    output  logic   [31:0]  o_MACH_ID,     //MACH as a reader in ID sees it
+    output  logic   [31:0]  o_MACL_ID,     //MACL as a reader in ID sees it
+    output  logic   [31:0]  o_MACH,
+    output  logic   [31:0]  o_MACL
+);
+
+import int_pipe_pkg::*;
+
+logic signed [32:0] multiplicand_long;  //zero-extended unsigned or sign-extended signed input
+logic signed [32:0] multiplier_long;    //zero-extended unsigned or sign-extended signed input
+logic signed [65:0] product_long_wide;  //33x33 product contains every signed/unsigned result bit
+logic        [63:0] product_long_input; //low 64 architectural product bits
+logic        [63:0] product_long_z;
+logic        [31:0] product_word_u;
+logic signed [31:0] product_word_s;
+logic signed [63:0] product_word_extended;
+logic        [63:0] accumulator_z;
+logic                long_busy;
+logic                long_accumulate_z;
+logic                long_full_result_z;
+logic                long_saturate_z;
+logic        [63:0] pending_result;
+logic                pending;       //a finished result whose instruction has not retired yet
+logic                retired;       //the multiply in flight has retired: write MACH/MACL when it is done
+logic                commit_mul;    //this cycle retires a multiply (not CLRMAC or LDS)
+logic        [63:0] long_result;   //the 32x32 operation's result, its second cycle
+logic        [63:0] word_result;   //the 16x16 operation's result, its only cycle
+
+assign  commit_mul = i_COMMIT && !i_CLEAR && !i_LOAD_MACH && !i_LOAD_MACL;
+assign  o_BUSY     = long_busy || pending;
+//A retired 32x32 multiply without accumulation writes MACL (and MACH for DMULS/DMULU) from the registered
+//product this clock; a reader in ID takes it from there instead of waiting a clock (no adder on this path).
+assign  o_FWD      = long_busy && retired && !long_accumulate_z;
+assign  o_MACL_ID  = o_FWD ? product_long_z[31:0] : o_MACL;
+assign  o_MACH_ID  = o_FWD && long_full_result_z ? product_long_z[63:32] : o_MACH;
+assign  long_result = long_accumulate_z ? accumulated_result(accumulator_z, product_long_z, 1'b0, long_saturate_z) :
+                      long_full_result_z ? product_long_z : {accumulator_z[63:32], product_long_z[31:0]};
+assign  word_result = i_ACCUMULATE ? accumulated_result({o_MACH, o_MACL}, product_word_extended, 1'b1, i_SATURATE) :
+                                     {o_MACH, product_word_extended[31:0]};
+
+assign  multiplicand_long   = $signed({i_SIGNED & i_A[31], i_A});
+assign  multiplier_long     = $signed({i_SIGNED & i_B[31], i_B});
+assign  product_long_wide   = multiplicand_long * multiplier_long;
+assign  product_long_input  = product_long_wide[63:0];
+assign  product_word_u      = i_A[15:0] * i_B[15:0];
+assign  product_word_s      = $signed(i_A[15:0]) * $signed(i_B[15:0]);
+assign  product_word_extended = i_SIGNED ? {{32{product_word_s[31]}}, product_word_s}
+                                         : {32'd0, product_word_u};
+
+always_ff @(posedge i_CLK or negedge i_RST_n) begin
+    if(!i_RST_n) begin
+        o_DONE            <= 1'b0;
+        o_MACH            <= 32'd0;
+        o_MACL            <= 32'd0;
+        product_long_z     <= 64'sd0;
+        accumulator_z      <= 64'd0;
+        long_busy          <= 1'b0;
+        long_accumulate_z  <= 1'b0;
+        long_full_result_z <= 1'b0;
+        long_saturate_z    <= 1'b0;
+        pending_result     <= 64'd0;
+        pending            <= 1'b0;
+        retired            <= 1'b0;
+    end
+    else begin if(i_CEN) begin
+        o_DONE <= 1'b0;
+        //A redirect drops a multiply whose instruction has not retired; a retired one
+        //(it launched and retired in WB the same cycle) finishes and is written.
+        if(i_CANCEL && !retired) begin
+            pending  <= 1'b0;
+            long_busy<= 1'b0;
+        end
+        else begin
+            if(i_COMMIT) begin
+                if(i_CLEAR) begin
+                    o_MACH <= 32'd0;
+                    o_MACL <= 32'd0;
+                end
+                else if(i_LOAD_MACH) o_MACH <= i_LOAD_DATA;
+                else if(i_LOAD_MACL) o_MACL <= i_LOAD_DATA;
+                else if(pending && !i_START) begin
+                    o_MACH <= pending_result[63:32];
+                    o_MACL <= pending_result[31:0];
+                end
+                else retired <= 1'b1;   //still multiplying: written as it finishes
+                pending <= 1'b0;
+            end
+
+            //The registered long product becomes ready during the second cycle.
+            if(long_busy) begin
+                if(retired || commit_mul) begin
+                    o_MACH  <= long_result[63:32];
+                    o_MACL  <= long_result[31:0];
+                    retired <= 1'b0;
+                end
+                else begin
+                    pending_result <= long_result;
+                    pending        <= 1'b1;
+                end
+                long_busy <= 1'b0;
+                o_DONE    <= 1'b1;
+            end
+
+            if(i_START) begin
+                accumulator_z <= {o_MACH, o_MACL};
+                if(i_WORD) begin
+                    if(commit_mul) begin    //launched and retired together: written now
+                        o_MACH  <= word_result[63:32];
+                        o_MACL  <= word_result[31:0];
+                        retired <= 1'b0;
+                    end
+                    else begin
+                        pending_result <= word_result;
+                        pending        <= 1'b1;
+                    end
+                    o_DONE <= 1'b1;
+                end
+                else begin
+                    product_long_z    <= product_long_input;
+                    long_accumulate_z <= i_ACCUMULATE;
+                    long_full_result_z <= i_FULL_LONG_RESULT;
+                    long_saturate_z   <= i_SATURATE;
+                    long_busy         <= 1'b1;
+                end
+            end
+        end
+    end end
+end
+
+endmodule
+/* verilator lint_on DECLFILENAME */
+
+`default_nettype none

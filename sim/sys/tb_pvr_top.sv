@@ -1,0 +1,49 @@
+// tb_pvr_top: holly_pvr behind the DDR3 arbiter (its six masters, the window at byte 0x20000000), for tb_pvr.cpp.
+`default_nettype none
+module tb_pvr_top #(
+	parameter int RDP = 0                // holly_pvr's rd_pclk (render done stretched as for the CPU's clock; run_pvr.sh RDP=)
+) (
+	input  logic        clk,
+	input  logic        rst,
+	input  logic        p240, swap, filt,
+	input  logic        r_req,
+	input  logic        r_we,
+	input  logic [12:0] r_addr,
+	input  logic [31:0] r_wdata,
+	output logic        r_ack,
+	output logic [31:0] r_rdata,
+	input  logic        tw_valid,
+	output logic        tw_ready,
+	input  logic [31:0] tw_data,
+	input  logic        tw_last,
+	input  logic        c2_valid,
+	output logic        c2_ready,
+	input  logic [31:0] c2_data,
+	output logic [21:0] nrm_ev,
+	output logic        vblank,
+	output logic        field,
+	output logic [127:0] dbg,
+	input  logic        ddr_busy,
+	output logic [7:0]  ddr_burst,
+	output logic [28:0] ddr_addr,
+	input  logic [63:0] ddr_dout,
+	input  logic        ddr_dout_ready,
+	output logic        ddr_rd,
+	output logic [63:0] ddr_din,
+	output logic [7:0]  ddr_be,
+	output logic        ddr_we
+);
+	logic [6:0] m_rd, m_we, m_busy, m_rvalid;
+	logic [6:0][25:0] m_addr;
+	logic [6:0][7:0] m_burst, m_be;
+	logic [6:0][63:0] m_wdata;
+	logic [63:0] m_rdata;
+	holly_pvr u_pvr (.clk, .rst, .rst_video(rst), .p240, .swap, .filt, .spg_fast(1'b0), .rd_pclk(9'(RDP)), .r_req, .r_we, .r_addr, .r_wdata, .r_ack, .r_rdata,
+		.tw_valid, .tw_ready, .tw_data, .tw_last, .c2_valid, .c2_ready, .c2_data, .nrm_ev, .snap_req(), .snap_busy(1'b0), .snap_hold(), .snap_merge(1'b0), .yuv_base(), .yuv_size(), .yuv_init(), .yuv_cnt(16'd0),
+		.ce_pix(), .hblank(), .vblank, .hsync(), .vsync(), .field, .rgb(),
+		.m_rd, .m_we, .m_addr, .m_burst, .m_wdata, .m_be, .m_busy, .m_rvalid, .m_rdata, .dbg);
+	aw2d_ddrarb #(.N(7), .AW(26), .BASE(29'h400_0000)) u_arb (.clk, .rst, .flush(7'd0), .quiet(),
+		.m_rd, .m_we, .m_addr, .m_burst, .m_wdata, .m_be, .m_busy, .m_rvalid, .m_rdata,
+		.ddr_busy, .ddr_burst, .ddr_addr, .ddr_dout, .ddr_dout_ready, .ddr_rd, .ddr_din, .ddr_be, .ddr_we, .dbg());
+endmodule
+`default_nettype wire

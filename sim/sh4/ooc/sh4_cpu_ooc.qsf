@@ -1,0 +1,30 @@
+# sh4_cpu out of context on the DE10-Nano's FPGA. work/sh4/cpufit.sh copies this file, sh4_cpu_ooc.sv and
+# sh4_cpu_ooc.sdc into a build directory beside a copy of rtl/ and compiles with: quartus_sh --flow compile sh4_cpu_ooc
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name TOP_LEVEL_ENTITY sh4_cpu_ooc
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+set_global_assignment -name VERILOG_INPUT_VERSION SYSTEMVERILOG_2005
+set_global_assignment -name TIMEQUEST_MULTICORNER_ANALYSIS ON
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cpu_bus_if.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/lbus_merge.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fpu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fvec.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/agu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cache_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/ctrl_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/exc_handler.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe_mem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_fpr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cpu_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_periph.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/sh4_cpu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE sh4_cpu_ooc.sv
+set_global_assignment -name SDC_FILE sh4_cpu_ooc.sdc
