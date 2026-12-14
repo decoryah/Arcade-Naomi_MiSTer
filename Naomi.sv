@@ -20,6 +20,13 @@
 //
 //============================================================================
 
+// (the SDRAM module's pins are driven with main RAM there, AW_MAIN_SDRAM, or sound RAM, AW_SND_SDRAM: one of the two)
+`ifdef AW_MAIN_SDRAM
+`define AW_SDRAM_PINS
+`endif
+`ifdef AW_SND_SDRAM
+`define AW_SDRAM_PINS
+`endif
 module emu
 (
 	`include "sys/emu_ports.vh"
@@ -30,8 +37,8 @@ assign ADC_BUS  = 'Z;
 assign USER_OUT = '1;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
-`ifdef AW_MAIN_SDRAM
-// main RAM in the SDRAM module (rtl/sdram_main.sv, the machine's clock): the chip's clock is that clock inverted, its
+`ifdef AW_SDRAM_PINS
+// main RAM (rtl/sdram_main.sv) or sound RAM (rtl/aica_sdram.sv) in the SDRAM module, on the machine's clock: the chip's clock is that clock inverted, its
 // byte masks follow A12:A11 (the MiSTer boards' convention)
 wire [12:0] sd_a;
 wire [1:0]  sd_ba;
@@ -88,6 +95,7 @@ localparam CONF_STR = {
 	"O[2],Video,480i,240p;",
 	"D1O[3],480i fields,Normal,Swapped;",
 	"D1O[6],480i flicker filter,On,Off;",
+	"O[16],Flip screen,Off,On;",
 `ifndef MISTER_DEBUG_NOHDMI
 	"O[4],HDMI deinterlace,Weave,Bob;",
 `endif
@@ -281,11 +289,13 @@ wire [31:0] dbg3;
 wire        hdr_ok;
 wire signed [15:0] audio_l, audio_r;
 // the timers' 50 MHz against the CPU's clock: 25 x divider / 405 of it (cpu_clk.sv)
+// the end-of-list interrupts from the list builder as before 2026-12-10 (ta_late) and the DDR3 arbiter's writes over
+// reads (ddr_wovr): status bits in an Atomiswave debug build (AW_DBGTAW), off here as in its releases
 aw_sys #(.PCLK_NUM(275), .PCLK_DEN(405), .PCLK_RT(1), .CLK_HZ(81_000_000)) u_sys
 (
 	.clk_cpu(clk_cpu), .clk(clk_sys), .rst_mem(~pll_locked), .rst(hold), .hdr_ok(hdr_ok), .pclk_num(cpu_pclk),
 	.pad(pad), .pad_present(4'b0011), .coin(coin),
-	.p240(status[2]), .swap(status[3]), .filt(~status[6]), .spg_fast(1'b0), .l2_dis(1'b0),
+	.p240(status[2]), .swap(status[3]), .filt(~status[6]), .flip(status[16]), .elastic(1'b1), .ta_late(1'b0), .ddr_wovr(3'b000), .spg_fast(1'b0), .l2_dis(1'b0),
 	.ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb,
 	.audio_l, .audio_r, .audio_att(status[15:14]),
 	.ld_we(1'b0), .ld_addr(26'd0), .ld_data(64'd0), .ld_be(8'd0), .ld_busy(),
@@ -293,7 +303,7 @@ aw_sys #(.PCLK_NUM(275), .PCLK_DEN(405), .PCLK_RT(1), .CLK_HZ(81_000_000)) u_sys
 	.sram_wr,
 	.ddr_busy(DDRAM_BUSY), .ddr_burst(DDRAM_BURSTCNT), .ddr_addr(DDRAM_ADDR), .ddr_dout(DDRAM_DOUT),
 	.ddr_dout_ready(DDRAM_DOUT_READY), .ddr_rd(DDRAM_RD), .ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_we(DDRAM_WE),
-`ifdef AW_MAIN_SDRAM
+`ifdef AW_SDRAM_PINS
 	.sd_a, .sd_ba, .sd_cmd, .sd_dq_o, .sd_dq_oe, .sd_dq_i(SDRAM_DQ),
 `endif
 	.dbg, .dbg2, .dbg3, .dbg_reg(), .dbg_reg_we(), .dbg_reg_addr(), .dbg_reg_wdata(), .dbg_ta()

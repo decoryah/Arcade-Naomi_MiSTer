@@ -63,6 +63,8 @@ module naomi_cart
 	output logic [7:0]  m_burst,
 	output logic [63:0] m_wdata,
 	output logic [7:0]  m_be,
+	output logic        m_snd,          // the access is sound RAM's (a G1 DMA chunk there), straight from the address's
+	output logic [SND_W-1:0] m_soff,    // bits, and its word in sound RAM: not from m_addr (two adders: timing)
 	input  logic        m_busy,
 	input  logic        m_rvalid,
 	input  logic [63:0] m_rdata,
@@ -140,6 +142,9 @@ module naomi_cart
 		m_wdata = (st == S_RAMW) ? {4{ram_wd}} :
 		          {d_w3[d_wb], d_w2[d_wb], d_w1[d_wb], d_w0[d_wb]};
 		m_be = (st == S_RAMW) ? (8'h03 << {ram_a[2:1], 1'b0}) : 8'hFF;
+		// as ddr_map's sound RAM case (aw_pkg.sv)
+		m_snd = st == S_DMAWR && d_dst[28:26] == 3'd0 && d_dst[24:23] == 2'b01;
+		m_soff = d_dst[SND_W+2:3];
 	end
 
 	always_ff @(posedge clk)

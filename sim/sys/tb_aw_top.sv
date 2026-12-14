@@ -1,6 +1,14 @@
+`ifdef AW_MAIN_SDRAM
+`define AW_SDRAM_PINS
+`endif
+`ifdef AW_SND_SDRAM
+`define AW_SDRAM_PINS
+`endif
 // tb_aw_top: aw_sys with plain ports, for tb_aw.cpp (the whole machine from the BIOS).
 `default_nettype none
-module tb_aw_top (
+module tb_aw_top #(
+	parameter logic [2:0] DDR_WOVR = 3'b000   // aw_sys.sv's ddr_wovr
+) (
 	input  logic        clk_cpu,
 	input  logic        clk,
 	input  logic        rst_mem,
@@ -38,7 +46,7 @@ module tb_aw_top (
 	output logic [31:0] dbg_gdstar, dbg_gdlen, dbg_dmaoff,
 	output logic [3:0]  dbg_irl
 `endif
-`ifdef AW_MAIN_SDRAM
+`ifdef AW_SDRAM_PINS
 	,
 	output logic [12:0] sd_a,
 	output logic [1:0]  sd_ba,
@@ -51,12 +59,12 @@ module tb_aw_top (
 	logic [15:0] pads [0:3];
 	assign pads[0] = pad0; assign pads[1] = pad1; assign pads[2] = pad2; assign pads[3] = pad3;
 	aw_sys u_sys (.clk_cpu, .clk, .rst_mem, .rst, .hdr_ok, .pad(pads), .pad_present(4'b0011), .coin,
-		.p240(1'b0), .swap(1'b0), .filt(1'b0), .spg_fast, .l2_dis(1'b0), .ce_pix(), .hblank(), .vblank, .hsync(), .vsync(), .field, .rgb(),
+		.p240(1'b0), .swap(1'b0), .filt(1'b0), .flip(1'b0), .elastic(1'b0), .ta_late(1'b0), .ddr_wovr(DDR_WOVR), .spg_fast, .l2_dis(1'b0), .ce_pix(), .hblank(), .vblank, .hsync(), .vsync(), .field, .rgb(),
 		.audio_l, .audio_r, .audio_att(2'd0), .ld_we(1'b0), .ld_addr('0), .ld_data('0), .ld_be('0), .ld_busy(),
 		.nv_clr(1'b0), .nv_dl(1'b0), .nv_wr(1'b0), .nv_ul(1'b0), .nv_addr('0), .nv_wdata('0), .nv_rdata(), .nv_stall(), .sram_wr(),
 		.ddr_busy, .ddr_burst, .ddr_addr, .ddr_dout, .ddr_dout_ready, .ddr_rd, .ddr_din, .ddr_be, .ddr_we, .dbg, .dbg2(), .dbg_reg, .dbg_reg_we, .dbg_reg_addr,
 		.dbg_reg_wdata, .dbg_ta
-`ifdef AW_MAIN_SDRAM
+`ifdef AW_SDRAM_PINS
 		, .sd_a, .sd_ba, .sd_cmd, .sd_dq_o, .sd_dq_oe, .sd_dq_i
 `endif
 		);

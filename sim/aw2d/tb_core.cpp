@@ -161,18 +161,24 @@ static void drawPixel(const Prim& p, int x, int y, Px& px)
     if (!pass) return;
     int d[4] = { (int)(dc & 255), (int)((dc >> 8) & 255), (int)((dc >> 16) & 255), (int)(dc >> 24) };
     uint32_t out = 0;
+    bool faint = p.translucent;
     bool unseen = true;     // every channel: the source's term zero, the destination's factor whole
     for (int c = 0; c < 4; c++) {
         const int bs = mul8(s[c], factor(p.src, d[c], s[3], d[3])), fd = factor(p.dst, s[c], s[3], d[3]);
         out |= (uint32_t)add8(bs, mul8(d[c], fd)) << (8 * c);
         unseen = unseen && bs == 0 && fd == 255;
+        faint = faint && fd >= 128;
     }
     // A pixel that adds nothing (the source's term zero, the destination kept whole: source alpha / inverse source
     // alpha with alpha 0, an added black, ...) leaves the depth as it was (aw2d_core.sv): the chip sorts translucent
     // layers per pixel, and one that cannot be seen hides nothing behind it; here, sorted per primitive, its depth
     // kept out what came after it (NeoGeo Battle Coliseum, Knights of Valour's summon). Opaque and punch-through
     // pixels (one / zero) never are such.
-    px.valid = true; px.z = (p.nozw || unseen) ? dz : z; px.argb = out;
+    // A translucent pixel never puts the depth back (2026-12-11): the chip tests a translucent layer against the opaque
+    // depth only, so one drawn with the test "always" behind an opaque surface (Victory Furlong's flash over the
+    // close-up, depth 0.02 on a horse at 0.043) leaves what is nearer in front of the layers after it; here its depth
+    // let the next layer (the red veil at 0.025) through the horse.
+    px.valid = true; px.z = (p.nozw || unseen || faint || (p.translucent && z < dz)) ? dz : z; px.argb = out;
 }
 
 // ---------------------------------------------------------------------------------------------- the scene
@@ -264,6 +270,9 @@ static Prim makePrim(int n)
         p.ref[9] = rndi(0, 9) == 0 ? rndi(-(1 << 26), 1 << 26) : rndi(1 << 26, 1 << 28);
         p.ddx[9] = rndi(-(1 << 20), 1 << 20);
         p.ddy[9] = rndi(-(1 << 20), 1 << 20);
+        // the nearest depth (the list builder's: the corners'): the plane's largest value at the box's corners
+        for (int cy : { 0, bh - 1 }) for (int cx : { 0, bw - 1 })
+            p.zmax = std::max(p.zmax, zfloat(p.zexp, (int32_t)((uint32_t)p.ref[9] + (uint32_t)cx * (uint32_t)p.ddx[9] + (uint32_t)cy * (uint32_t)p.ddy[9])));
         // half of those textured in perspective: u / w and v / w planes around the depth plane's size, scaled
         if (p.tex && rndi(0, 1)) {
             p.persp = true; p.shu = rndi(0, 12); p.shv = rndi(0, 12);
@@ -290,14 +299,14 @@ static std::pair<uint32_t, int> writeRecord(const Prim& p)
        | (uint64_t)p.sv << 40 | (uint64_t)p.clampu << 43 | (uint64_t)p.clampv << 44 | (uint64_t)p.flipu << 45
        | (uint64_t)p.flipv << 46 | (uint64_t)p.palsel << 47 | (uint64_t)p.bil << 53
        | (uint64_t)p.bilv << 54 | (uint64_t)p.fill << 55 | (uint64_t)p.vqmip << 56 | (uint64_t)p.zg << 57
-       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59;
+       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60;
     lm.push_back(c);
     // the v range's bits are noise when it is not used (the core must not care)
-    lm.push_back((uint64_t)p.texaddr | (uint64_t)(p.vcl ? p.vspan : rnd() & 2047) << 21 | (uint64_t)p.depth << 32);
+    lm.push_back((uint64_t)p.texaddr | (uint64_t)(p.vcl ? p.vspan : rnd() & 2047) << 21 | (uint64_t)(p.zg ? p.zmax : p.depth) << 32);
     lm.push_back((uint64_t)p.x0 | (uint64_t)p.x1 << 10 | (uint64_t)p.y0 << 20 | (uint64_t)p.y1 << 29 | (uint64_t)p.ofsrgb << 38);
     lm.push_back(p.flat | (uint64_t)p.zexp << 32 | (uint64_t)p.shu << 40 | (uint64_t)p.shv << 46 | (uint64_t)((p.vcl ? p.vlo : (int)rnd()) & 0xfff) << 52);
     auto attr = [&](int k) {
-        lm.push_back((uint32_t)p.ref[k] | ((uint64_t)(p.ddx[k] & 0x3ffffff) << 32) | ((uint64_t)(rnd() & 63) << 58));
+        lm.push_back((uint32_t)p.ref[k] | ((uint64_t)(p.ddx[k] & 0x3ffffff) << 32) | (k == 9 ? (uint64_t)p.zsat << 58 | (uint64_t)(rnd() & 31) << 59 : (uint64_t)(rnd() & 63) << 58));
         lm.push_back((uint64_t)(p.ddy[k] & 0x3ffffff) | ((uint64_t)rnd() << 26));
     };
     if (p.tex) { attr(0); attr(1); }
@@ -354,19 +363,19 @@ static void buildLists()
     }
     std::vector<uint64_t> hdr(TW * TH);
     for (int t = 0; t < TW * TH; t++) {
-        // a tile's block holds 1024 entries and the core takes at most 1023
+        // a tile's block holds 1536 entries and the core takes at most 1535
         maxEntries = std::max(maxEntries, (int)(op[t].size() + tr[t].size()));
-        while (op[t].size() + tr[t].size() > 1023) {
+        while (op[t].size() + tr[t].size() > 1535) {
             droppedEntries++;
             if (!tr[t].empty()) tr[t].pop_back(); else op[t].pop_back();
         }
         tileInstances += (int)(op[t].size() + tr[t].size());
         const size_t block = lm.size();
         hdr[t] = (uint64_t)op[t].size() | (uint64_t)tr[t].size() << 16 | (uint64_t)block << 32;
-        lm.resize(block + 1024);
-        for (size_t i = 0; i < 1024; i++) lm[block + i] = (uint64_t)rnd() << 32 | rnd();   // unused places hold anything
+        lm.resize(block + 1536);
+        for (size_t i = 0; i < 1536; i++) lm[block + i] = (uint64_t)rnd() << 32 | rnd();   // unused places hold anything
         for (size_t i = 0; i < op[t].size(); i++) lm[block + i] = op[t][i];
-        for (size_t i = 0; i < tr[t].size(); i++) lm[block + 1023 - i] = tr[t][i];
+        for (size_t i = 0; i < tr[t].size(); i++) lm[block + 1535 - i] = tr[t][i];
     }
     hdrBase = (uint32_t)lm.size();
     for (auto h : hdr) lm.push_back(h);
@@ -381,10 +390,10 @@ static void renderModel(int field, std::vector<uint32_t>& img)
     vqSeq.clear();
     for (int t = 0; t < TW * TH; t++) {
         uint64_t h = lm[hdrBase + t];
-        int nop = h & 1023, ntr = (h >> 16) & 1023;
+        int nop = h & 2047, ntr = (h >> 16) & 2047;
         uint32_t ptr = (uint32_t)(h >> 32) & 0xffffff;
         std::vector<uint64_t> ents(lm.begin() + ptr, lm.begin() + ptr + nop);
-        for (int i = 0; i < ntr; i++) ents.push_back(lm[ptr + 1023 - i]);
+        for (int i = 0; i < ntr; i++) ents.push_back(lm[ptr + 1535 - i]);
         std::stable_sort(ents.begin() + nop, ents.end(), [](uint64_t a, uint64_t b) { return (uint32_t)a < (uint32_t)b; });
         Px tile[32][32];
         memset(tile, 0, sizeof(tile));
@@ -568,7 +577,10 @@ static void addPrim(const DStrip& s, const DVert *v, bool rect, int list)
             const double sc = ldexp(1.0, 150 - E) / 4096.0;
             auto zv = [&](float z) { return z > 0 ? z * sc : 0.0; };
             p.zg = true; p.zexp = E;
+            for (int k = 0; k < 3; k++) if (v[k].z > 0) { uint32_t b; memcpy(&b, &v[k].z, 4); p.zmax = std::max(p.zmax, b); }
+            const int nc = nClampedStep;
             plane(9, zv(v[0].z), zv(v[1].z), zv(v[2].z), 0);
+            p.zsat = nClampedStep != nc;    // its steps saturated: the plane is not the corners'
         }
         nTri++;
     } else nRect++;
@@ -712,7 +724,7 @@ static bool loadLists(const char *path)
     nRect = nTri = nNotFlat = nUnsupTex = nClampedStep = nSkipped = 0;
     tileInstances = maxEntries = droppedEntries = 0;
     for (int t = 0; t < TW * TH && hdrBase + t < lm.size(); t++) {
-        const int n = (int)(lm[hdrBase + t] & 1023) + (int)((lm[hdrBase + t] >> 16) & 1023);
+        const int n = (int)(lm[hdrBase + t] & 2047) + (int)((lm[hdrBase + t] >> 16) & 2047);
         tileInstances += n; maxEntries = std::max(maxEntries, n);
     }
     bgArgb = bgPlaneArgb; bgDepth = bgPlaneDepth;
@@ -738,6 +750,9 @@ static uint64_t laneClash;      // clocks a pixel spent in B2 with its lines the
 static const char *stName[16] = { "idle", "header", "header wait", "list", "list wait", "sort start", "sort read", "sort out",
     "entry", "record", "settle", "walk", "drain", "tile end", "last", "swap" };
 
+// AW_ROWT=1 with -dump: when the first field's pixels of each tile row left the core, against the beam (480i: a
+// field's line is 5,148 clocks at 81 MHz, the first one shown about 22 lines after the blank's start, 16 lines a tile row)
+static bool rowT; static uint64_t rowT0, rowLast[2][15], rowFirst[2][15];
 static void tick()
 {
     // memories: answer a request some clocks later, then a beat a clock (with pauses when busyPct is set)
@@ -783,6 +798,7 @@ static void tick()
     if (top->fb_valid) {
         uint32_t i = top->fb_y * W + top->fb_x;
         if (i < rtlImg.size()) rtlImg[i] = top->fb_rgb;
+        if (rowT && top->fb_y < 480) { auto &f = rowFirst[top->fb_y & 1][top->fb_y / 32]; if (!f) f = cycles; rowLast[top->fb_y & 1][top->fb_y / 32] = cycles; }
     }
 }
 
@@ -876,7 +892,13 @@ int main(int argc, char **argv)
         if (lists && !loadLists(lists)) return 2;
         uint64_t c0 = cycles;
         memset(prof, 0, sizeof(prof)); profWalkHeld = profBack = profBook = 0;
+        rowT = getenv("AW_ROWT") != nullptr; rowT0 = cycles;
         runScene(0, ppm);
+        if (rowT) for (int r = 0; r < 15; r++) {
+            const int t0 = rowFirst[0][0] < rowFirst[1][0] ? 0 : 1;
+            printf("row %2d: first field's first pixel out at %7llu, last at %7llu; the beam reaches the row at %7d\n", r,
+                   (unsigned long long)(rowFirst[t0][r] - rowT0), (unsigned long long)(rowLast[t0][r] - rowT0), (22 + 16 * r) * 5148);
+        }
         printf("%d rectangles, %d triangles (%d not flat, %d with textures the core lacks, %d steps clamped), %d skipped; "
                "%d tile entries, at most %d a tile, %d dropped; %llu clocks a field; %llu pixels differ\n",
                nRect, nTri, nNotFlat, nUnsupTex, nClampedStep, nSkipped, tileInstances, maxEntries, droppedEntries,

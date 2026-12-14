@@ -31,10 +31,10 @@ set_false_path -to [get_registers {*u_bridge|pclk_s1[*]}]
 # (a setup uncertainty of 4.938 ns on its clock) made no visible difference on the board, so the release is built without it:
 #   set_clock_uncertainty -setup -add -from [get_clocks {*u_cpuclk*divclk}] -to [get_clocks {*u_cpuclk*divclk}] 4.938
 #
-# The fitter alone over-constrains the CPU clock by 0.6 ns and the system clock by 0.15 ns (an added setup uncertainty
-# while quartus_fit runs; quartus_sta signs off without it). With seed 9 this is how the release was placed: CPU +0.020 ns,
-# system +0.192 ns, and every game ran at 115.7 MHz on the MiSTer.
+# The fitter alone over-constrains the CPU clock by 0.7 ns and the system clock by 0.3 ns (an added setup uncertainty
+# while quartus_fit runs; quartus_sta signs off without it). With seed 5 this is how release 20261214 was placed: CPU
+# +0.377 ns, system +0.061 ns, and every game ran at 115.7 MHz on the MiSTer.
 if {$::quartus(nameofexecutable) == "quartus_fit"} {
-	set_clock_uncertainty -setup -add -from [get_clocks {*u_cpuclk*general[0]*divclk}] -to [get_clocks {*u_cpuclk*general[0]*divclk}] 0.6
-	set_clock_uncertainty -setup -add -from [get_clocks {*pll_inst|altera_pll_i*general[0]*divclk}] -to [get_clocks {*pll_inst|altera_pll_i*general[0]*divclk}] 0.15
+	set_clock_uncertainty -setup -add -from [get_clocks {*u_cpuclk*general[0]*divclk}] -to [get_clocks {*u_cpuclk*general[0]*divclk}] 0.7
+	set_clock_uncertainty -setup -add -from [get_clocks {*pll_inst|altera_pll_i*general[0]*divclk}] -to [get_clocks {*pll_inst|altera_pll_i*general[0]*divclk}] 0.3
 }

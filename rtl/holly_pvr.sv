@@ -42,6 +42,7 @@
 module holly_pvr
 	import aw_pkg::*;
 #(
+	parameter int TAF_LB = 6,                 // the TA FIFO's DDR3 bursts: 2^TAF_LB beats (ta_fifo.sv; below)
 	parameter logic [25:0] TEX_BASE = VRAM_BASE    // where the renderer reads textures: video memory, or its copy (vram_snap.sv)
 ) (
 	input  logic        clk,
@@ -50,6 +51,9 @@ module holly_pvr
 	input  logic        p240,
 	input  logic        swap,
 	input  logic        filt,
+	input  logic        flip,               // the picture turned 180 degrees (aw2d_scanout.sv)
+	input  logic        elastic,            // the vblank-in interrupt waits for a scene still being sent (below)
+	input  logic        ta_late,            // the end-of-list interrupts as before 2026-12-10 (below; a debug switch)
 	input  logic        spg_fast,       // simulation only: the sync generator's lines two pixels long (the BIOS's waits pass)
 	input  logic [8:0]  rd_pclk,        // render done's delay stretched for the CPU's clock (divider x 25); 0: Flycast's as it is
 
@@ -71,7 +75,8 @@ module holly_pvr
 	input  logic [31:0] c2_data,
 
 	output logic [21:0] nrm_ev,         // Holly's ISTNRM sources (pulses)
-	output logic        snap_req,       // a picture was handed over to be shown: the textures' copy is brought up to date
+	output logic        snap_flip,      // a STARTRENDER was taken: video memory's writes from here on are the next picture's
+	output logic        snap_req,       // its picture was handed over to be shown: the textures' copy is brought up to date
 	input  logic        snap_busy,      // ... and no drawing starts until it is
 	input  logic        snap_merge,     // the copy pass owed or running takes writes after STARTRENDER too
 	output logic        snap_hold,      // a drawing runs: the copy stays as it is
@@ -101,6 +106,7 @@ module holly_pvr
 	input  logic [63:0]       m_rdata,
 
 	output logic [127:0] dbg,
+	output logic [1:0]   dbg_tw,        // debug: the TA's input waits this clock: the FIFO full, the picture's hand-off
 	output logic [39:0]  dbg_ta         // simulation: {list start, end of list, its list, CPU word, CH2 word, sink, word}
 );
 	// ---------------------------------------------------------------- registers
@@ -267,7 +273,7 @@ module holly_pvr
 	logic        built_p240;
 	logic [24:0] sc_addr;
 	aw2d_scanout u_scan (
-		.clk, .rst(rst_video), .fb_base(25'd0), .p240(built_p240), .swap, .filt, .dpar, .vbl_start, .fld, .late(sc_late),
+		.clk, .rst(rst_video), .fb_base(25'd0), .p240(built_p240), .swap, .filt, .flip, .dpar, .vbl_start, .fld, .late(sc_late),
 		.flt(sc_flt), .ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb(sc_rgb),
 		.mem_rd(m_rd[0]), .mem_addr(sc_addr), .mem_burst(m_burst[0]), .mem_busy(m_busy[0]), .mem_rvalid(m_rvalid[0]),
 		.mem_rdata(m_rdata)
@@ -281,6 +287,23 @@ module holly_pvr
 	wire  [10:0] line_len = spg_fast ? 11'd2 : (spg_control[4] || fb_r_ctrl[23]) ? {1'b0, spg_load[9:1]} + 11'd1
 		: {1'b0, spg_load[9:0]} + 11'd1;
 	logic [9:0]  nxt, dvb;
+	// The elastic vblank (an OSD option from 2026-12-09, always on since 12-10: the owner played with it on in the
+	// slow games and the full-speed ones and found only the gain; `elastic` is tied high at the top level). The games write STARTRENDER in their vblank-in interrupt, for
+	// the scene whose lists were complete by then (Dolphin Blue's register log): a scene that takes the CPU 1.4 fields
+	// is complete 0.4 fields after a vblank, and the game idles 0.6 fields to the next one, so 1.01 fields of work
+	// cost 2. With the option the vblank-in interrupt (and a vblank-out due behind it) waits while a scene is being
+	// sent: a list open in the list builder, words in the FIFO or at the input, or any of those within the last
+	// 32,768 clocks (0.4 ms: the gap between two lists). It is raised when that ends, so the game's frame takes what
+	// its work takes; the scan-out and the counter (SPG_STATUS) keep the screen's time. A vblank-in line reached while
+	// one waits is merged into it; at the third the waiting one is raised anyway and nothing more waits until the
+	// tile accelerator has been quiet once (a game that leaves a list open runs as without the option).
+	logic        lb_open;
+	logic [15:0] ev_q;                  // clocks until the tile accelerator counts as quiet
+	logic        vbi_pend, vbo_pend, ev_off;
+	logic [1:0]  vbi_n;
+	logic [13:0] vbo_q;                 // a vblank-out held behind the vblank-in: clocks until it follows
+	wire  ev_quiet = (ev_q == '0);
+	wire  ev_open;
 	always_comb nxt = (scanline == spg_load[25:16]) ? 10'd0 : scanline + 10'd1;
 	// how far the counter is past SPG_VBLANK.vstart (modulo the lines)
 	always_comb dvb = (scanline >= spg_vblank[9:0]) ? scanline - spg_vblank[9:0] : scanline + spg_load[25:16] + 10'd1 - spg_vblank[9:0];
@@ -302,8 +325,21 @@ module holly_pvr
 			begin
 				spx <= '0;
 				scanline <= nxt;
-				if (nxt == spg_vblank_int[9:0]) ev_spg[0] <= 1'b1;
-				if (nxt == spg_vblank_int[25:16]) ev_spg[1] <= 1'b1;
+				if (nxt == spg_vblank_int[9:0])
+				begin
+					if (vbi_pend)
+					begin
+						vbi_n <= vbi_n + 2'd1;
+						if (vbi_n == 2'd2) begin ev_spg[0] <= 1'b1; vbi_pend <= 1'b0; ev_off <= 1'b1; if (vbo_pend) vbo_q <= '1; end
+					end
+					else if (elastic && !ev_quiet && !ev_off) begin vbi_pend <= 1'b1; vbi_n <= 2'd0; end
+					else ev_spg[0] <= 1'b1;
+				end
+				if (nxt == spg_vblank_int[25:16])
+				begin
+					if (vbi_pend) vbo_pend <= 1'b1;
+					else begin ev_spg[1] <= 1'b1; vbo_q <= '0; vbo_pend <= 1'b0; end
+				end
 				if (nxt == spg_vblank[9:0]) vflag <= 1'b1;
 				if (nxt == spg_vblank[25:16]) vflag <= 1'b0;
 				if (spg_hblank_int[13:12] == 2'd2 || (spg_hblank_int[13:12] == 2'd0 && nxt == spg_hblank_int[9:0]))
@@ -313,13 +349,32 @@ module holly_pvr
 			else
 				spx <= spx + 11'd1;
 		end
-		if (rst) begin scanline <= '0; spx <= '0; fieldnum <= 1'b0; vflag <= 1'b0; end
+		ev_q <= ev_open ? 16'h8000 : ev_quiet ? 16'd0 : ev_q - 16'd1;
+		if (ev_quiet) ev_off <= 1'b0;
+		if (vbi_pend && (ev_quiet || !elastic))
+		begin
+			ev_spg[0] <= 1'b1; vbi_pend <= 1'b0;
+			if (vbo_pend) vbo_q <= '1;
+		end
+		if (vbo_q != '0)
+		begin
+			vbo_q <= vbo_q - 14'd1;
+			if (vbo_q == 14'd1) begin ev_spg[1] <= 1'b1; vbo_pend <= 1'b0; end
+		end
+		if (rst)
+		begin
+			scanline <= '0; spx <= '0; fieldnum <= 1'b0; vflag <= 1'b0;
+			ev_q <= '0; vbi_pend <= 1'b0; vbo_pend <= 1'b0; ev_off <= 1'b0; vbi_n <= '0; vbo_q <= '0;
+		end
 	end
 
 	// ---------------------------------------------------------------- the TA stream into the list builder
 	logic        lb_start, lb_finish, lb_done, lb_done_raw, ta_valid, ta_ready, lb_eol;
 	logic [2:0]  lb_eol_list;
 	logic [31:0] ta_data;
+	logic        lbf_req;               // the picture's end asked for: given to the list builder (lb_finish) once the
+	                                    // FIFO below is empty, no word taken for the picture meanwhile
+	logic        tf_room, tf_empty;
 	logic        lw_valid, lw_ready, lw_ent;
 	logic [23:0] lw_addr;
 	logic [63:0] lw_data;
@@ -332,8 +387,8 @@ module holly_pvr
 	wire  [23:0] hb = {2'd0, bb, 20'd0};
 	aw2d_lb u_lb (
 		.clk, .rst, .start(lb_start), .p240(built_p240), .hdr_base(hb), .ent_base(hb + 24'd512),
-		.rec_base(hb + 24'd512 + 24'd307200), .rec_end(hb + 24'h100000), .ta_valid, .ta_ready, .ta_data, .finish(lb_finish), .done(lb_done_raw),
-		.lw_valid, .lw_addr, .lw_data, .lw_ready, .lw_ent, .dropped(lb_dropped), .eol(lb_eol), .eol_list(lb_eol_list)
+		.rec_base(hb + 24'd512 + 24'd460800), .rec_end(hb + 24'h100000), .ta_valid(lb_tv), .ta_ready(lb_tr), .ta_data, .finish(lb_finish), .done(lb_done_raw),
+		.lw_valid, .lw_addr, .lw_data, .lw_ready, .lw_ent, .dropped(lb_dropped), .eol(lb_eol), .eol_list(lb_eol_list), .lopen(lb_open)
 	);
 	// its words go to DDR3 through aw2d_wcomb, gathered into bursts; the lists count as built (lb_done) when the
 	// last of them has gone
@@ -361,15 +416,120 @@ module holly_pvr
 	logic [2:0]  c2n;                   // CH2 words of the block taken
 	logic [31:0] words;                 // words given to the current picture
 	logic        init_wait;             // a TA_LIST_INIT waits for the list builder to finish
-	wire  hold = list_init || init_wait || lb_start;
+	// The next picture ahead of the list builder (2026-12-10). With the FIFO taking a whole picture the game has sent
+	// it, written STARTRENDER and TA_LIST_INIT and begun the next one while the list builder is still on it for most of
+	// a field: those words waited (Dolphin Blue on the board: 312,000 clocks a field on average). Now a TA_LIST_INIT
+	// that finds the picture before it closed (its STARTRENDER taken, or the LIST_INIT itself finishing it) opens the
+	// next one at the input (ahd): its words go into the FIFO behind the last one's, and the list builder gets none
+	// of them until it has been started for it (lz: none of the older words is left inside). One picture ahead: a
+	// second TA_LIST_INIT waits (init2) until the first has its buffer.
+	logic        in_pic;                // a picture is open at the input: its words go into the FIFO
+	logic        ahd, lz, in_rst, init2;
+	logic [18:0] occ, left;             // words inside the FIFO; of them the older picture's
+	logic [3:0]  li_key;                // the picture ahead: its TA_ISP_BASE region and field height
+	logic        li_p240;
+	logic        lb_tv, lb_tr;
+	wire  lb_gate = (ahd && lz) || lb_start;
+	assign lb_tv = ta_valid && !lb_gate;
+	assign ta_ready = lb_tr && !lb_gate;
+	wire  lb_pop = lb_tv && lb_tr;
+	wire  hold = list_init || (init_wait && !ahd) || init2 || lb_start || in_rst;
 	wire  sel_c2 = locked ? src_c2 : (!tw_valid && c2_valid);
 	wire  in_v = sel_c2 ? c2_valid : tw_valid;
-	wire  sink = building && !hold;
-	assign ta_valid = sink && in_v;
-	assign ta_data = sel_c2 ? c2_data : tw_data;
-	wire  take = in_v && !hold && (sink ? ta_ready : 1'b1);
-	assign tw_ready = !sel_c2 && !hold && (sink ? ta_ready : 1'b1);
-	assign c2_ready = sel_c2 && !hold && (sink ? ta_ready : 1'b1);
+	wire  sink = in_pic && !hold;
+	wire  [31:0] ti_data = sel_c2 ? c2_data : tw_data;
+	wire  tf_ok = tf_room;
+	wire  take = in_v && !hold && (sink ? tf_ok : 1'b1);
+	assign tw_ready = !sel_c2 && !hold && (sink ? tf_ok : 1'b1);
+	assign dbg_tw = {in_v && hold, in_v && !hold && sink && !tf_room};
+	assign c2_ready = sel_c2 && !hold && (sink ? tf_ok : 1'b1);
+
+	// The picture's words reach the list builder through a FIFO that holds a whole picture (ta_fifo.sv: 1,024 words in
+	// block memory, 262,000 in DDR3 behind them, 512 in front of the list builder). First it was 1,024 words, then
+	// 4,096 (2026-12-09): the list builder takes a word only between primitives (in M_RX) and needs 130 to 175 clocks
+	// a primitive, so a game that sends a picture in one go stood still behind it (a debug build counting the stores'
+	// waits by cause: the Rumble Fishes' fights 240,000 to 435,000 clocks of a field's 1,351,000, Demolish Fist as
+	// much, all of it "the FIFO is full"). Its DDR3 master is the frame buffer copy's (below), which waits while a
+	// burst of the FIFO's is under way; the copy runs only when no picture has been drawn for four fields.
+	logic         tf_active;
+	logic         tf_mrd, tf_mwe;
+	logic [25:0]  tf_maddr;
+	logic [7:0]   tf_mburst;
+	logic [63:0]  tf_mwdata;
+	wire          tf_w = take && sink;
+	wire          fc_wr;                // the frame buffer copy writes a row
+	ta_fifo #(.FB(10), .BB(9), .RB(17 - TAF_LB), .LB(TAF_LB), .AW(26), .BASE(TAF_BASE)) u_taf (.clk, .rst,
+		.w(tf_w), .w_data(ti_data), .room(tf_room), .ta_valid, .ta_ready, .ta_data, .empty(tf_empty),
+		.active(tf_active), .grant(!fc_wr),
+		.m_rd(tf_mrd), .m_we(tf_mwe), .m_addr(tf_maddr), .m_burst(tf_mburst), .m_wdata(tf_mwdata),
+		.m_busy(m_busy[6]), .m_rvalid(m_rvalid[6]), .m_rdata);
+	// The end-of-list interrupts are raised as the game's end-of-list word is taken, as the chip does, not when the
+	// list builder reaches it, a picture's digestion later (up to a field and more with the FIFO above: a game that
+	// waits for them before it goes on would have waited for the list builder all the same). So the parameters'
+	// lengths are followed here too, as aw2d_lb's M_PCW does: 32 bytes, or 64 for a polygon's global parameter with
+	// two volumes' or a textured offset intensity face (pc_g64), and for the vertices of sprites, modifier volumes and
+	// textured polygons with float colours or two volumes. A simulation check below compares the two.
+	logic [2:0]  ei_wi;                 // word of the 32 bytes
+	logic        ei_second, ei_64;      // in a parameter's second half; the parameter has one
+	logic        ei_in, ei_none, ei_v64; // a list is open; no global parameter yet in it; its vertices are 64 bytes
+	logic [2:0]  ei_list;
+	logic        ei_eol;
+	logic [2:0]  ei_eol_list;
+	wire  [2:0]  ei_para = ti_data[31:29];
+	wire  [2:0]  ei_pl = ei_in ? ei_list : ti_data[26:24];
+	wire         ei_g64 = ti_data[5:4] == 2'd2 && (ti_data[6] || (ti_data[3] && ti_data[2]));
+	wire         ei_first = tf_w && !ei_second && ei_wi == 3'd0;
+	always_ff @(posedge clk)
+	begin
+		ei_eol <= 1'b0;
+		if (tf_w)
+		begin
+			ei_wi <= ei_wi + 3'd1;
+			if (ei_wi == 3'd7) ei_second <= !ei_second && ei_64;
+			if (ei_first)
+			begin
+				ei_64 <= 1'b0;
+				case (ei_para)
+					3'd0: begin ei_in <= 1'b0; ei_none <= 1'b1; ei_eol <= 1'b1; ei_eol_list <= ei_pl; end
+					3'd4, 3'd5:
+					begin
+						ei_in <= 1'b1; ei_list <= ei_pl; ei_none <= 1'b0;
+						if (ei_pl == 3'd1 || ei_pl == 3'd3 || ei_para == 3'd5) ei_v64 <= 1'b1;
+						else
+						begin
+							ei_v64 <= ti_data[3] && (ti_data[5:4] == 2'd1 || ti_data[6]);
+							ei_64 <= ei_g64;
+						end
+					end
+					3'd7: ei_64 <= !ei_none && ei_v64;
+					default: ;
+				endcase
+			end
+		end
+		if (rst || in_rst) begin ei_wi <= 3'd0; ei_second <= 1'b0; ei_64 <= 1'b0; ei_in <= 1'b0; ei_none <= 1'b1; ei_v64 <= 1'b0; end
+	end
+	wire         ta_eol = ta_late ? lb_eol : ei_eol;
+	wire  [2:0]  ta_eol_list = ta_late ? lb_eol_list : ei_eol_list;
+	assign ev_open = (ta_late ? lb_open || !tf_empty : ei_in) || (in_v && sink);
+`ifdef VERILATOR
+	// the list builder's own end-of-list words must be the same ones, in order
+	logic [2:0] ec_q [0:63];
+	logic [5:0] ec_w, ec_r, ec_b;       // (ec_b: where the picture ahead begins)
+	always_ff @(posedge clk)
+	begin
+		if (ei_eol) begin ec_q[ec_w] <= ei_eol_list; ec_w <= ec_w + 6'd1; end
+		if (lb_eol)
+		begin
+			if (ec_w == ec_r) $display("holly_pvr: the list builder's end of list %0d with none seen at the input", lb_eol_list);
+			else if (ec_q[ec_r] != lb_eol_list) $display("holly_pvr: end of list %0d at the input, %0d in the list builder", ec_q[ec_r], lb_eol_list);
+			ec_r <= ec_r + 6'd1;
+		end
+		if (in_rst) ec_b <= ec_w;
+		if (lb_finish && (ahd ? ec_b : ec_w) != ec_r) $display("holly_pvr: %0d ends of list at the input the list builder has not seen", (ahd ? ec_b : ec_w) - ec_r);
+		if (lb_finish) ec_r <= ahd ? ec_b : ec_w;
+		if (rst) begin ec_w <= 6'd0; ec_r <= 6'd0; ec_b <= 6'd0; end
+	end
+`endif
 	always_ff @(posedge clk)
 	begin
 		if (take)
@@ -387,7 +547,7 @@ module holly_pvr
 				src_c2 <= 1'b0;
 			end
 		end
-		if (lb_start) words <= '0;
+		if (in_rst) words <= '0;
 		if (rst) begin locked <= 1'b0; c2n <= '0; src_c2 <= 1'b0; end
 	end
 
@@ -396,8 +556,11 @@ module holly_pvr
 	logic [3:0]  ready;                 // its lists are finished
 	logic [1:0]  shown, pend;           // drawn at each vertical blank; to be shown from the next
 	logic        have_shown, have_pend;
-	logic [31:0] bg_argb [0:3];
-	logic [31:0] bg_depth [0:3];
+	// the background's colour and depth in MLABs (2026-12-12, room): not reset, a buffer's word reads 0 until it is
+	// written (bg_av, bg_dv), as when they were registers cleared at reset
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] bg_argb [0:3];
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] bg_depth [0:3];
+	logic [3:0]  bg_av, bg_dv;
 	logic [31:0] bufwords [0:3];
 	// render done after Flycast's delay (at 81 MHz: 182,250 clocks plus 40.5 a byte, at most 607,500), worked out when a
 	// buffer's word count is kept (bufdel) and for the picture being built a clock late (wdel), so that STARTRENDER only
@@ -409,7 +572,7 @@ module holly_pvr
 	endfunction
 	logic [21:0] bufdel [0:3];
 	logic [21:0] wdel;
-	always_ff @(posedge clk) wdel <= rdelay(words);
+	always_ff @(posedge clk) wdel <= rdelay(words);     // (bufdel takes it too: the last word came clocks before)
 	logic        ifin;                  // a TA_LIST_INIT finishes the picture still being built before it starts its own
 	typedef enum logic [3:0] { T_IDLE, T_FIN, T_FINW, T_BG0, T_BG0W, T_BGT, T_BGTW, T_BG1, T_BG1W, T_BIAS, T_SHOW } tst_t;
 	tst_t tst;
@@ -430,6 +593,9 @@ module holly_pvr
 	logic [1:0]  rd_scl;
 	always_ff @(posedge clk) rd_k <= 15'(rd_pclk) * 15'd59;
 	logic        sr_pend;               // a STARTRENDER waiting for the last to be done
+	logic        fw;                    // the STARTRENDER being taken waits for its lists to be finished
+	logic [3:0]  rd_hold;               // render done not yet: the STARTRENDER's change of texture sets is on its way
+	logic [21:0] pel;                   // clocks a waiting STARTRENDER has waited (its render done counts from its write)
 	// a render to texture (FB_W_SOF1 bit 24 at its STARTRENDER) is not shown: the core does not draw into video memory, and
 	// shown it took the place of the game's picture. Demolish Fist's character select renders to a texture and then
 	// its picture every other frame, the texture's render last: the board showed a black screen (2026-12-05)
@@ -440,17 +606,25 @@ module holly_pvr
 	wire  [CW-1:0] sr_cfg_now = {fb_w_sof1[VB-1:3], fb_w_stride, fb_x_max[10] ? 10'h3FF : fb_x_max[9:0], fb_y_max,
 		fb_w_ctrl[2:0], fb_w_ctrl[23], fb_w_ctrl[15:8]};
 	logic [CW-1:0] sr_cfg, sr_pend_cfg, rtt_cfg;
+	// ... and its background's: with a picture ahead the game has written the next STARTRENDER's registers before this
+	// one's lists are finished and its background is read: {PARAM_BASE's region, the background strip's address,
+	// ISP_BACKGND_T's shadow bit, skip and vertex, FPU_SHAD_SCALE's enable, ISP_BACKGND_D}
+	localparam int BGW = VB + 44;      // (the list key, the strip's address, then 40 bits)
+	wire  [VB-1:0] bg_strip_now = {param_base[VB-1:20], 20'd0} + VB'({isp_backgnd_t[23:3], 2'd0});
+	wire  [BGW-1:0] sr_bg_now = {param_base[23:20], bg_strip_now, isp_backgnd_t[27:24], isp_backgnd_t[2:0], fpu_shad_scale[8], isp_backgnd_d};
+	logic [BGW-1:0] sr_bg, sr_pend_bg;
+	wire  [BGW-1:0] sr_bg_v = startrender ? sr_bg_now : sr_pend_bg;     // T_IDLE: the STARTRENDER being taken
 	wire         rtt_held;            // its buffer is to be drawn
 	logic [1:0]  rtt_buf;             // the render to texture to draw: its buffer
 	logic        rtt_new;             // one taken (T_SHOW): both its parities to draw
 	logic        rtt_job;             // the drawing that runs is a render to texture's
 	logic [1:0]  rtt_need;            // its parities still to draw
 	logic        snap_req_q;
-	wire  [VB-1:0] bg_strip = {param_base[VB-1:20], 20'd0} + VB'({isp_backgnd_t[23:3], 2'd0});
+	wire  [VB-1:0] bg_strip = sr_bg[VB+39:40];
 
 	logic        bias_done;
 	logic [31:0] bias_q;
-	bg_bias u_bias (.clk, .go(tst == T_BG1W && m_rvalid[5]), .d(isp_backgnd_d), .done(bias_done), .q(bias_q));
+	bg_bias u_bias (.clk, .go(tst == T_BG1W && m_rvalid[5]), .d(sr_bg[31:0]), .done(bias_done), .q(bias_q));
 	// the copy's reads go first; the background read waits while a copy burst is out
 	assign m_rd[5] = fc_reading ? fc_rd : bg_req;
 	assign m_we[5] = 1'b0;
@@ -463,14 +637,59 @@ module holly_pvr
 	always_ff @(posedge clk)
 	begin
 		logic [1:0] f;
+		logic [3:0] nk;
+		nk = ahd ? li_key : ta_isp_base[23:20];
 		lb_start <= 1'b0;
 		lb_finish <= 1'b0;
+		in_rst <= 1'b0;
+		// the picture's end to the list builder when it has had the last of its words
+		if (lbf_req && (ahd ? lz : tf_empty)) begin lb_finish <= 1'b1; lbf_req <= 1'b0; end
+		occ <= occ + 19'(tf_w) - 19'(lb_pop);
+		if (ahd && !lz && lb_pop) begin left <= left - 19'd1; lz <= left == 19'd1; end
 		ev_ta <= '0;
 		snap_req <= 1'b0;
-		if (startrender && (tst != T_IDLE || ifin)) begin sr_pend <= 1'b1; sr_pend_tex <= fb_w_tex; sr_pend_cfg <= sr_cfg_now; end
+		snap_flip <= 1'b0;
+		if (startrender && (tst != T_IDLE || ifin || (init_wait && ahd)))
+		begin
+			sr_pend <= 1'b1; sr_pend_tex <= fb_w_tex; sr_pend_cfg <= sr_cfg_now; sr_pend_bg <= sr_bg_now;
+			pel <= '0;
+		end
+		else if (!(&pel)) pel <= pel + 22'd1;
+		// the picture's lists are finished (the background is read meanwhile: T_FINW)
+		if (fw && lb_done) begin fw <= 1'b0; building <= 1'b0; ready[rb] <= 1'b1; end
+		// Render done after its delay. Until 2026-12-10 it also waited for the picture's hand-over (T_SHOW, then
+		// T_IDLE), which was no wait while the lists were all but finished at STARTRENDER; with the TA's FIFO holding a
+		// whole picture they are finished up to a field and more later, and a game that waits for render done before
+		// it builds its next picture stood still for that long. What it has to wait for is the change of texture
+		// sets (snap_flip, at T_FIN: video memory written after render done is the next picture's) and, if that
+		// change had to wait for the last picture's copy pass, for that (snap_merge): a game that rewrites a texture
+		// right after render done would have it copied half written into the picture before (2026-12-04). ta_late
+		// (a debug build's switch) keeps the old wait.
+		rd_hold <= {1'b0, rd_hold[3:1]};
+		snap_req_q <= snap_req;
+		if (rd_scl[0])                  // (the NAOMI's stretch for the CPU's clock: the count held meanwhile)
+		begin
+			rd_prod <= 37'(rdcnt) * 37'(rd_k);
+			rd_scl <= 2'b10;
+		end
+		else if (rd_scl[1])
+		begin
+			rdcnt <= (rd_prod[36:12] > 25'd1200000) ? 22'd1200000 : rd_prod[33:12];
+			rd_scl <= 2'b00;
+		end
+		else if (rd_run)
+		begin
+			if (rdcnt == 22'd0) begin
+				if (!snap_merge && (ta_late ? (!snap_req && !snap_req_q && tst == T_IDLE) : rd_hold == 4'd0))
+				begin
+					rd_run <= 1'b0; ev_ta[2:0] <= 3'b111;
+				end
+			end
+			else rdcnt <= rdcnt - 22'd1;
+		end
 		rtt_new <= 1'b0;
-		if (lb_eol)
-			case (lb_eol_list)
+		if (ta_eol)
+			case (ta_eol_list)
 				3'd0: ev_ta[7] <= 1'b1;
 				3'd1: ev_ta[8] <= 1'b1;
 				3'd2: ev_ta[9] <= 1'b1;
@@ -484,15 +703,18 @@ module holly_pvr
 		// Slug 6 builds a picture a field ahead (LIST_INIT A, its lists, LIST_INIT B, its lists, STARTRENDER A,
 		// LIST_INIT A, ...), and its pictures were dropped when the next LIST_INIT threw them away. So four buffers:
 		// the shown one, the one waiting to be shown, a finished one waiting for its STARTRENDER, the one being built.
-		if (list_init) init_wait <= 1'b1;
-		if ((list_init || init_wait) && tst == T_IDLE && !startrender && !sr_pend && !ifin)
+		// (a picture ahead is started before the STARTRENDER that waits, which is its own)
+		if (list_init) begin if (init_wait && ahd) init2 <= 1'b1; else init_wait <= 1'b1; end
+		if (init2 && !init_wait) begin init2 <= 1'b0; init_wait <= 1'b1; end
+		if ((list_init || init_wait) && tst == T_IDLE && !ifin && (ahd || (!startrender && !sr_pend)))
 		begin
 			if (building)
 			begin
-				lb_finish <= 1'b1;
-				bufwords[bb] <= words; bufdel[bb] <= rdelay(words);
+				lbf_req <= 1'b1;
+				bufwords[bb] <= words; bufdel[bb] <= wdel;
 				ifin <= 1'b1;
 				init_wait <= 1'b1;
+				in_pic <= 1'b0;
 			end
 			else
 			begin
@@ -503,17 +725,27 @@ module holly_pvr
 					if (!(have_shown && shown == 2'(b)) && !(have_pend && pend == 2'(b)) && !(rtt_held && rtt_buf == 2'(b))) f = 2'(b);
 				for (int b = 3; b >= 0; b--)
 					if (!(have_shown && shown == 2'(b)) && !(have_pend && pend == 2'(b)) && !(rtt_held && rtt_buf == 2'(b)) &&
-					    (!ready[b] || key[b] == ta_isp_base[23:20] || key[b] == 4'hF)) f = 2'(b);
+					    (!ready[b] || key[b] == nk || key[b] == 4'hF)) f = 2'(b);
 				bb <= f;
 				// the new picture takes TA_ISP_BASE's region: an older picture there is gone (the game overwrote it)
-				for (int b = 0; b < 4; b++) if (key[b] == ta_isp_base[23:20]) key[b] <= 4'hF;
-				key[f] <= ta_isp_base[23:20];
+				for (int b = 0; b < 4; b++) if (key[b] == nk) key[b] <= 4'hF;
+				key[f] <= nk;
 				ready[f] <= 1'b0;
 				building <= 1'b1;
-				built_p240 <= p240;
+				built_p240 <= ahd ? li_p240 : p240;
 				lb_start <= 1'b1;
 				init_wait <= 1'b0;
+				in_pic <= 1'b1;
+				if (!ahd) in_rst <= 1'b1;
+				ahd <= 1'b0;
 			end
+		end
+		// a TA_LIST_INIT that cannot start its picture yet, the one before it closed: the picture ahead
+		else if (init_wait && !ahd && !in_pic && !list_init && !ta_late)
+		begin
+			ahd <= 1'b1; in_pic <= 1'b1; in_rst <= 1'b1;
+			left <= occ - 19'(lb_pop); lz <= (occ - 19'(lb_pop)) == 19'd0;
+			li_key <= ta_isp_base[23:20]; li_p240 <= p240;
 		end
 		if (ifin && lb_done)
 		begin
@@ -524,42 +756,49 @@ module holly_pvr
 		// STARTRENDER
 		case (tst)
 			T_IDLE:
-				if ((startrender || sr_pend) && !ifin)
+				if ((startrender || sr_pend) && !ifin && !(init_wait && ahd))
 				begin
 					logic [21:0] d;
 					sr_pend <= 1'b0;
 					sr_tex <= startrender ? fb_w_tex : sr_pend_tex;
 					sr_cfg <= startrender ? sr_cfg_now : sr_pend_cfg;
+					sr_bg <= sr_bg_v;
 					rb_ok <= 1'b0;
 					d = wdel;
 					for (int b = 0; b < 4; b++)
-						if (key[b] == param_base[23:20] && (ready[b] || (building && bb == 2'(b))))
+						if (key[b] == sr_bg_v[BGW-1:BGW-4] && (ready[b] || (building && bb == 2'(b))))
 						begin
 							rb <= 2'(b); rb_ok <= 1'b1;
 							d = (building && bb == 2'(b)) ? wdel : bufdel[b];
 						end
 					rd_run <= 1'b1;
-					rdcnt <= d;
+					rdcnt <= startrender ? d : (d > pel) ? d - pel : 22'd0;
+					rd_hold <= 4'hF;
 					rd_scl <= {1'b0, rd_k != 15'd0};
 					tst <= T_FIN;
 				end
 			T_FIN:
+			begin
+				snap_flip <= rb_ok;
 				if (!rb_ok) tst <= T_IDLE;
-				else if (building && bb == rb)
+				else
 				begin
-					lb_finish <= 1'b1;
-					bufwords[rb] <= words; bufdel[rb] <= rdelay(words);
-					tst <= T_FINW;
-				end
-				else begin bg_a <= bg_strip; tst <= T_BG0; end
-			T_FINW:
-				if (lb_done)
-				begin
-					building <= 1'b0;
-					ready[rb] <= 1'b1;
+					// the picture still being built: its end to the list builder; the background is read meanwhile
+					// (its vertices are the game's own words in video memory: read at STARTRENDER, as the chip does,
+					// not a field later when the lists are finished)
+					if (building && bb == rb)
+					begin
+						lbf_req <= 1'b1;
+						bufwords[rb] <= words; bufdel[rb] <= wdel;
+						in_pic <= 1'b0;
+						fw <= 1'b1;
+					end
 					bg_a <= bg_strip;
 					tst <= T_BG0;
 				end
+			end
+			T_FINW:
+				if (!fw) tst <= T_SHOW;
 			// the background: ISP word, TSP word (its "use alpha"), then the colour of vertex tag_offset
 			T_BG0:
 				if (bg_req && !m_busy[5]) tst <= T_BG0W;
@@ -570,10 +809,10 @@ module holly_pvr
 					logic [7:0] vo;
 					logic [VB-1:0] va;
 					bg_isp <= bg_word;
-					vs = 6'd3 + {3'd0, isp_backgnd_t[26:24]};
-					if (fpu_shad_scale[8] && isp_backgnd_t[27]) vs = vs + {3'd0, isp_backgnd_t[26:24]};
+					vs = 6'd3 + {3'd0, sr_bg[38:36]};
+					if (sr_bg[32] && sr_bg[39]) vs = vs + {3'd0, sr_bg[38:36]};
 					// vertex: x, y, z, [u, v | uv], colour
-					vo = 8'(isp_backgnd_t[2:0]) * 8'(vs) + 8'd3;
+					vo = 8'(sr_bg[35:33]) * 8'(vs) + 8'd3;
 					va = bg_a + VB'({vo, 2'd0}) + VB'(12) + (bg_word[25] ? (bg_word[22] ? VB'(4) : VB'(8)) : VB'(0));
 					bg_va <= va;
 					bg_a <= bg_a + VB'(4);
@@ -593,11 +832,11 @@ module holly_pvr
 			T_BG1W:
 				if (m_rvalid[5])
 				begin
-					bg_argb[rb] <= bg_usea ? bg_word : {8'hFF, bg_word[23:0]};
+					bg_argb[rb] <= bg_usea ? bg_word : {8'hFF, bg_word[23:0]}; bg_av[rb] <= 1'b1;
 					tst <= T_BIAS;
 				end
 			T_BIAS:                             // the depth, as FillBGP biases it
-				if (bias_done) begin bg_depth[rb] <= bias_q; tst <= T_SHOW; end
+				if (bias_done) begin bg_depth[rb] <= bias_q; bg_dv[rb] <= 1'b1; tst <= T_FINW; end
 			T_SHOW:
 				// a render to texture waits while the last one is being drawn (its buffer and target are in use)
 				if (!(sr_tex && rtt_job))
@@ -613,34 +852,15 @@ module holly_pvr
 		begin
 			shown <= pend; have_shown <= 1'b1; have_pend <= 1'b0;
 		end
-		// render done after the delay, and not while the texture copy that will serve this picture takes writes made
-		// after its STARTRENDER (a STARTRENDER while the last picture's copy still waited for a drawing: the copy then
-		// takes both mark sets): MvC2 rewrites a character's texture right after render done, and that copy took it
-		// into the picture before (whole, or half when it overtook the CPU's writes)
-		snap_req_q <= snap_req;
-		if (rd_scl[0])
-		begin
-			rd_prod <= 37'(rdcnt) * 37'(rd_k);
-			rd_scl <= 2'b10;
-		end
-		else if (rd_scl[1])
-		begin
-			rdcnt <= (rd_prod[36:12] > 25'd1200000) ? 22'd1200000 : rd_prod[33:12];
-			rd_scl <= 2'b00;
-		end
-		else if (rd_run)
-		begin
-			if (rdcnt == 22'd0) begin
-				if (!snap_merge && !snap_req && !snap_req_q && tst == T_IDLE) begin rd_run <= 1'b0; ev_ta[2:0] <= 3'b111; end
-			end
-			else rdcnt <= rdcnt - 22'd1;
-		end
 		if (rst)
 		begin
-			tst <= T_IDLE; building <= 1'b0; ready <= '0; rd_run <= 1'b0; init_wait <= 1'b0; have_pend <= 1'b0;
+			tst <= T_IDLE; building <= 1'b0; ready <= '0; rd_run <= 1'b0; init_wait <= 1'b0; have_pend <= 1'b0; lbf_req <= 1'b0;
+			fw <= 1'b0; rd_hold <= '0; pel <= '0;
+			in_pic <= 1'b0; ahd <= 1'b0; lz <= 1'b0; init2 <= 1'b0; occ <= '0; left <= '0; in_rst <= 1'b0;
 			have_shown <= 1'b0; shown <= 2'd0; sr_pend <= 1'b0; ifin <= 1'b0; rd_scl <= 2'b00;
 			bb <= 2'd0;
-			for (int b = 0; b < 4; b++) begin key[b] <= 4'hF; bg_argb[b] <= '0; bg_depth[b] <= '0; end
+			for (int b = 0; b < 4; b++) key[b] <= 4'hF;
+			bg_av <= '0; bg_dv <= '0;
 			built_p240 <= p240;
 		end
 	end
@@ -717,8 +937,8 @@ module holly_pvr
 	wire  [1:0]  dbuf = rtt_job ? rtt_buf : shown;     // the buffer being drawn
 	wire  [23:0] sb24 = {2'd0, dbuf, 20'd0};
 	aw2d_core #(.TB(VRAM_W + 3)) u_core (
-		.clk, .rst, .start(c_start), .field(c_field), .hdr_base(sb24), .bg_argb(bg_argb[dbuf]),
-		.bg_depth(bg_depth[dbuf]), .busy(c_busy),
+		.clk, .rst, .start(c_start), .field(c_field), .hdr_base(sb24), .bg_argb(bg_av[dbuf] ? bg_argb[dbuf] : 32'd0),
+		.bg_depth(bg_dv[dbuf] ? bg_depth[dbuf] : 32'd0), .busy(c_busy),
 		.lm_req, .lm_addr, .lm_len, .lm_ack, .lm_valid, .lm_data(m_rdata),
 		.pal_ctrl(pal_ctrl_r), .text_stride(tstride_r), .pal_we, .pal_waddr, .pal_wdata,
 		.tx_req, .tx_addr, .tx_beats, .tx_ack, .tx_valid, .tx_data(m_rdata),
@@ -791,7 +1011,7 @@ module holly_pvr
 	wire  swap_now = vbl_start && !rendering && have_pend && tst != T_SHOW && !snap_busy && !pal_busy;   // the waiting picture becomes the shown one
 	wire  [1:0] need_v = swap_now ? 2'b11 : (have_shown ? need : 2'b00);
 	wire  [7:0] pic_v = swap_now ? pic + 8'd1 : pic;
-	wire        cpar = fld ^ swap;      // the coming field's parity
+	wire        cpar = fld ^ swap ^ flip;   // the coming field's parity (flipped: the other rows)
 	wire  [7:0] age_c = pic_v - dpic[cpar];
 	wire  [7:0] age_o = pic_v - dpic[!cpar];
 	wire  par_v = (need_v[!cpar] && (!need_v[cpar] || age_o > age_c)) ? !cpar : cpar;
@@ -887,7 +1107,8 @@ module holly_pvr
 	wire  [1:0]  fdepth = fb_r_ctrl[3:2];
 	wire  [9:0]  fxw = fb_r_size[9:0] + 10'd1;                     // longwords a line
 	wire  [9:0]  fstride = fb_r_size[9:0] + fb_r_size[29:20];      // longwords from a line's start to the next's
-	wire         fwtake = (fs == F_WR) && !m_busy[6];
+	wire         fwtake = (fs == F_WR) && !m_busy[6] && !tf_active;
+	assign fc_wr = fs == F_WR;
 	wire  [8:0]  fwb_n = fwb + 9'(fwtake);
 	assign fc_reading = (fs == F_RD || fs == F_RDW);
 	assign bg_out = (tst == T_BG0W || tst == T_BG1W);
@@ -895,11 +1116,12 @@ module holly_pvr
 	assign fc_rd = (fs == F_RD) && !bg_out;
 	assign fc_raddr = VRAM_BASE + v32w(fsrc);
 	assign fc_rburst = {1'b0, fn};
-	assign m_rd[6] = 1'b0;
-	assign m_we[6] = (fs == F_WR);
-	assign m_addr[6] = FB_BASE + {8'd0, frow, 9'd0} + {17'd0, fwb[8:6], 6'd0};
-	assign m_burst[6] = 8'd64;
-	assign m_wdata[6] = {8'd0, flq[47:24], 8'd0, flq[23:0]};
+	// (the master is the tile accelerator FIFO's too: tf_active)
+	assign m_rd[6] = tf_mrd;
+	assign m_we[6] = tf_active ? tf_mwe : (fs == F_WR);
+	assign m_addr[6] = tf_active ? tf_maddr : FB_BASE + {8'd0, frow, 9'd0} + {17'd0, fwb[8:6], 6'd0};
+	assign m_burst[6] = tf_active ? tf_mburst : 8'd64;
+	assign m_wdata[6] = tf_active ? tf_mwdata : {8'd0, flq[47:24], 8'd0, flq[23:0]};
 	assign m_be[6] = 8'hFF;
 	function automatic logic [23:0] px16(input logic [15:0] p, input logic rgb565);
 		logic [7:0] r, g, b;
@@ -976,8 +1198,8 @@ module holly_pvr
 		if (rst) fs <= F_IDLE;
 	end
 
-	assign dbg_ta = {lb_start, lb_eol, lb_eol_list, take && !sel_c2, take && sel_c2, sink, ta_data};
+	assign dbg_ta = {lb_start, lb_eol, lb_eol_list, take && !sel_c2, take && sel_c2, sink, ti_data};
 	assign dbg = {fields, lates, rclk_last, words[23:0], lb_dropped, 2'd0, shown, 2'd0, pend, ready, have_shown,
-		have_pend, building, rendering, tst, rtts, scanline, fieldnum, vflag, sc_late, 2'd0, c_field, pic};
+		have_pend, building, rendering, tst, rtts, scanline, fieldnum, vflag, sc_late, 1'b0, !tf_empty, c_field, pic};   // (bit 9: words of a picture not yet through the list builder)
 endmodule
 `default_nettype wire

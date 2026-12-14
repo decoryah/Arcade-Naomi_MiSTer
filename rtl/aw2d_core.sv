@@ -15,10 +15,10 @@
 // triangle with a depth plane has its texture coordinates perspective-correct (see "perspective" below).
 //
 // List memory, 64-bit words:
-//   header (hdr_base + tile):  [9:0] opaque entries, [25:16] translucent entries, [55:32] address of the tile's
-//                              block of 1024 entries. Opaque entries are stored upwards from the block's start,
+//   header (hdr_base + tile):  [10:0] opaque entries, [26:16] translucent entries, [55:32] address of the tile's
+//                              block of 1536 entries. Opaque entries are stored upwards from the block's start,
 //                              translucent ones downwards from its end, so a list builder can add to either as the
-//                              polygons arrive; a tile has at most 1023 entries (read in bursts of up to 128).
+//                              polygons arrive; a tile has at most 1535 entries (read in bursts of up to 128).
 //   entry:                     [31:0] depth (float bits, positive), [55:32] record address, [60:56] record beats
 //   record:
 //     beat 0  [0] triangle  [1] textured  [2] colour gradients  [3] offset colour  [4] use alpha  [5] ignore texture
@@ -30,12 +30,14 @@
 //             [56] VQ codes after the smaller mip levels'  [57] depth per pixel (a depth plane follows the edges)
 //             [58] perspective: the u and v planes are of u / w and v / w (scaled down by beat 3's shifts)
 //             [59] 240p: v is kept within texel rows beat 3 [63:52] (signed) to that plus beat 1 [31:21]
-//     beat 1  [20:0] texture address / 8   [31:21] ([59]) texel rows after the first   [63:32] depth
+//     beat 1  [20:0] texture address / 8   [31:21] ([59]) texel rows after the first   [63:32] depth (with [57]:
+//             the nearest of the triangle's corners' depths, for the early depth check only)
 //     beat 2  [9:0] x0  [19:10] x1  [28:20] y0  [37:29] y1 (inclusive)  [61:38] offset colour RGB
 //     beat 3  [31:0] colour ARGB (when there are no gradients)  [39:32] the depth plane's exponent
 //             [45:40] [51:46] perspective: the u and v planes' shifts  [63:52] ([59]) the first texel row
 //     then two beats per attribute that is present, in this order: u, v (textured), a, r, g, b (gradients),
-//     edge 0, 1, 2 (triangle), depth (with [57]):   first [31:0] value at pixel (x0, y0), [57:32] step per pixel in x;
+//     edge 0, 1, 2 (triangle), depth (with [57]):   first [31:0] value at pixel (x0, y0), [57:32] step per pixel in x,
+//                                ([58] of the depth's: its steps saturated, no early depth check);
 //                                second [25:0] step per line in y
 //     The depth plane is 16 times a depth on a scale where 2^27 is 1.0 times 2^(exponent - 127); a pixel's value
 //     becomes float bits for the test (0 where it is not above zero).
@@ -99,10 +101,10 @@ module aw2d_core #(
     wire [10:0]  seg_left = (e < n_op) ? n_op - e : n_all - e;      // entries to read before the next jump
 
     // entries of the tile: [31:0] depth, [55:32] record address, [60:56] beats
-    reg  [60:0]  ent [0:1023];
+    reg  [60:0]  ent [0:2047];
     reg  [60:0]  ent_q;
-    reg   [9:0]  ent_ra;
-    reg   [9:0]  ent_wa;
+    reg  [10:0]  ent_ra;
+    reg  [10:0]  ent_wa;
     reg          ent_we;
     reg  [60:0]  ent_wd;
     always_ff @(posedge clk) begin
@@ -110,10 +112,10 @@ module aw2d_core #(
         ent_q <= ent[ent_ra];
     end
     // a second entry memory for the sort
-    reg  [60:0]  ent2 [0:1023];
+    reg  [60:0]  ent2 [0:2047];
     reg  [60:0]  ent2_q;
-    reg   [9:0]  ent2_ra;
-    reg   [9:0]  ent2_wa;
+    reg  [10:0]  ent2_ra;
+    reg  [10:0]  ent2_wa;
     reg          ent2_we;
     reg  [60:0]  ent2_wd;
     always_ff @(posedge clk) begin
@@ -192,6 +194,7 @@ module aw2d_core #(
     reg  [63:0]  n_ctl;
     reg  [20:0]  n_tex_addr;
     reg  [31:0]  n_depth;
+    reg          n_zsat;                    // the depth plane's steps saturated (its word's bit 58): no early check
     reg  [23:0]  n_ofs_rgb;
     reg   [7:0]  n_zexp;
     reg   [5:0]  n_shu, n_shv;
@@ -219,6 +222,7 @@ module aw2d_core #(
     wire  [2:0]  c_src      = ctl[8:6];
     wire  [2:0]  c_dst      = ctl[11:9];
     wire         c_nozw     = ctl[12];
+    wire         c_trl      = ctl[60];      // from the translucent list: its pixels never put the depth back
     wire  [2:0]  c_zmode    = ctl[15:13];
     wire  [1:0]  c_shade    = ctl[17:16];
 
@@ -227,6 +231,8 @@ module aw2d_core #(
     wire  [8:0]  ty0 = {ty, 5'd0};
     reg   [9:0]  xs, xe, wx;
     reg   [8:0]  ys, ye, wy;
+    reg   [9:0]  wx_n;                      // where the walker goes at this edge (see the sequencer)
+    reg   [8:0]  wy_n;
     reg          empty;
     reg   [9:0]  dxs;                       // (the primitive being unpacked: its first pixel's distance from its
     reg   [8:0]  dys;                       // values' reference corner)
@@ -276,12 +282,40 @@ module aw2d_core #(
     wire signed [31:0] e3_7 = cur[7] + {{3{ddx3[7][28]}}, ddx3[7]}, e7_7 = cur[7] + {{3{ddx7[7][28]}}, ddx7[7]};
     wire signed [31:0] e3_8 = cur[8] + {{3{ddx3[8][28]}}, ddx3[8]}, e7_8 = cur[8] + {{3{ddx7[8][28]}}, ddx7[8]};
     wire  [10:0] wx7 = {1'b0, wx} + 11'd7, wx3 = {1'b0, wx} + 11'd3;
-    wire         skip8 = c_tri && wx7 <= {1'b0, xe} &&
-                         ((cur[6][31] && e7_6[31]) || (cur[7][31] && e7_7[31]) || (cur[8][31] && e7_8[31]));
-    wire         skip4 = c_tri && !skip8 && wx3 <= {1'b0, xe} &&
-                         ((cur[6][31] && e3_6[31]) || (cur[7][31] && e3_7[31]) || (cur[8][31] && e3_8[31]));
-    wire         line_end = last_x || (skip8 && wx7 == {1'b0, xe}) || (skip4 && wx3 == {1'b0, xe});
-    wire         w_valid = st == S_WALK && covered;
+    // Early depth check (2026-12-09: Dolphin Blue's first stage walked about 600,000 hidden pixels a field in its
+    // heaviest frames, a clock each). A copy of the tile's depths as 16-bit codes (a float's bits 30-15: rounded
+    // down), a row of 32 in one word. A run of 8 or 4 pixels from the walker's place is passed in one step when every
+    // pixel's code there is at least the primitive's nearest depth's (its record's depth: a depth plane's nearest
+    // corner, from the list builder) plus two: then every pixel of the run fails the test (the one more covers a
+    // plane's rounding past its corners; a plane whose steps saturated is never checked). Only for the tests
+    // "greater" and "greater or equal", which can only raise a depth; the pixels still on their way have the walker's
+    // test (another test takes over only when they are through), so the copy is never above the depth the test will
+    // meet. The walker's row is read at each edge, its 32 codes compared in that clock and the runs that fail
+    // registered (ez_a8, ez_a4) for the next clock, if the walker is still on that row and its primitive fails
+    // wherever the last one did (ez_v): neither the memory nor the comparisons are in the walker's own one-clock loop
+    // (they were, in a first try: 65 MHz). The first clock of a row or of a primitive started after a wait has no
+    // check. A run the check passes ends before the line's last pixel (the line's end stays the edges' and the
+    // walker's). The copy is set to the background's depth while the next tile's header and list are read (the
+    // walker waits for it).
+    reg          ezc_busy, ezc_d;
+    reg [ROWB-1:0] ezc_i;
+    localparam   EZB = 16;                  // bits of a depth's code
+    reg  [EZB:0] ez_zm;                     // the primitive's nearest depth's code, plus two
+    reg          ez_md;                     // its test is "greater" or "greater or equal" (and its plane is good)
+    reg  [31:0]  ez_a8, ez_a4;              // from pixel x of the row, 8 (4) pixels fail against ez_zm
+    reg          ez_v;                      // they are the walker's row's, for the current primitive
+    wire  [31:0] ez_s8 = ez_a8 >> wx[4:0], ez_s4 = ez_a4 >> wx[4:0];
+    wire [10:0]  wx8 = {1'b0, wx} + 11'd8, wx4 = {1'b0, wx} + 11'd4;
+    wire         ez8 = ez_v && ez_md && wx8 <= {1'b0, xe} && ez_s8[0];
+    wire         ez4 = ez_v && ez_md && wx4 <= {1'b0, xe} && ez_s4[0];
+    wire         eg8 = c_tri && wx7 <= {1'b0, xe} &&
+                       ((cur[6][31] && e7_6[31]) || (cur[7][31] && e7_7[31]) || (cur[8][31] && e7_8[31]));
+    wire         eg4 = c_tri && wx3 <= {1'b0, xe} &&
+                       ((cur[6][31] && e3_6[31]) || (cur[7][31] && e3_7[31]) || (cur[8][31] && e3_8[31]));
+    wire         skip8 = eg8 || ez8;
+    wire         skip4 = !skip8 && (eg4 || ez4);
+    wire         line_end = last_x || (eg8 && wx7 == {1'b0, xe}) || (!eg8 && eg4 && wx3 == {1'b0, xe});
+    wire         w_valid = st == S_WALK && covered && !skip8 && !skip4;
     function automatic [7:0] sat8(input signed [31:0] v);
         begin
             sat8 = v[31] ? 8'd0 : (|v[30:24]) ? 8'hff : v[23:16];
@@ -530,7 +564,8 @@ module aw2d_core #(
     reg  [31:0]   bs, bd;                   // the blend's two products, per channel
     wire          p9_we = p9_v && ben_lo;
     // a pixel that adds nothing (the source's term zero, the destination kept whole) leaves the depth as it was
-    wire          p9_unseen = p9_dk && bs == 32'd0;
+    reg           p9_ft;                    // a translucent pixel that keeps more than half of the destination
+    wire          p9_unseen = (p9_dk && bs == 32'd0) || p9_ft;
     wire [64:0]   p9_d  = {1'b1, p9_unseen ? p9_dz : p9_z, add8(bs[31:24], bd[31:24]), add8(bs[23:16], bd[23:16]),
                            add8(bs[15:8], bd[15:8]), add8(bs[7:0], bd[7:0])};
     wire          w0 = rbuf ? fl_q : p9_we;
@@ -552,6 +587,53 @@ module aw2d_core #(
     wire [64:0]   dq    = rbuf ? tq1 : tq0;
     wire [31:0]   dst   = dq[64] ? dq[31:0] : bg_argb;
     wire [31:0]   dst_z = dq[64] ? dq[63:32] : bg_depth;
+
+    // the early depth check's copy of the tile's depths (see "pixels"): a row a word, a 16-bit code a pixel (each
+    // pixel's lane is a block memory of its own: 32 of them)
+    function automatic [EZB-1:0] zcode(input [31:0] z);
+        zcode = z[31] ? '0 : z[30:31-EZB];
+    endfunction
+    // the copy's row read for the next clock: the walker's next line, but in S_ENT and S_SETTLE the line it would start
+    // on whether or not it starts (where it stays, nothing reads the row), so the settle's and switch's conditions
+    // (cb_need_q, the next record's) stay off the memory's address (build 20261209a seed 6 missed the system clock there)
+    // While it walks, the row is the one the walker goes to if it steps, and the word is kept when it does not (fen
+    // low: the texture unit holds it): the hold was in the address before (wy_n), the texture cache's hit through
+    // four more levels of logic to 32 block memories, build 20261209f3's miss of the system clock in every seed
+    // (seed 7: -0.32 ns). A kept word misses the codes written meanwhile: codes only rise, so it fails no pixel that
+    // would pass.
+    wire          ez_fsw = line_end && last_y && nx_ok && nsame && !s_empty;    // fastsw, were the walker to step
+    wire [8:0]    ez_ra = st == S_ENT ? s_ys : st == S_SETTLE ? ys :
+                          (st != S_WALK || !line_end) ? wy : ez_fsw ? s_ys : wy + LINE_STEP[8:0];
+    wire          ez_re = !(st == S_WALK && !fen);
+    reg  [31:0][EZB-1:0] ezm [0:(1 << ROWB) - 1];
+    reg  [31:0][EZB-1:0] ezq;
+    wire          ez_we = ezc_busy || p9_we;
+    wire [ROWB-1:0] ez_wa = ezc_busy ? ezc_i : p9_a[TA-1:5];
+    wire [EZB-1:0] ez_wd = ezc_busy ? zcode(bg_depth) : zcode(p9_d[63:32]);
+    integer       el;
+    always_ff @(posedge clk) begin
+        for (el = 0; el < 32; el = el + 1)
+            if (ez_we && (ezc_busy || p9_a[4:0] == el)) ezm[ez_wa][el] <= ez_wd;
+        if (ez_re) ezq <= ezm[ez_ra[ROWB + LINE_STEP - 2 : LINE_STEP - 1]];
+    end
+    reg  [31:0]   ez_f;
+    always_comb for (el = 0; el < 32; el = el + 1) ez_f[el] = ez_zm <= {1'b0, ezq[el]};
+    wire [EZB:0]  ez_zn = {1'b0, zcode(n_depth)} + 2'd2;      // the next primitive's
+    always_ff @(posedge clk) begin
+        for (el = 0; el < 32; el = el + 1) begin
+            ez_a8[el] <= el <= 24 ? &ez_f[(el < 25 ? el : 24) +: 8] : 1'b0;
+            ez_a4[el] <= el <= 28 ? &ez_f[(el < 29 ? el : 28) +: 4] : 1'b0;
+        end
+        // still the walker's row in the next clock, and still failing for the primitive then: the same one, or the
+        // next one taken over at once on the same row whose nearest depth is not nearer (it fails wherever this one
+        // does)
+        ez_v <= st == S_WALK && (!fen || !line_end || (last_y && fastsw && ez_zn <= ez_zm &&
+                s_ys[ROWB + LINE_STEP - 2 : LINE_STEP - 1] == wy[ROWB + LINE_STEP - 2 : LINE_STEP - 1])) && !ezc_busy && !ezc_d;
+        ezc_d <= ezc_busy;
+        if (st == S_HDR) begin ezc_busy <= 1'b1; ezc_i <= '0; end
+        else if (ezc_busy) begin ezc_i <= ezc_i + 1'b1; if (&ezc_i) ezc_busy <= 1'b0; end
+        if (rst) ezc_busy <= 1'b0;
+    end
 
     // stage 9: depth test and blend
     reg           zpass;
@@ -593,13 +675,18 @@ module aw2d_core #(
         // stages: black blocks around the sprites, black wedges across the backgrounds, 2026-12-01; Knights of
         // Valour's summon: an added black wedge over its white glow, 2026-12-04). Opaque and punch-through pixels
         // (one / zero) never are such.
-        p9_z  <= c_nozw ? dst_z : pz;
+        // (nor does a translucent pixel behind what is there, drawn with the test "always": the chip tests a translucent
+        // layer against the opaque depth only; Victory Furlong's flash at 0.02 on the horse at 0.043 let the red veil at
+        // 0.025 through the horse, 2026-12-11)
+        p9_z  <= (c_nozw || (c_trl && pz < dst_z)) ? dst_z : pz;
         p9_dz <= dst_z;
         p9_dk <= 1'b1;
+        p9_ft <= c_trl;
         for (ch = 0; ch < 4; ch = ch + 1) begin
             bs[8 * ch +: 8] <= mul8(p8_c[8 * ch +: 8], factor(c_src, dst[8 * ch +: 8],  p8_c[31:24], dst[31:24]));
             bd[8 * ch +: 8] <= mul8(dst[8 * ch +: 8],  factor(c_dst, p8_c[8 * ch +: 8], p8_c[31:24], dst[31:24]));
             if (factor(c_dst, p8_c[8 * ch +: 8], p8_c[31:24], dst[31:24]) != 8'hff) p9_dk <= 1'b0;
+            if (factor(c_dst, p8_c[8 * ch +: 8], p8_c[31:24], dst[31:24]) < 8'h80) p9_ft <= 1'b0;
         end
     end
 
@@ -642,15 +729,15 @@ module aw2d_core #(
     wire  [8:0]  c_ye   = (c_y1 < (ty0 | 9'd31)) ? c_y1 : (ty0 | 9'd31);
     wire         last_x = wx == xe;          // (line_end: the line's last step, a skip included)
     wire         last_y = {1'b0, wy} + LINE_STEP[9:0] > {1'b0, ye};
-    wire [10:0]  n_sum  = {1'b0, lm_data[9:0]} + {1'b0, lm_data[25:16]};
+    wire [11:0]  n_sum  = {1'b0, lm_data[10:0]} + {1'b0, lm_data[26:16]};
 
     // Registered (it heads the codebook tag compare and the texture cache's grants): up from S_SETTLE's second
     // clock, which the settle count covers, and down with the state.
     reg          cb_need_q;
     assign       cb_need = cb_need_q;
     always_comb begin
-        ent_ra  = (m_rd && !msrc) ? m_ra[9:0] : pf_e[9:0];
-        ent2_ra = (m_rd && msrc)  ? m_ra[9:0] : pf_e[9:0];
+        ent_ra  = (m_rd && !msrc) ? m_ra : pf_e;
+        ent2_ra = (m_rd && msrc)  ? m_ra : pf_e;
     end
     wire         pf_sel = sres && pf_e >= n_op;      // the entry being fetched is in the second memory
     // the next primitive takes over: the walker is done with the last one and its pixels are through
@@ -658,7 +745,7 @@ module aw2d_core #(
     // model: same texture, blend and depth modes) needs no wait for them to empty. Its depth exponent and perspective
     // shifts go with each pixel; the flat depth matters only without a depth plane, the offset colour only with ctl[3],
     // the 240p rows only with ctl[59]. Registered: n_* and ctl stay as they are while nx_ok.
-    localparam [63:0] M_AFTER = 64'h0FFFFFFF0003FFFA;  // ctl bits read after the walker: 1, 3-17, 32-59
+    localparam [63:0] M_AFTER = 64'h1FFFFFFF0003FFFA;  // ctl bits read after the walker: 1, 3-17, 32-60
     // Not across a picture's start (ctl_ok): the texture unit forgets its codebooks then, and only S_SETTLE has one
     // loaded (Samurai Shodown VI's second field came out black where its first primitive was the last field's).
     reg          nsame, ctl_ok;
@@ -668,8 +755,24 @@ module aw2d_core #(
     // such a primitive takes over in the clock the walker leaves the last one (or as soon as it is unpacked, if the
     // walker had to wait for it), and is walked from the next
     wire         fastsw = st == S_WALK && fen && line_end && last_y && nx_ok && nsame && !s_empty;
-    wire         entsw  = st == S_ENT && nx_ok && nsame && !s_empty;
+    wire         entsw  = st == S_ENT && nx_ok && nsame && !s_empty && !ezc_busy;
     wire         cp     = (st == S_SWAP && nx_ok && !dr_pend) || fastsw || entsw;
+
+    // where the walker goes at this edge (the early depth check's memories are read there)
+    always_comb begin
+        wx_n = wx; wy_n = wy;
+        case (st)
+            S_ENT:    if (nx_ok && entsw) begin wx_n = s_xs; wy_n = s_ys; end
+            S_SETTLE: if (dcnt == 4'd2 && (!cb_need || cb_ready) && !ezc_busy) begin wx_n = xs; wy_n = ys; end
+            S_WALK:   if (fen) begin
+                if (!line_end) wx_n = wx + (skip8 ? 10'd8 : skip4 ? 10'd4 : 10'd1);
+                else if (last_y && fastsw) begin wx_n = s_xs; wy_n = s_ys; end
+                else begin wx_n = xs; wy_n = wy + LINE_STEP[8:0]; end
+            end
+            default: ;
+        endcase
+    end
+    always_ff @(posedge clk) begin wx <= wx_n; wy <= wy_n; end
 
     always_ff @(posedge clk) begin
         ent_we <= 1'b0;
@@ -725,7 +828,7 @@ module aw2d_core #(
             ubc <= uc;
             if (uv) begin
                 case (ubc)
-                    4'd0: begin n_ctl <= rde; n_tex_addr <= rdo[20:0]; n_vspan <= rdo[31:21]; n_depth <= rdo[63:32]; end
+                    4'd0: begin n_ctl <= rde; n_tex_addr <= rdo[20:0]; n_vspan <= rdo[31:21]; n_depth <= rdo[63:32]; n_zsat <= 1'b0; end
                     4'd1: begin
                         n_ofs_rgb <= rde[61:38];
                         s_xs <= c_xs; s_xe <= c_xe; s_ys <= c_ys; s_ye <= c_ye;
@@ -743,6 +846,7 @@ module aw2d_core #(
                         mB      <= $signed(rdo[25:0]) * $signed({1'b0, dys});
                         ld      <= 1'b1;
                         ld_slot <= aslot;
+                        if (aslot == 4'd9) n_zsat <= rde[58];
                         aslot   <= nxt(present, aslot + 4'd1);
                     end
                 endcase
@@ -763,11 +867,11 @@ module aw2d_core #(
             S_HDRW: begin
                 if (lm_ack) lm_req <= 1'b0;
                 if (lm_valid) begin
-                    n_op     <= {1'b0, lm_data[9:0]};
+                    n_op     <= lm_data[10:0];
                     tr_uns   <= 1'b0;
-                    n_all    <= n_sum[10] ? 11'd1023 : n_sum;
-                    tr_ptr   <= lm_data[55:32] + 24'd1024 - {14'd0, lm_data[25:16]};
-                    la       <= (lm_data[9:0] == 10'd0) ? lm_data[55:32] + 24'd1024 - {14'd0, lm_data[25:16]} : lm_data[55:32];
+                    n_all    <= (n_sum > 12'd1535) ? 11'd1535 : n_sum[10:0];
+                    tr_ptr   <= lm_data[55:32] + 24'd1536 - {13'd0, lm_data[26:16]};
+                    la       <= (lm_data[10:0] == 11'd0) ? lm_data[55:32] + 24'd1536 - {13'd0, lm_data[26:16]} : lm_data[55:32];
                     e        <= 11'd0;
                     st       <= (n_sum == 11'd0) ? S_TEND : S_LIST;
                 end
@@ -785,7 +889,7 @@ module aw2d_core #(
                 if (lm_valid) begin
                     ent_we <= 1'b1; ent_wd <= lm_data[60:0];
                     if (e >= n_op) begin lastk <= lm_data[31:0]; if (tr_last_uns) tr_uns <= 1'b1; end
-                    ent_wa <= (e < n_op) ? e[9:0] : n_all[9:0] + n_op[9:0] - 10'd1 - e[9:0];
+                    ent_wa <= (e < n_op) ? e : n_all + n_op - 11'd1 - e;
                     e  <= e + 11'd1;
                     la <= (e + 11'd1 == n_op) ? tr_ptr : la + 24'd1;
                     ck <= ck - 8'd1;
@@ -812,8 +916,8 @@ module aw2d_core #(
             end
             // the next entry of the merged run; then the next pair, the next pass, or the drawing
             S_MO: begin
-                if (msrc) begin ent_we <= 1'b1; ent_wa <= mo[9:0]; ent_wd <= takeA ? ha : hb; end
-                else begin ent2_we <= 1'b1; ent2_wa <= mo[9:0]; ent2_wd <= takeA ? ha : hb; end
+                if (msrc) begin ent_we <= 1'b1; ent_wa <= mo; ent_wd <= takeA ? ha : hb; end
+                else begin ent2_we <= 1'b1; ent2_wa <= mo; ent2_wd <= takeA ? ha : hb; end
                 mo <= mo + 11'd1;
                 if (takeA) begin ma_ <= ma_ + 11'd1; md <= 2'd2; end
                 else begin mb_ <= mb_ + 11'd1; md <= 2'd3; end
@@ -831,7 +935,7 @@ module aw2d_core #(
             // draw entry e: wait until it is unpacked (S_REC is no longer used). One with no pixels in this tile's
             // lines is passed over at once.
             S_ENT: if (nx_ok) begin
-                if (entsw) begin wx <= s_xs; wy <= s_ys; st <= S_WALK; end
+                if (entsw) st <= S_WALK;                                     // (wx, wy: wx_n, wy_n)
                 else if (!s_empty) st <= S_SWAP;
                 else begin
                     nx_ok <= 1'b0;
@@ -844,8 +948,7 @@ module aw2d_core #(
             // a VQ texture's codebook must be there (cb_need rises in the second clock); then walk
             S_SETTLE: begin
                 if (dcnt != 4'd2) dcnt <= dcnt + 4'd1;
-                else if (!cb_need || cb_ready) begin
-                    wx <= xs; wy <= ys;
+                else if ((!cb_need || cb_ready) && !ezc_busy) begin
                     dcnt <= 4'd0;
                     cb_need_q <= 1'b0;
                     if (!empty) st <= S_WALK;
@@ -854,13 +957,10 @@ module aw2d_core #(
                 end
             end
             S_WALK: if (fen) begin
-                if (!line_end) wx <= wx + (skip8 ? 10'd8 : skip4 ? 10'd4 : 10'd1);
-                else begin
-                    wx <= xs;
-                    wy <= wy + LINE_STEP[8:0];
+                if (line_end) begin
                     if (last_y) begin
                         dcnt <= 4'd0;
-                        if (fastsw) begin wx <= s_xs; wy <= s_ys; e <= e + 11'd1; end    // the next one at once
+                        if (fastsw) e <= e + 11'd1;                             // the next one at once
                         else if (e + 11'd1 == n_all) st <= S_DRAIN;
                         else begin e <= e + 11'd1; st <= S_ENT; end
                     end
@@ -886,6 +986,8 @@ module aw2d_core #(
         // the next primitive's settings take over (the walker's in the attribute registers below)
         if (cp) begin
             ctl <= n_ctl; tex_addr <= n_tex_addr; depth <= n_depth; ofs_rgb <= n_ofs_rgb;
+            ez_zm <= ez_zn;
+            ez_md <= (n_ctl[15:13] == 3'd4 || n_ctl[15:13] == 3'd6) && !n_zsat;
             zexp <= n_zexp; shu <= n_shu; shv <= n_shv; vlo_r <= n_vlo; vsp_r <= n_vspan;
             vlo_c <= {{4{n_vlo[11]}}, n_vlo, 8'd0};
             vhi_c <= {16'($signed({{4{n_vlo[11]}}, n_vlo}) + $signed({5'd0, n_vspan})), 8'd0};

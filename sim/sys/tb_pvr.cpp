@@ -28,9 +28,11 @@ static const u64 VRAM = 0x39100000, FB = 0x3A000000;
 static const u32 VSIZE = 0x800000;
 #endif
 static u32 evSeen[22];
+static u64 evAt[22];                    // the clock each event was last seen in
 static std::vector<u32> pendSeq;
 static u32 parFields, parPic[2], parDrawn[2], parApart;
 
+static unsigned long long buildClocks = 0;   // clocks with a picture's words not yet through the list builder (dbg[0] bit 9)
 static void tick()
 {
 	ddr.before();
@@ -38,7 +40,8 @@ static void tick()
 	t->clk = 0; t->eval();
 	ddr.after(t->ddr_rd, t->ddr_we, t->ddr_addr, t->ddr_burst, t->ddr_din, t->ddr_be);
 	t->clk = 1; t->eval();
-	for (int b = 0; b < 22; b++) if ((t->nrm_ev >> b) & 1) evSeen[b]++;
+	for (int b = 0; b < 22; b++) if ((t->nrm_ev >> b) & 1) { evSeen[b]++; evAt[b] = clocks; }
+	if ((t->dbg[0] >> 9) & 1) buildClocks++;
 	// the buffers pictures are shown from, in turn (dbg[1]: have_shown bit 3, shown bits 13:12)
 	if ((t->dbg[1] >> 3) & 1)
 	{
@@ -154,7 +157,8 @@ int main(int argc, char **argv)
 	if (argc < 3) { printf("usage: tb_pvr dump.bin out.ppm [-ref ref.ppm] [-cpu] [-p240]\n"); return 2; }
 	const char *ref = nullptr;
 	bool viaCpu = false, p240 = false, again = false, idle = false, palAfter = false, srLate = false, rtt = false;
-	int loopN = 0, loopHalf = 0, aheadN = 0;
+	int elasticT = 0;
+	int loopN = 0, loopHalf = 0, aheadN = 0, pipeN = 0;
 	for (int i = 3; i < argc; i++)
 	{
 		if (!strcmp(argv[i], "-ref")) ref = argv[++i];
@@ -165,9 +169,12 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-idle")) idle = true;
 		else if (!strcmp(argv[i], "-loop")) loopN = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-ahead")) aheadN = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-pipe")) pipeN = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-loop2")) { loopN = atoi(argv[++i]); loopHalf = 1; }
 		else if (!strcmp(argv[i], "-cpu")) viaCpu = true;
 		else if (!strcmp(argv[i], "-p240")) p240 = true;
+		else if (!strcmp(argv[i], "-elastic")) elasticT = 1;
+		else if (!strcmp(argv[i], "-elastic0")) elasticT = 2;
 		else if (!strcmp(argv[i], "-busy")) ddr.busyPct = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-lat")) ddr.lat = atoi(argv[++i]);
 	}
@@ -226,7 +233,45 @@ int main(int argc, char **argv)
 		t->tw_valid = 0; t->c2_valid = 0;
 		return clocks - t0;
 	};
-	const u64 streamClocks = stream();
+	int elasticBad = 0;
+	if (elasticT)
+	{
+		// -elastic: the elastic vblank. The scene is sent a block at a time from 1,000,000 clocks after a vblank-in
+		// interrupt, so that it is still being sent at the next vblank-in line: the interrupt must wait for the scene's
+		// end (and no more than the 32,768 clocks of quiet and the list builder's last words after it), the vblank-out
+		// after it (on its own line if that comes later, else 16,383 clocks behind). -elastic0: the same with the option off: the interrupt on its line, a field after the last.
+		t->elastic = (elasticT == 1);
+		const u32 v0 = evSeen[3];
+		while (evSeen[3] < v0 + 3) tick();        // the third: the counter is in step with the scan-out by then
+		const u64 tv = clocks;
+		for (int i = 0; i < 1000000; i++) tick();
+		const u32 v1 = evSeen[3], o1 = evSeen[4];
+		u32 gap = 700000 / (nw / 8 + 1); if (gap > 20000) gap = 20000;
+		u32 sent = 0;
+		while (sent < nw)
+		{
+			const u32 w = rd32(taAt + 4 * sent);
+			t->tw_valid = 1; t->tw_data = w; t->tw_last = ((sent & 7) == 7) || sent + 1 == nw; t->c2_valid = 0;
+			t->clk = 0; t->eval();
+			const bool took = t->tw_ready;
+			tick();
+			if (took) { sent++; if ((sent & 7) == 0) { t->tw_valid = 0; for (u32 i = 0; i < gap; i++) tick(); } }
+		}
+		t->tw_valid = 0;
+		const u64 te = clocks;
+		const u32 during = evSeen[3] - v1;
+		while (evSeen[3] == v1 && clocks - te < 3000000) tick();
+		const u64 ti = evAt[3];
+		while (evSeen[4] == o1 && clocks - te < 3000000) tick();
+		printf("  elastic %s: scene sent from %llu to %llu clocks after a vblank-in; the next vblank-in at %llu (%lld after the scene's end), "
+			"vblank-out %lld after it, %u while it was sent\n", elasticT == 1 ? "on" : "off", (unsigned long long)1000000,
+			(unsigned long long)(te - tv), (unsigned long long)(ti - tv), (long long)(ti - te), (long long)(evAt[4] - ti), during);
+		if (elasticT == 1) elasticBad = !(during == 0 && ti > te && ti - te < 200000 && evAt[4] > ti);
+		else elasticBad = !(during == 1 && ti - tv > 1300000 && ti - tv < 1400000);
+		printf("  elastic: %s\n", elasticBad ? "WRONG" : "ok");
+		for (int i = 0; i < 1000; i++) tick();
+	}
+	const u64 streamClocks = elasticT ? 0 : stream();
 	for (int i = 0; i < 1000; i++) tick();
 	auto eols = [] { return evSeen[7] + evSeen[8] + evSeen[9] + evSeen[10] + evSeen[21]; };
 	u32 eolSeen = eols();
@@ -282,6 +327,46 @@ int main(int argc, char **argv)
 			parDrawn[1], parApart);
 		return (noDone || noEol || slowStream || gapMax > 2 || parApart > 2) ? 1 : 0;
 	}
+	if (pipeN)
+	{
+		// -pipe n: a game that sends the next picture at once (Dolphin Blue): STARTRENDER for the list that is in,
+		// TA_LIST_INIT and the stream again right behind it, then the wait for render done. Counted: the clocks a
+		// picture takes from one STARTRENDER to the next, the streams' clocks, and as in -loop the pictures whose
+		// interrupts did not come and the fields drawn.
+		reg(true, 0x044, 0x800005);
+		u32 noDone = 0, noEol = 0, slowStream = 0;
+		u64 scSum = 0, scMax = 0;
+		u32 fprev = (u32)((t->dbg[3] >> 24) & 0xff), total = 0, gaps = 0, gapMax = 0, gapRun = 0;
+		const u64 c0 = clocks;
+		for (int f = 0; f < pipeN; f++)
+		{
+			reg(true, 0x050, (f & 1) ? 0x06A000 : 0x46A000);
+			reg(true, 0x054, ((f & 1) ? 0x06A000 : 0x46A000) + 0x500);
+			reg(true, 0x060, (f & 1) ? 0x46A000 : 0x06A000);
+			const u32 d0 = evSeen[2], e0 = eols();
+			reg(true, 0x014, 1);
+			u64 t1 = clocks;
+			reg(true, 0x144, 0x80000000);
+			const u64 sc = stream();
+			if (sc >= 50000000) slowStream++;
+			scSum += sc; if (sc > scMax) scMax = sc;
+			while (evSeen[2] == d0 && clocks - t1 < 8000000) tick();
+			if (evSeen[2] == d0) noDone++;
+			while (eols() - e0 < eolSeen && clocks - t1 < 8000000) tick();
+			if (eols() - e0 < eolSeen) noEol++;
+			const u32 fn = (u32)((t->dbg[3] >> 24) & 0xff);
+			const u32 df = (fn - fprev) & 0xff;
+			total += df; fprev = fn;
+			if (df == 0) { gaps++; gapRun++; if (gapRun > gapMax) gapMax = gapRun; } else gapRun = 0;
+		}
+		printf("  -pipe: %llu clocks a picture; streams: alone %llu clocks, behind a STARTRENDER %llu on average, %llu at most\n",
+			(unsigned long long)((clocks - c0) / pipeN), (unsigned long long)streamClocks, (unsigned long long)(scSum / pipeN),
+			(unsigned long long)scMax);
+		printf("%s: -pipe %d pictures: fields drawn %u, pictures with no field drawn %u (longest run %u), no render done %u,"
+			" no end of list %u, stream stuck %u, late %u; parities drawn %u + %u, their pictures apart up to %u\n", argv[1],
+			pipeN, total, gaps, gapMax, noDone, noEol, slowStream, (t->dbg[3] >> 16) & 0xff, parDrawn[0], parDrawn[1], parApart);
+		return (noDone || noEol || slowStream) ? 1 : 0;
+	}
 	if (aheadN)
 	{
 		// -ahead n: Metal Slug 6's way: two TA regions, a picture built a field ahead of its render. The first list
@@ -299,6 +384,7 @@ int main(int argc, char **argv)
 		u32 noDone = 0, noEol = 0, slowStream = 0;
 		u64 scSum = 0, scMax = 0;	// the streams' clocks, each sent while the picture before is drawn
 		u32 fprev = (u32)((t->dbg[3] >> 24) & 0xff), total = 0, gaps = 0, gapMax = 0, gapRun = 0;
+		const u64 b0 = buildClocks;
 		for (int f = 0; f < aheadN; f++)
 		{
 			while (t->vblank) tick(); while (!t->vblank) tick();
@@ -331,6 +417,9 @@ int main(int argc, char **argv)
 			total += df; fprev = fn;
 			if (df == 0) { gaps++; gapRun++; if (gapRun > gapMax) gapMax = gapRun; } else gapRun = 0;
 		}
+		for (int i = 0; i < 3000000 && ((t->dbg[0] >> 9) & 1); i++) tick();
+		printf("  -ahead: a picture's words are through the list builder %llu clocks after its first, on average, the one before being drawn\n",
+			(unsigned long long)((buildClocks - b0) / (aheadN ? aheadN : 1)));
 		printf("  -ahead streams: alone %llu clocks, while drawing %llu on average, %llu at most\n",
 			(unsigned long long)streamClocks, (unsigned long long)(scSum / (aheadN ? aheadN : 1)), (unsigned long long)scMax);
 		printf("%s: -ahead %d pictures: fields drawn %u, pictures with no field drawn %u (longest run %u), no render done %u,"
@@ -380,6 +469,17 @@ int main(int argc, char **argv)
 	// wait for the last field's drawing to end
 	while ((t->dbg[1] & 1) && clocks - t2 < 8000000) tick();
 	for (int i = 0; i < 200000; i++) tick();
+	if (again)
+	{
+		// the second picture's lists may be finished a field and more after its STARTRENDER: wait until it is shown
+		// and drawn
+		const u64 t3 = clocks;
+		while ((pendSeq.empty() || pendSeq.back() == 0) && clocks - t3 < 8000000) tick();
+		const u32 f1 = (u32)((t->dbg[3] >> 24) & 0xff);
+		while (((t->dbg[3] >> 24) & 0xff) < f1 + 2 && clocks - t3 < 16000000) tick();
+		while ((t->dbg[1] & 1) && clocks - t3 < 20000000) tick();
+		for (int i = 0; i < 200000; i++) tick();
+	}
 	auto edge = [] { while (!t->vblank) tick(); while (t->vblank) tick(); };
 	auto drawn = [] { return (u32)((t->dbg[3] >> 24) & 0xff); };
 	u32 idleKept = 0, idleCopy = 0;
@@ -544,5 +644,5 @@ int main(int argc, char **argv)
 	}
 	printf(" (background from the dump %08X)\n", wantBg);
 	delete t;
-	return rc;
+	return (rc || elasticBad) ? 1 : 0;
 }

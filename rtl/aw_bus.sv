@@ -186,7 +186,7 @@ module aw_bus #(
 	logic        write, burst;
 	logic        rq_sent;                // S_REG: the strobe went out
 	logic [31:0] ans;
-	logic [31:0] lw [0:7];              // the line
+	logic [31:0] lw_k, lw_n1, lw_ne, lw_no;  // the line's longwords (below: MLABs)
 	logic [3:0]  ls [0:7];
 	logic [7:0]  got;
 	logic [2:0]  first, k;              // line read: the longword asked for, the next to answer; line write: beats gathered
@@ -311,11 +311,57 @@ module aw_bus #(
 	end
 `endif
 
+	// the line (2026-12-12, room): its even and odd longwords in MLABs, each kept twice for its two reads (k, the
+	// answers and the TA's words; nb, the DDR3 write's beats); written through lw_wr only, read through lw_k / lw_n
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] lwe_k [0:3];
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] lwo_k [0:3];
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] lwe_n [0:3];
+	(* ramstyle = "MLAB, no_rw_check" *) logic [31:0] lwo_n [0:3];
+	logic        lw_we0, lw_we1;         // this clock's writes: an even longword, an odd one
+	logic [1:0]  lw_a0, lw_a1;
+	logic [31:0] lw_d0, lw_d1;
+	always_ff @(posedge clk)
+	begin
+		if (lw_we0) begin lwe_k[lw_a0] <= lw_d0; lwe_n[lw_a0] <= lw_d0; end
+		if (lw_we1) begin lwo_k[lw_a1] <= lw_d1; lwo_n[lw_a1] <= lw_d1; end
+	end
+	// lw_wr: the line's writes, as the state machine below makes them
+	logic [2:0]  lw_sa;                  // a single longword's place
+	logic [31:0] lw_sd;
+	logic        lw_s, lw_p;             // a single longword; a pair at lw_pa
+	logic [1:0]  lw_pa;
+	logic [63:0] lw_pd;
+	always_comb
+	begin
+		lw_s = 1'b0; lw_sa = q_addr[4:2]; lw_sd = q_wdata; lw_p = 1'b0; lw_pa = addr[4:3] + rc[1:0]; lw_pd = l2d_q;
+		case (st)
+			S_IDLE: lw_s = q_valid && q_burst && q_write;
+			S_LWG:  lw_s = q_valid;
+			S_L2B, S_L2R: lw_p = (st == S_L2R || (l2_hit && !write)) && !rc[2];
+			S_LRDW:
+				if (m_rvalid)
+				begin
+					if (tgt == T_DDR32) begin lw_s = 1'b1; lw_sa = nb[2:0]; lw_sd = lane ? m_rdata[63:32] : m_rdata[31:0]; end
+					else if (nb[5:2] == 4'd0) begin lw_p = 1'b1; lw_pa = wm ? nb[1:0] + first[2:1] : nb[1:0]; lw_pd = m_rdata; end
+				end
+			default: ;
+		endcase
+		lw_we0 = lw_p || (lw_s && !lw_sa[0]);
+		lw_we1 = lw_p || (lw_s && lw_sa[0]);
+		lw_a0 = lw_p ? lw_pa : lw_sa[2:1];
+		lw_a1 = lw_a0;
+		lw_d0 = lw_p ? lw_pd[31:0] : lw_sd;
+		lw_d1 = lw_p ? lw_pd[63:32] : lw_sd;
+	end
+	assign lw_k  = k[0] ? lwo_k[k[2:1]] : lwe_k[k[2:1]];
+	assign lw_n1 = nb[0] ? lwo_n[nb[2:1]] : lwe_n[nb[2:1]];       // longword nb (the 32-bit path)
+	assign lw_ne = lwe_n[nb[1:0]]; assign lw_no = lwo_n[nb[1:0]];         // the pair nb (the 64-bit path)
+
 	always_comb
 	begin
 		q_take = 1'b0;
 		m_rd = 1'b0; m_we = 1'b0; m_addr = word; m_burst = 8'd1; m_wdata = '0; m_be = 8'h00; m_wrap = 1'b0;
-		tw_valid = 1'b0; tw_data = lw[k]; tw_last = 1'b0;
+		tw_valid = 1'b0; tw_data = lw_k; tw_last = 1'b0;
 		r_req = '0;
 		case (st)
 			S_IDLE: q_take = q_valid;
@@ -341,20 +387,20 @@ module aw_bus #(
 				if (tgt == T_DDR32)
 				begin
 					m_burst = 8'd8;
-					m_wdata = {lw[nb[2:0]], lw[nb[2:0]]};
+					m_wdata = {lw_n1, lw_n1};
 					m_be = lane ? {ls[nb[2:0]], 4'h0} : {4'h0, ls[nb[2:0]]};
 				end
 				else
 				begin
 					m_burst = 8'd4;
-					m_wdata = {lw[{nb[1:0], 1'b1}], lw[{nb[1:0], 1'b0}]};
+					m_wdata = {lw_no, lw_ne};
 					m_be = {ls[{nb[1:0], 1'b1}], ls[{nb[1:0], 1'b0}]};
 				end
 			end
 			S_LWTA:
 			begin
 				tw_valid = (tgt == T_TA);
-				tw_data = lw[k];
+				tw_data = lw_k;
 				tw_last = (k == 3'd7);
 			end
 			S_REG: r_req[dev] = !rq_sent;
@@ -398,7 +444,7 @@ module aw_bus #(
 					pj <= 6'd0;
 					if (q_burst && q_write)
 					begin
-						lw[q_addr[4:2]] <= q_wdata; ls[q_addr[4:2]] <= q_wstrb;
+						ls[q_addr[4:2]] <= q_wstrb;                 // (lw: lw_wr)
 						k <= 3'd1;                              // beats gathered, the first one taken now
 						st <= S_LWG;
 					end
@@ -430,8 +476,6 @@ module aw_bus #(
 				begin
 					if (!rc[2])
 					begin
-						lw[{addr[4:3] + rc[1:0], 1'b0}] <= l2d_q[31:0];
-						lw[{addr[4:3] + rc[1:0], 1'b1}] <= l2d_q[63:32];
 						got[{addr[4:3] + rc[1:0], 1'b0}] <= 1'b1;
 						got[{addr[4:3] + rc[1:0], 1'b1}] <= 1'b1;
 						rc <= rc + 3'd1;
@@ -460,7 +504,7 @@ module aw_bus #(
 				else if (got[k])
 				begin
 					a_push <= 1'b1;
-					a_data <= lw[k];
+					a_data <= lw_k;
 					k <= k + 3'd1;
 					if (k + 3'd1 == first) st <= S_IDLE;
 				end
@@ -488,7 +532,6 @@ module aw_bus #(
 				begin
 					if (tgt == T_DDR32)
 					begin
-						lw[nb[2:0]] <= lane ? m_rdata[63:32] : m_rdata[31:0];
 						got[nb[2:0]] <= 1'b1;
 					end
 					else if (nb[5:2] == 4'd0)
@@ -496,8 +539,6 @@ module aw_bus #(
 						// the line's beats: in order, or (wm) from the one asked for, wrapping
 						logic [1:0] bj;
 						bj = wm ? nb[1:0] + first[2:1] : nb[1:0];
-						lw[{bj, 1'b0}] <= m_rdata[31:0];
-						lw[{bj, 1'b1}] <= m_rdata[63:32];
 						got[{bj, 1'b0}] <= 1'b1;
 						got[{bj, 1'b1}] <= 1'b1;
 					end
@@ -508,7 +549,7 @@ module aw_bus #(
 				if (got[k] && !adone)
 				begin
 					a_push <= 1'b1;
-					a_data <= lw[k];
+					a_data <= lw_k;
 					k <= k + 3'd1;
 					if (sfill) adone <= 1'b1;
 					else if (k + 3'd1 == first) begin if (pf || ah) adone <= 1'b1; else st <= S_IDLE; end
@@ -528,7 +569,7 @@ module aw_bus #(
 			S_LWG:
 				if (q_valid)
 				begin
-					lw[q_addr[4:2]] <= q_wdata; ls[q_addr[4:2]] <= q_wstrb;
+					ls[q_addr[4:2]] <= q_wstrb;                 // (lw: lw_wr)
 					k <= k + 3'd1;
 					if (k == 3'd7)
 					begin

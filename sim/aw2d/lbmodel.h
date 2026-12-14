@@ -10,7 +10,8 @@
 //   - a strip of exactly four vertices that is a screen-aligned rectangle with affine texture coordinates and
 //     colours becomes one rectangle; every other strip becomes triangles. A sprite (corners A, B, C, D in turn)
 //     becomes one rectangle if it is screen-aligned, else the triangles A B C and A C D.
-//   - a primitive takes the depth of its first vertex.
+//   - a primitive takes the depth of its first vertex; a translucent triangle with a depth plane is sorted per
+//     tile by the plane's value at the tile's middle.
 //   - the user tile clip: a global parameter's user clip mode 2 keeps its primitives' entries to the tiles inside the
 //     last user tile clip parameter's rectangle, 3 to those outside it (the record is written either way).
 //
@@ -36,6 +37,9 @@ struct Prim {
     int32_t ref[10], ddx[10], ddy[10];  // u v a r g b e0 e1 e2 z
     bool translucent;
     bool zg = false;                    // a triangle's depth per pixel: plane z, exponent zexp
+    uint32_t zmin = 0;                  // with zg: the farthest of its corners' depths (the tile key's floor)
+    uint32_t zmax = 0;                  // with zg: the nearest of its corners' depths (beat 1 then holds it)
+    bool zsat = false;                  // its depth steps saturated: the plane is not the corners' (depth word bit 58)
     int zexp = 0;
     bool persp = false;                 // u and v planes are u / w and v / w (scaled down by shu, shv bits)
     int shu = 0, shv = 0;
@@ -54,14 +58,14 @@ static inline void packRecord(const Prim& p, std::vector<uint64_t>& b)
        | (uint64_t)p.sv << 40 | (uint64_t)p.clampu << 43 | (uint64_t)p.clampv << 44 | (uint64_t)p.flipu << 45
        | (uint64_t)p.flipv << 46 | (uint64_t)p.palsel << 47 | (uint64_t)p.bil << 53
        | (uint64_t)p.bilv << 54 | (uint64_t)p.fill << 55 | (uint64_t)p.vqmip << 56 | (uint64_t)p.zg << 57
-       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59;
+       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60;
     b.push_back(c);
-    b.push_back((uint64_t)p.texaddr | (uint64_t)p.vspan << 21 | (uint64_t)p.depth << 32);
+    b.push_back((uint64_t)p.texaddr | (uint64_t)p.vspan << 21 | (uint64_t)(p.zg ? p.zmax : p.depth) << 32);
     b.push_back((uint64_t)p.x0 | (uint64_t)p.x1 << 10 | (uint64_t)p.y0 << 20 | (uint64_t)p.y1 << 29 | (uint64_t)p.ofsrgb << 38);
     b.push_back(p.flat | (uint64_t)p.zexp << 32 | (uint64_t)p.shu << 40 | (uint64_t)p.shv << 46
               | (uint64_t)(p.vlo & 0xfff) << 52);
     auto attr = [&](int k) {
-        b.push_back((uint32_t)p.ref[k] | ((uint64_t)(p.ddx[k] & 0x3ffffff) << 32));
+        b.push_back((uint32_t)p.ref[k] | ((uint64_t)(p.ddx[k] & 0x3ffffff) << 32) | (uint64_t)(k == 9 && p.zsat) << 58);
         b.push_back((uint64_t)(p.ddy[k] & 0x3ffffff));
     };
     if (p.tex) { attr(0); attr(1); }
@@ -82,7 +86,7 @@ static inline Prim unpackRecord(const uint64_t *b)
     p.sv = (c >> 40) & 7; p.clampu = (c >> 43) & 1; p.clampv = (c >> 44) & 1; p.flipu = (c >> 45) & 1;
     p.flipv = (c >> 46) & 1; p.palsel = (c >> 47) & 63; p.bil = (c >> 53) & 1;
     p.bilv = (c >> 54) & 1; p.fill = (c >> 55) & 1; p.vqmip = (c >> 56) & 1; p.zg = (c >> 57) & 1;
-    p.persp = (c >> 58) & 1; p.vcl = (c >> 59) & 1;
+    p.persp = (c >> 58) & 1; p.vcl = (c >> 59) & 1; p.translucent = (c >> 60) & 1;
     p.texaddr = b[1] & 0x1fffff; p.vspan = (b[1] >> 21) & 2047; p.depth = (uint32_t)(b[1] >> 32);
     p.x0 = b[2] & 1023; p.x1 = (b[2] >> 10) & 1023; p.y0 = (b[2] >> 20) & 511; p.y1 = (b[2] >> 29) & 511;
     p.ofsrgb = (b[2] >> 38) & 0xffffff;
@@ -173,7 +177,7 @@ struct LbModel {
     static bool isFar(const Vert& v) { return v.sx != 0 || v.sy != 0; }
 
     // where the lists go, in words of the list memory
-    uint32_t hdrBase = 0, entBase = 512, recBase = 512 + TW * TH * 1024, recEnd = 0x100000;   // a tile: 1023 entries; 8 MB a buffer
+    uint32_t hdrBase = 0, entBase = 512, recBase = 512 + TW * TH * 1536, recEnd = 0x100000;   // a tile: 1535 entries; 8 MB a buffer
     std::vector<uint64_t> lm;
     std::vector<Prim> prims;                // the primitives kept
     std::vector<uint32_t> primAddr;         // and their records' addresses
@@ -247,7 +251,7 @@ struct LbModel {
     {
         flush();
         for (int t = 0; t < TW * TH; t++) {
-            put(hdrBase + t, (uint64_t)nop[t] | (uint64_t)ntr[t] << 16 | (uint64_t)(entBase + t * 1024) << 32);
+            put(hdrBase + t, (uint64_t)nop[t] | (uint64_t)ntr[t] << 16 | (uint64_t)(entBase + t * 1536) << 32);
             maxEntries = std::max(maxEntries, nop[t] + ntr[t]);
         }
     }
@@ -666,6 +670,8 @@ struct LbModel {
             // not past a divisor of 2^49, a scale of 255 or a shift of 0. The list builder then writes beat 3 again.
             if (zgp) {
                 p.zg = true; p.zexp = E;
+                for (int k = 0; k < 3; k++) if (!(q[k].z >> 31)) p.zmax = std::max(p.zmax, (uint32_t)q[k].z);
+                p.zmin = 0x7f7fffffu; for (int k = 0; k < 3; k++) p.zmin = std::min(p.zmin, (q[k].z >> 31) ? 0u : (uint32_t)q[k].z);
                 const int nc = nClamped;
                 plane(9, zf[0], zf[1], zf[2], 0);
                 if (nClamped != nc) {
@@ -686,6 +692,7 @@ struct LbModel {
                         sat = nClamped != nc1;
                     }
                     p.zexp = E + s;
+                    p.zsat = sat;
                     zRescaled = s != 0;
                     nZscaled += zRescaled;
                 }
@@ -746,9 +753,16 @@ struct LbModel {
                 }
                 const int t = ty * TW + tx;
                 want[t]++;
-                if (nop[t] + ntr[t] >= 1023) { nDropped++; continue; }
-                if (tr) put(entBase + t * 1024 + 1023 - ntr[t]++, e);
-                else put(entBase + t * 1024 + nop[t]++, e);
+                if (nop[t] + ntr[t] >= 1535) { nDropped++; continue; }
+                // a translucent triangle with a depth plane is sorted per tile by the plane's value at the tile's
+                // middle (wherever the triangle lies in it), kept within its corners' depths (2026-12-11; see aw2d_lb.sv)
+                if (tr && p.zg) {
+                    const int64_t zp = (int64_t)p.ref[9] + (int64_t)(tx * 32 + 16 - p.x0) * p.ddx[9] + (int64_t)(ty * 32 + 16 - p.y0) * p.ddy[9];
+                    const uint32_t f = zp <= 0 ? 0 : zfloat(p.zexp, (int32_t)std::min<int64_t>(zp, 0x7fffffff));
+                    put(entBase + t * 1536 + 1535 - ntr[t]++, std::max(p.zmin, std::min(f, p.zmax)) | (uint64_t)addr << 32 | (uint64_t)b.size() << 56);
+                } else
+                if (tr) put(entBase + t * 1536 + 1535 - ntr[t]++, e);
+                else put(entBase + t * 1536 + nop[t]++, e);
                 nEntries++;
             }
         prims.push_back(p);

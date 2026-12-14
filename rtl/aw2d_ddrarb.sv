@@ -16,11 +16,14 @@
 module aw2d_ddrarb #(
 	parameter int N = 5,
 	parameter int AW = 25,                   // master address width (64-bit words)
-	parameter logic [28:0] BASE = 29'h600_0000  // the window's first word on the port (byte 0x30000000)
+	parameter logic [28:0] BASE = 29'h600_0000, // the window's first word on the port (byte 0x30000000)
+	parameter logic [N-1:0] URGW = '0           // masters whose waiting write stops new reads at once (not after 32 clocks)
 ) (
 	input  logic        clk,
 	input  logic        rst,
 
+	input  logic [N-1:0]       wovr,             // masters whose write goes while reads are outstanding (below; static)
+	input  logic [N-1:0]       rdhi,             // masters whose read goes ahead of all but masters 0 to 2's (below; static)
 	input  logic [N-1:0]       flush,
 	output logic [N-1:0]       quiet,
 	input  logic [N-1:0]       m_rd,
@@ -80,6 +83,18 @@ module aw2d_ddrarb #(
 			if (m_rd[i]) begin any_rd = 1'b1; rsel = MW'(i); end
 			if (m_we[i]) begin any_we = 1'b1; wsel = MW'(i); end
 		end
+		// rdhi (2026-12-10): a read that goes ahead of the masters above 2. The order above is the tile core's and the
+		// list builder's before the CH2 DMA's, and the tile core reads all but continuously while it draws (up to
+		// eight reads in flight, and each one that returns is its next): the DMA's bursts got in only in the gaps,
+		// 2 to 6 clocks a word on the board where its stream takes one, and Dolphin Blue and Demolish Fist wait in
+		// a loop for the DMA's end (3 to 9% of their slow scenes' time, from the board's PC samples).
+		begin
+			logic lo;
+			lo = 1'b0;
+			for (int i = 0; i < 3 && i < N; i++) lo = lo | m_rd[i];
+			for (int i = N - 1; i >= 3; i--)
+				if (m_rd[i] && rdhi[i] && !lo) rsel = MW'(i);
+		end
 	end
 
 	// the command register (the port's inputs)
@@ -104,14 +119,25 @@ module aw2d_ddrarb #(
 	// 32 clocks stops new reads until the outstanding ones are back and it has gone (the rasterizer reads all but
 	// continuously in a heavy frame: the display-list writer's writes waited, the TMS's render FIFO filled, the TMS stalled
 	// and its frame ran past the vblank). do_wb: a later beat of a write burst (or one the arbiter makes for a flushed master)
+	// URGW (2026-12-09): the CPU's writes. Its reads wait behind its posted writes (cpu_bridge keeps them in order), so a
+	// write held 32 clocks behind the renderer's reads held the CPU too (a debug build counting the CPU bus's waits: the
+	// slow 3D scenes 110k to 245k clocks a field for main RAM). uw: such a write asking, a clock late (from registers).
+	// wovr (2026-12-10): a write that does not wait for the reads in flight (and stops new reads at once, as URGW's). The port takes commands in order and gives
+	// each read's data as they were when it was taken, so only the wait is gone: it was the DDR3 read latency for every
+	// burst of the display-list writer's while the tile core draws (a picture's lists took twice as long to build
+	// then: tb_pvr -ahead, 585,000 clocks alone, 1,190,000 with a read latency of 30 clocks, 775,000 with 4).
 	logic do_rd, do_wr, do_wb;
 	logic [5:0] wwait;
+	logic       uw;
 	always_ff @(posedge clk)
+	begin
 		wwait <= (rst || do_wr || !any_we) ? 6'd0 : (wwait[5] ? wwait : wwait + 6'd1);
+		uw <= !rst && |(m_we & (URGW | wovr));
+	end
 	always_comb
 	begin
-		do_rd = free && (ast == A_IDLE) && any_rd && !of_full && !wwait[5];
-		do_wr = free && (ast == A_IDLE) && !do_rd && m_we[wsel_r] && !of_ne;
+		do_rd = free && (ast == A_IDLE) && any_rd && !of_full && !wwait[5] && (!uw || m_rd[0]);   // (the scan-out not held)
+		do_wr = free && (ast == A_IDLE) && !do_rd && m_we[wsel_r] && (!of_ne || wovr[wsel_r]);
 		do_wb = free && (ast == A_WR) && (m_we[own] || flush[own]);
 		sel = do_rd ? rsel : (ast == A_WR) ? own : wsel_r;
 		wown = (ast == A_WR) ? own : wsel_r;

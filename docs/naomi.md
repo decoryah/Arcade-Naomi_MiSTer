@@ -706,6 +706,89 @@ its active core from 2026-12-05 08:32. Its night's lesson holds here too: the si
 placements run at 115.7 MHz (three of its builds that met timing froze games there), so `s16` (CPU +0.121 ns) is
 proven only by the NAOMI's own games at 115.7 MHz on the board (`work/run_s16_morning.sh`).
 
+### The Atomiswave's work of 2026-12-06 to 12-11, and sound RAM in the SDRAM module (2026-12-11)
+
+The owner (2026-12-11): take the Atomiswave's new speed work and its other commits into the NAOMI core, and put the
+sound RAM in the SDRAM module to save room. Its commits 4642540..40a9162 were merged file by file (three-way, base
+4642540), not copied whole:
+- the TA FIFO (`ta_fifo.sv`): a whole picture's TA words in a 1 MB ring in DDR3 (NAOMI: byte 0x3A200000, `TAF_BASE`),
+  bursts of 128 words, end-of-list interrupts as the word is taken;
+- the PVR draws the next picture ahead of the list builder, render done at its time (`holly_pvr.sv`, `vram_snap.sv`);
+- translucent triangles sorted per tile; a translucent pixel never puts the depth back, a mostly transparent one
+  leaves it as it was; the early depth check (hidden runs of 8 or 4 pixels a clock); 1535 entries a tile; the list
+  builder's timing changes (`aw2d_lb.sv` keeps the NAOMI's user tile clip beside the per-tile sort);
+- the CPU: WB's FPU moves wait in MA, FMAC ordered from the exponents, FIPR/FTRV a clock shorter;
+- the DDR3 arbiter's URGW (the CPU's waiting writes stop new reads); writes over reads stays off (`ddr_wovr` 0), as
+  in the Atomiswave's release builds;
+- Flip screen in the OSD (`O[16]`; status[14] is the NAOMI's Audio level); the elastic vblank always on;
+- the NVRAM upload's read request a clock after its compare.
+Not taken: the Atomiswave's SH-4 peripherals room change (5ed6bba): the NAOMI has its own (283362e, ee15290).
+
+Sound RAM in the SDRAM module (`AW_SND_SDRAM`, on in `Naomi.qsf`; the core now needs the SDRAM board): the voices and
+the ARM read the chip straight (no wave cache, no ARM data cache; about 1,000 ALMs on the Atomiswave). `aica_sdram.sv`
+takes the RAM's width as `SW`: the NAOMI's 8 MB is halfword h at bank h[21:20], row h[19:9] (11-bit rows: A11/A12
+carry DQM), column h[8:0]. The SH-4's bus and the G2 DMA reach it by address; the cartridge's G1 DMA (master 10)
+still goes to DDR3 only, which is right if the games' G1 DMA writes only main RAM (not seen otherwise).
+
+Benches on the merged sources: `tb_asdram` 2 MB, 8 MB and 8 MB with a busy ARM: 0 wrong; `tb_aicawave` with sound
+RAM in DDR3 and in SDRAM: 0 differ (SDRAM 0 timing errors); `ta_fifo` default and small: pass; `tb_scan` 480i and
+240p, and Flip: ok; `tb_snap` 16 MB and 8 MB: 0 wrong; `work/cpucheck.sh`: `tb_fpu` 0 differ, every recording 0
+differ (the four old ones stop where they always did), HS3 122 pass; `sim/aw2d/regress.sh`: every check 0 differ.
+Capcom vs. SNK on the whole machine, old sources against the merged ones with `AW_SND_SDRAM`: the same picture at
+every 30th field through 240 (the run was stopped there by a WSL restart).
+
+### Room and builds `t1`-`t6` (2026-12-12/13)
+
+The owner (2026-12-12): more room, 93% being ideal for new builds, but no speed feature off unless the NAOMI's games
+lose nothing by it (the early depth check, the FPU divider, the TA FIFO, the picture ahead and the per-tile sort stay).
+Taken: the background's colour and depth and the bus's line buffer in MLABs (c402386); the framework's DC blocker out
+(889055d, the owner: "You can switch it off"); the texel format and `c_fill` registered in the texture unit (70c288c:
+from `ctl` straight they were the system clock's worst path, 11.9 ns; a clock late is safe as `ctl`'s bits 32-60
+change only in S_SWAP after the drain). Quartus's ALM count moves several hundred ALMs fit to fit with the same
+design (the fitter duplicates logic around failing paths), so compare per entity (`.fit.rpt`'s resource table).
+
+| Build | Sources, seed | Result |
+|---|---|---|
+| `t1` | cbab771, 9 | 41,218 ALMs (98%). The system clock 0.292 ns short, the CPU 0.297 to spare |
+| `t3` | 889055d, 9 | 41,554 ALMs (99%): the fitter grew the texture unit by 528 around the failing path. The system clock 0.281 short |
+| `t4` | 70c288c, 9 | **40,637 ALMs (97%)**. Timing **met**: the system clock 0.047, the CPU 0.194, hold met. On the MMS2 at 115.7 MHz (`work/check_t4.sh`, all 33 games: the 8 netboot images and every MRA in `_DV1` and `_DV1/_preliminary`, the board held for the whole run, the owner's go): 29 run; Cosmic Smash, Giant Gram 2, Gundam and Toy Fighter stop (black, main RAM still). Again (`t4r`): the first three run, **Gundam stops again**. **Fails** the 115.7 rule: a placement too slow on this chip, as `s16`/`s18` |
+| `t5` | 70c288c, 4 | 41,166 ALMs (98%). The CPU 0.321 ns short. Not for the board |
+| `t6` | 70c288c, 11 | 40,610 ALMs (97%). The CPU 0.691 short, the system clock 0.598. Not for the board |
+| `t7`, `t9`, `t11` | 70c288c, seeds 1, 3, 5, the fitter alone seeing the CPU clock 0.5 ns and the system clock 0.15 ns tighter (as the Atomiswave's qualified builds) | 97-98%. None met: `t7` 0.024 ns short, `t9` 0.137, `t11` 0.288 |
+| `t8` | 70c288c, seed 2, as `t7` | 41,172 ALMs (98%). Timing **met**: the CPU 0.156 ns, the system clock 0.031, hold 0.208. On the MMS2 at 115.7 MHz (`work/check_t4.sh t8`, 2026-12-13 12:40-14:25): **all 33 games run**, Gundam to its title. **A candidate** (`work/candidates`, md5 be02fe61dfcf3b5fc3ffeb7fe418add4) |
+
+Logs `work/board/t4_log_q.txt`, `t4r_log_q.txt`; reports `work/sta/t3`, `t4`; results `work/exp/N2_out`, `N_out`.
+The music check of `check_board2.sh` reads sound RAM in DDR3 and means nothing with `AW_SND_SDRAM`.
+Seed builds can also run on the owner's second PC (Quartus 17.0.2 Lite): `work/remote_pkg/naomi_70c288c.zip` holds the
+sources and `seeds.sh` (the same fitter-only over-constraint; seeds 8-13 handed over).
+
+### The Capcom games' music, and builds `t13`-`t49` and `pc5` (2026-12-13/14)
+
+The owner on `t8` (2026-12-13): intro music missing in almost all games (Project Justice and Power Stone 2: no title
+music), sound effects mostly working but crackling at times (Giga Wing 2 a lot), the NAOMI logo's sound perfect; the
+Atomiswave core does not have it. The cause: with sound RAM in the SDRAM module (`AW_SND_SDRAM`) only the CPU's bus
+(master 1) and G2 (11) were routed there by address; the ROM board's G1 DMA (master 9) still wrote sound RAM's old
+place in DDR3, which nothing reads any more. The Capcom games stream their music from the cartridge into sound RAM so
+(Capcom vs. SNK: 8 KB at a time to 0x00FCFE00 and on, MAME). The Atomiswave's cartridge DMA (`aw_cart.sv`) writes only
+main RAM (`MAIN_BASE`), so its core never had the path.
+- ce26a7d: `aica_sdram` with `NP` beat ports (the NAOMI 3: the cartridge's G1 DMA too); `tb_asdram` with `NP=3` PASS.
+- aac2019: the cartridge's sound RAM choice and word straight from the chunk's address bits (`m_snd`, `m_soff`), not
+  from `m_addr`; `tb_ncart` checks them on every access (0 disagree in 196,834).
+- 8f77f9f: `ce26a7d`'s builds failed the system clock on the voices' read address, the kept pair's compare, `ask_v`,
+  the row mux and 3.9 ns to `sd_a` in the pins' registers; the ACTIVE's row and bank now come from who asks
+  (`ask_vr`), and the ARM and the beat ports wait while a voice asks (`tb_asdram`: voices 7.06 -> 7.09 clocks each,
+  longest 24 as before).
+
+| Builds | Sources, fitter over-constraint (CPU, system) | Result |
+|---|---|---|
+| `t13`-`t24`, and seeds 8, 10-13 on the second PC | ce26a7d, 0.5, 0.15 | none met; the best 0.347 ns short. Worst system paths: the voices to `sd_a` |
+| `t25`-`t32` | 8f77f9f, 0.5, 0.15 | none met: the system clock met in three, the CPU short in all (0.11-0.75), its own paths (`int_pipe`'s forwarding to T) |
+| `t33`-`t49`, and seeds 9-14 on the second PC | 8f77f9f, 0.5 or 0.7, 0.15 to 0.4 | none met: with the CPU at 0.7 it met in half of them, but then the system clock missed (the texture unit, the voices to `sd_cmd`), and the other way round |
+| `pc5` | 8f77f9f, seed 5 on the second PC, 0.7, 0.3 | 40,538 ALMs (97%). Timing **met**: the CPU 0.377 ns, the system clock 0.061, hold 0.228. On the MMS2 at 115.7 MHz (`work/check_t4.sh pc5`, 2026-12-14 16:54-18:41): **all 33 games run**. On the share as `NaomiDV1_20261214.rbf`; the owner checks the music by ear |
+
+A failed build's worst paths: `work/sta/<tag>/paths.txt` (from `t31`). The fitter's time grows with the
+over-constraint: 50-60 minutes a seed at 0.5/0.15, 90-140 at 0.7/0.3 (here with three fits at once).
+
 ### Build `s3` on the board (2026-12-04)
 
 `work/check_s3.sh` (`check_q.sh`'s games, and a part c: the 125 MHz test clock, CFG byte 1 bit 5; `check_board2.sh`
@@ -840,6 +923,8 @@ still waited for the board lock, and at 13:13 it put `s3` back over `s4`; found 
   refsw: layer peeling; a translucent polygon's own depth mode ignored) and draws that fade before the text. The
   per-primitive sort (`aw2d_core.sv`, by the first corner's depth) is the design's known trade-off (see
   `renderer2d.md`, Demolish Fist's glow and the KOV beast); not changed yet. MAME draws this frame all black.
+  **Fixed** (the owner, 2026-12-14, on `pc5`: the credits' colour bug gone): most likely the Atomiswave's per-tile
+  translucency sort, ported in cbab771 (in every build from `t1`), which puts the fade before the text.
 - **Power Stone** stops at the NAOMI logo: its own MIE program (above, "ROM boards"; cc13fbb). Runs with `s8`.
 
 ### MvC2's intro and culling (2026-12-02)

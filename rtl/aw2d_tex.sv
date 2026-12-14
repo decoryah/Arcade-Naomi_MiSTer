@@ -497,14 +497,20 @@ module aw2d_tex #(
 
     // the texels expanded (B5); with c_fill a texel with alpha 0 takes the colour of its partner across v (0 and 2,
     // 1 and 3) unless that one is transparent too
+    // The format and c_fill registered here (2026-12-12): from ctl straight they were the system clock's worst path
+    // (ctl[33] -> c6, 11.9 ns, build t3). A clock late is safe: ctl's bits 32-60 change only in S_SWAP once the last
+    // primitive's pixels are through, and S_SETTLE's three clocks and the walker come before a pixel reaches B5.
+    reg  [1:0] fmt5;
+    reg        pal5, fill5;
+    always_ff @(posedge clk) begin fmt5 <= c_fmt[1:0]; pal5 <= ispal; fill5 <= c_fill; end
     wire [31:0] c5e [0:3];
     wire [31:0] c5f [0:3];
     generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_exp
-        assign c5e[gj] = !t5 ? 32'hffffffff : ispal ? pq_x[gj] : expand(d5[gj], c_fmt[1:0]);
+        assign c5e[gj] = !t5 ? 32'hffffffff : pal5 ? pq_x[gj] : expand(d5[gj], fmt5);
     end endgenerate
     generate for (gj = 0; gj < 4; gj = gj + 1) begin : g_fill
         wire [31:0] mate = c5e[gj ^ 2];
-        assign c5f[gj] = (c_fill && c5e[gj][31:24] == 8'd0 && mate[31:24] != 8'd0) ? {8'd0, mate[23:0]} : c5e[gj];
+        assign c5f[gj] = (fill5 && c5e[gj][31:24] == 8'd0 && mate[31:24] != 8'd0) ? {8'd0, mate[23:0]} : c5e[gj];
     end endgenerate
 
     // the filter: per channel, row 0 and row 1 across u, then across v, rounded once

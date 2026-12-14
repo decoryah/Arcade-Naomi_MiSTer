@@ -15,9 +15,12 @@
 //     coordinates and colours of the first three becomes one rectangle; every other strip becomes triangles.
 //   - a sprite (corners A, B, C, D in turn) becomes one rectangle if it is screen-aligned, else the triangles A B C
 //     and A C D. D's texture coordinates are not sent: A + C - B.
-//   - a primitive takes the depth of its first vertex (its entries are sorted by it); a triangle whose corners'
+//   - a primitive takes the depth of its first vertex (its entries are sorted by it; a translucent triangle with a
+//     depth plane is sorted per tile, by the plane at the tile's middle: see kz); a triangle whose corners'
 //     depths differ also gets a depth plane (block floating point: the corners' depths as integers on the scale
-//     of the largest, whose 24-bit mantissa they become; its exponent in the record) and is tested per pixel.
+//     of the largest, whose 24-bit mantissa they become; its exponent in the record) and is tested per pixel. Its
+//     record's depth (beat 1) is then its nearest corner's, for the tile core's early depth check, which skips it
+//     when its depth's steps saturated (bit 58 of the depth's first word).
 //     Culling by orientation is done (the ISP word's cull modes 2 and 3; not the "small" test).
 //   - the user tile clip, in the tiles' units (32 x 32 pixels, as this builder's): a user tile clip parameter's words 4
 //     to 7 (x min, y min, x max, y max) and each global parameter's user clip mode (PCW bits 17:16, Group_En ignored as
@@ -37,7 +40,7 @@
 //   - left out: a primitive with a corner beyond 2^23 pixels from the origin, a rectangle or sprite with one beyond
 //     32768, a triangle with no corner within 32768, one without area, one that covers no pixel centre (its bounding
 //     box holds none, or it is a triangle within 2 x 2 pixels covering none of them), one whose record could pass
-//     rec_end, an entry for a tile that holds 1023.
+//     rec_end, an entry for a tile that holds 1535.
 //
 // Numbers: x and y in pixels with 8 fraction bits (24 bits: +-32768 pixels; a far one also as its mantissa at a scale
 // of its own), u and v in texels with 12, the record's first values and steps
@@ -51,7 +54,7 @@ module aw2d_lb (
     input             start,            // one clock: a new picture; the tiles' counts are cleared first
     input             p240,             // the picture is for 240p (held for the whole picture)
     input      [23:0] hdr_base,         // where the picture's lists go, in words of the list memory:
-    input      [23:0] ent_base,         //   300 headers, 300 blocks of 1024 entries, the records up to rec_end
+    input      [23:0] ent_base,         //   300 headers, 300 blocks of 1536 entries, the records up to rec_end
     input      [23:0] rec_base,
     input      [23:0] rec_end,
     input             ta_valid,         // the polygon stream
@@ -66,7 +69,8 @@ module aw2d_lb (
     output reg        lw_ent,           // the word is a tile's entry (aw2d_wcomb gathers those apart)
     output reg [15:0] dropped,          // entries left out because their tile was full (stops at 65535)
     output reg        eol,              // one clock: an end-of-list word was read, for the list `eol_list` (the
-    output reg  [2:0] eol_list          //   current list, else the word's own type: Flycast's ta_handle_cmd)
+    output reg  [2:0] eol_list,         //   current list, else the word's own type: Flycast's ta_handle_cmd)
+    output            lopen             // a list is open (a global parameter read, its end-of-list word not yet)
 );
     // ------------------------------------------------------------------------------------------------ states
     typedef enum logic [5:0] {
@@ -75,7 +79,7 @@ module aw2d_lb (
         A_M0, A_M1, A_M2, A_M3, A_M4, A_M5, A_D0, A_D2, A_R0, A_R1, A_R2, A_R3, A_W0,
         G_M0, G_M1, G_M2, G_M3, G_W0,
         B_INIT, B_RD, B_CK, B_NEXT, E_DONE, F_RD, F_WR, F_NEXT,
-        E_ROT, E_FD0, E_FD1, E_FD2, E_FD3, Z_W3
+        E_ROT, E_FD0, E_FD1, E_FD2, E_FD3, Z_W3, B_Z0, B_Z1, B_Z2, B_K0, B_K1, B_K2
     } state_t;
     state_t      st;
     // A word for the list memory is put out in one clock and the sequencer goes on; the next word waits until the
@@ -97,6 +101,7 @@ module aw2d_lb (
     reg   [2:0]  half, nhalf;
     reg  [31:0]  pcw;
     reg          in_list, list_tr, list_skip;
+    assign lopen = in_list;
     reg   [2:0]  list_r;
     reg   [1:0]  kind;
     reg   [2:0]  cur;
@@ -319,6 +324,8 @@ module aw2d_lb (
     reg          rect_r, grad_r, bad_r, empty_r, sdet, zg_r;
     reg   [7:0]  zexp_r;
     reg  [31:0]  flat_r, depth_r;
+    reg          zsat_r;                 // its steps saturated (no rescale left): bit 58 of the depth's first word
+    reg  [31:0]  zmx_r;                  // a depth plane's nearest corner (beat 1 holds it: the tile core's early depth check)
     reg  [23:0]  ofs_r;
     reg signed [24:0] dx1, dy1, dx2, dy2, ex, ey;
     reg signed [23:0] xl, xh, yl, yh;
@@ -486,6 +493,13 @@ module aw2d_lb (
             zfx = (e == 8'd0 || sh >= 8'd24) ? 24'd0 : {1'b1, z[22:0]} >> sh[4:0];
         end
     endfunction
+    wire [31:0]  zc0 = vz[0][31] ? 32'd0 : vz[0], zc1 = vz[1][31] ? 32'd0 : vz[1], zc2 = vz[2][31] ? 32'd0 : vz[2];
+    // the largest of three: the three compares side by side, then one choice (two compares in a row were the system
+    // clock's worst path in build 20261209c)
+    wire         zg01 = zc0 > zc1, zg02 = zc0 > zc2, zg12 = zc1 > zc2;
+    wire [31:0]  zcmax = (zg01 && zg02) ? zc0 : (!zg01 && zg12) ? zc1 : zc2;
+    wire         zl01 = zc0 < zc1, zl02 = zc0 < zc2, zl12 = zc1 < zc2;
+    wire [31:0]  zcmin = (zl01 && zl02) ? zc0 : (!zl01 && zl12) ? zc1 : zc2;     // the smallest: the tile key's floor
     wire         zg_now = !rect_r && !sprite && !(vz[1] == vz[0] && vz[2] == vz[0]);     // a sprite keeps one depth
 
     // the edges of the triangle: edge k runs from vertex k to the next and is positive on the triangle's side. Their
@@ -591,13 +605,13 @@ module aw2d_lb (
     wire         bilv  = g_tex && (tsp_r[14:13] != 2'd0 || p240);  // filtered vertically
     wire         fillv = g_tex && p240 && list_tr;      // transparent texels take their vertical partner's colour
     // a mipmapped texture is square (its height from the width's field), a VQ one's codes after the smaller levels
-    wire [63:0]  beat0 = {4'd0, vcl_r, pz_r, zg_r, t_mip && tcw_r[30], fillv, bilv, bil, tcw_r[26:21], tsp_r[17], tsp_r[18], tsp_r[15], tsp_r[16],
+    wire [63:0]  beat0 = {3'd0, list_tr, vcl_r, pz_r, zg_r, t_mip && tcw_r[30], fillv, bilv, bil, tcw_r[26:21], tsp_r[17], tsp_r[18], tsp_r[15], tsp_r[16],
                           t_mip ? tsp_r[5:3] : tsp_r[2:0], tsp_r[5:3],
                           t_pal || t_mip || !tcw_r[26], tcw_r[30], t_fmt,
                           14'd0, tsp_r[7:6], isp_r[31:29], isp_r[26],
                           list_tr ? tsp_r[28:26] : 3'd0, list_tr ? tsp_r[31:29] : 3'd1,
                           tsp_r[19], tsp_r[20], g_tex && g_ofs, grad_r, g_tex, !rect_r};
-    wire [63:0]  beat1 = {depth_r, vspan_r, tex_addr};
+    wire [63:0]  beat1 = {zg_r ? zmx_r : depth_r, vspan_r, tex_addr};
     wire [63:0]  beat2 = {2'd0, ofs_r, y1p, y0p, x1p, x0p};
 
     // which attributes the record holds: u v, a r g b, depth (after the edges)
@@ -626,8 +640,8 @@ module aw2d_lb (
     wire  [2:0]  ak_n = nxt(present, ak + 3'd1);         // A_M5: the attribute after this one
 
     // ------------------------------------------------------------------------------------------------ tiles
-    reg  [19:0]  cram [0:511];          // per tile: {translucent entries, opaque entries}
-    reg  [19:0]  cq;
+    reg  [21:0]  cram [0:511];          // per tile: {translucent entries, opaque entries}
+    reg  [21:0]  cq;
     reg   [8:0]  ci;                    // the tile when clearing and when writing headers
     reg   [4:0]  tx;
     reg   [3:0]  ty;
@@ -636,7 +650,7 @@ module aw2d_lb (
     wire         c_idx = st == M_CLEAR || st == F_RD || st == F_WR || st == F_NEXT;
     wire  [8:0]  ca = c_idx ? ci : tile;
     reg          cwe;
-    reg  [19:0]  cwd;
+    reg  [21:0]  cwd;
     always_ff @(posedge clk) begin
         if (cwe) cram[ca] <= cwd;
         cq <= cram[ca];
@@ -647,15 +661,42 @@ module aw2d_lb (
     reg   [1:0]  uc_mode;
     wire         uc_in   = {1'b0, tx} >= uc_x0 && {1'b0, tx} <= uc_x1 && {1'b0, ty} >= uc_y0 && {1'b0, ty} <= uc_y1;
     wire         uc_skip = uc_mode[1] && uc_in == uc_mode[0];      // 2: a tile outside; 3: a tile inside
-    wire  [9:0]  n_op = cq[9:0], n_tr = cq[19:10];
-    wire         t_full = {1'b0, n_op} + {1'b0, n_tr} >= 11'd1023;
+    // (1535 a tile, 2026-12-06: Dolphin Blue's first stage wants up to 1,116 entries of one tile, its intro picture
+    // drawn last over the stage built under it, and 1023 dropped the picture there: a box of the stage on the left)
+    wire [10:0]  n_op = cq[10:0], n_tr = cq[21:11];
+    wire         t_full = {1'b0, n_op} + {1'b0, n_tr} >= 12'd1535;
+    reg  [19:0]  blk;                   // the tile's block, tile * 1536 (B_RD: the tile is set by then)
+    // The depth a translucent triangle with a depth plane is sorted by, per tile (2026-12-11): its plane's value at
+    // the tile's middle (wherever the triangle lies in it), kept within its corners' depths, not its first corner's.
+    // A large triangle (a ground or a water surface drawn translucent, a veil over the screen) sorted by one corner
+    // went before or after everything else whole, and where it then lay behind what was drawn before it, it failed
+    // its depth test: Clay Challenge's black shapes on the ground and around its explosions, Bass Fishing's water
+    // surface missing at the docks, a hole in Block Pong-Pong's tile (the owner, 2026-12-10). The value: at the first
+    // tile from the record's (B_INIT .. B_Z2, the multiplier), then a step of 32 pixels a tile; as float bits in
+    // three clocks a tile (B_K0 .. B_K2), as the tile core makes a pixel's depth.
+    wire         kz = zg_r && list_tr;
+    reg signed [39:0] zrow, zt;         // the plane at the row's first tile, at this tile
+    reg  [30:0]  zc_r;
+    reg          zcp_r;
+    reg   [4:0]  zp_r;
+    reg  [31:0]  zkf_r, key_r, zmn_r;
+    function automatic [4:0] msb31(input [30:0] v);
+        integer i;
+        begin
+            msb31 = 5'd0;
+            for (i = 0; i < 31; i = i + 1) if (v[i]) msb31 = i[4:0];
+        end
+    endfunction
+    wire signed [9:0] zk_e = $signed({5'd0, zp_r}) + $signed({2'd0, zexp_r}) - 10'sd27;
+    wire [53:0]  zk_m = {zc_r, 23'd0} >> zp_r;
+    wire signed [39:0] zstx = {{9{ddx_r[25]}}, ddx_r, 5'd0}, zsty = {{9{ddy_r[25]}}, ddy_r, 5'd0};
     always_comb begin
         cwe = 1'b0;
-        cwd = 20'd0;
+        cwd = 22'd0;
         if (st == M_CLEAR) cwe = 1'b1;
         else if (st == B_CK && !t_full && wr_ok) begin
             cwe = 1'b1;
-            cwd = list_tr ? {n_tr + 10'd1, n_op} : {n_tr, n_op + 10'd1};
+            cwd = list_tr ? {n_tr + 11'd1, n_op} : {n_tr, n_op + 11'd1};
         end
     end
 
@@ -951,6 +992,8 @@ module aw2d_lb (
                     depth_r <= vz[0][31] ? 32'd0 : vz[0];
                 end
                 zg_r    <= zg_now;
+                zmx_r   <= zcmax;
+                zmn_r   <= zcmin;
                 pz_r    <= zg_now && g_tex;
                 shu_r   <= 6'd0; shv_r <= 6'd0;
                 zexp_r  <= zg_now ? zE : 8'd0;
@@ -1059,7 +1102,7 @@ module aw2d_lb (
                     if (pz_r) begin shu_r <= shu_r - 6'd1; shv_r <= shv_r - 6'd1; end
                     zrs <= 1'b1; dv_go <= 1'b1;
                 end else begin
-                    ddx_r <= dvx_res; ddy_r <= dvy_res; rk <= dk;
+                    ddx_r <= dvx_res; ddy_r <= dvy_res; rk <= dk; zsat_r <= dvx_sat || dvy_sat;
                     if (pn_v) begin dvx_n <= pnx; dvy_n <= pny; dv_go <= 1'b1; dk <= pn_k; pn_v <= 1'b0; end
                     else dv_inf <= 1'b0;
                     st <= A_D2;
@@ -1081,7 +1124,7 @@ module aw2d_lb (
                 st <= A_W0;
             end
             A_W0: if (wr_ok) begin
-                lw_valid <= 1'b1; lw_addr <= rec_ptr + {19'd0, beats}; lw_data <= {6'd0, ddx_r, ref_r};
+                lw_valid <= 1'b1; lw_addr <= rec_ptr + {19'd0, beats}; lw_data <= {5'd0, rk == 3'd6 && zsat_r, ddx_r, ref_r};
                 beats <= beats + 5'd2; st <= (rk == 3'd6 && zrs) ? Z_W3 : disp(ak, pn_v, dv_inf, dk, ek, rect_r);
             end
             // the depth went on a coarser scale: beat 3 again (zexp_r, shu_r, shv_r)
@@ -1109,24 +1152,46 @@ module aw2d_lb (
             B_INIT: begin
                 tx <= x0p[9:5]; ty <= y0p[8:5];
                 trow <= {1'b0, y0p[8:5], 4'd0} + {3'd0, y0p[8:5], 2'd0};
+                ma <= {ddx_r[25], ddx_r}; mb <= 25'sd16 - $signed({20'd0, x0p[4:0]});
+                st <= kz ? B_Z0 : B_RD;
+            end
+            // the depth plane at the first tile's middle (ref_r, ddx_r and ddy_r are still the depth's: it is the
+            // last attribute divided)
+            B_Z0: begin ma <= {ddy_r[25], ddy_r}; mb <= 25'sd16 - $signed({20'd0, y0p[4:0]}); st <= B_Z1; end
+            B_Z1: begin acc <= mp; st <= B_Z2; end
+            B_Z2: begin
+                zrow <= {{8{ref_r[31]}}, ref_r} + acc[39:0] + mp[39:0];
+                zt   <= {{8{ref_r[31]}}, ref_r} + acc[39:0] + mp[39:0];
                 st <= B_RD;
             end
             // (a triangle within 2 x 2 pixels that covers none of them: no entries, its record's place not kept; a tile
             // the user tile clip leaves out: no entry)
-            B_RD: st <= (sub_r && cov == 4'd0) ? E_DONE : uc_skip ? B_NEXT : B_CK;
+            B_RD: begin
+                blk <= {1'b0, tile, 10'd0} + {2'd0, tile, 9'd0};
+                zc_r  <= zt[39] ? 31'd0 : (|zt[38:31]) ? 31'h7fffffff : zt[30:0];
+                zcp_r <= !zt[39] && zt != 40'sd0;
+                st <= (sub_r && cov == 4'd0) ? E_DONE : uc_skip ? B_NEXT : kz ? B_K0 : B_CK;
+            end
+            B_K0: begin zp_r <= msb31(zc_r); st <= B_K1; end
+            B_K1: begin
+                zkf_r <= (!zcp_r || zk_e <= 10'sd0) ? 32'd0 : (zk_e >= 10'sd255) ? 32'h7f7fffff : {1'b0, zk_e[7:0], zk_m[22:0]};
+                st <= B_K2;
+            end
+            B_K2: begin key_r <= zkf_r > zmx_r ? zmx_r : zkf_r < zmn_r ? zmn_r : zkf_r; st <= B_CK; end
             B_CK: begin
                 if (t_full) begin if (!(&dropped)) dropped <= dropped + 16'd1; st <= B_NEXT; end
                 else if (wr_ok) begin
                     lw_valid <= 1'b1;
-                    lw_addr  <= ent_base + {5'd0, tile, 10'd0} + (list_tr ? {14'd0, 10'd1023 - n_tr} : {14'd0, n_op});
-                    lw_data  <= {3'd0, beats, rec_ptr, depth_r};
+                    lw_addr  <= ent_base + {4'd0, blk} + (list_tr ? {13'd0, 11'd1535 - n_tr} : {13'd0, n_op});
+                    lw_data  <= {3'd0, beats, rec_ptr, kz ? key_r : depth_r};
                     st       <= B_NEXT;
                 end
             end
             B_NEXT: begin
-                if (tx != x1p[9:5]) begin tx <= tx + 5'd1; st <= B_RD; end
+                if (tx != x1p[9:5]) begin tx <= tx + 5'd1; zt <= zt + zstx; st <= B_RD; end
                 else if (ty != y1p[8:5]) begin
                     tx <= x0p[9:5]; ty <= ty + 4'd1; trow <= trow + 9'd20; st <= B_RD;
+                    zrow <= zrow + zsty; zt <= zrow + zsty;
                 end else begin
                     rec_ptr <= rec_ptr + {19'd0, beats};
                     st <= E_DONE;
@@ -1150,10 +1215,10 @@ module aw2d_lb (
                 end
             end
             // ---------------------------------------------------------------------------------------- headers
-            F_RD: st <= F_WR;
+            F_RD: begin blk <= {1'b0, ci, 10'd0} + {2'd0, ci, 9'd0}; st <= F_WR; end
             F_WR: if (wr_ok) begin
                 lw_valid <= 1'b1; lw_addr <= hdr_base + {15'd0, ci};
-                lw_data  <= {8'd0, ent_base + {5'd0, ci, 10'd0}, 6'd0, n_tr, 6'd0, n_op};
+                lw_data  <= {8'd0, ent_base + {4'd0, blk}, 5'd0, n_tr, 5'd0, n_op};
                 st <= F_NEXT;
             end
             // done once the last header is taken

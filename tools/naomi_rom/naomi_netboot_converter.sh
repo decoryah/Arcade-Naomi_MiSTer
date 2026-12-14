@@ -18,6 +18,9 @@
 # broken downloads...) go to games/NAOMI/netboot/_not_converted, the reason in reasons.txt there. Chihiro and Triforce
 # games are left where they are, as is an archive with a password none of yours opens, or a split archive with a
 # part missing.
+# Atomiswave conversions whose loader looks for its cartridge bank where this BIOS doesn't keep it (the "AWNAOMI"
+# images, game ID ABC0: a black screen after the NAOMI logo) get 4 bytes of it patched so they start; their zips made
+# by an earlier version are made again patched on the next run.
 # The report is games/NAOMI/netboot/converter_report.txt. Run it again after an update of this script: the .mras of
 # the games converted before are made again (a game tested since moves out of _preliminary).
 #
@@ -54,9 +57,9 @@ import sys
 import time
 import zipfile
 import zlib
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
-VERSION = '2026-12-06'
+VERSION = '2026-12-07'
 MARK = 'naomi_netboot_converter'
 
 # ------------------------------------------------------------------------------------------------ the core's layout
@@ -204,43 +207,81 @@ KNOWN_ROWS = [
     ('BDC0/20010401', 'Zero Gunner 2', 'usa', 'nb', 'works', '', ''),
     ('BAD0/19990214', 'Zombie Revenge', 'usa', 'nb', 'works', 'sound faults', ''),
     ('BBG0/20000217', 'Marvel Vs. Capcom 2 - New Age of Heroes (USA, Rev A)', 'usa', 'nb', 'works', "its intro's sound out of step with the pictures", ''),
-    (0xf4f62e7c, 'Animal Basket', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'A,B,C,D,E/A,B,X,Y,R'),
-    (0x7cefe90f, 'Demolish Fist', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Guard,Attack,Jump/Y,B,A'),
-    (0xf4f2c7bd, 'Dirty Pigskin Football', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Pass Red,Pass Blue,Turbo/B,A,X'),
-    (0x415fe2c9, 'Dolphin Blue', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Special/Y,B,X'),
-    (0xe0b0c0ae, 'Faster Than Speed', 'usa', 'aw', 'problem', 'needs a wheel and pedals (no analogue inputs yet); black screen after the NAOMI logo (2026-12-06)', 'Boost/B'),
-    (0x74f75880, 'Force Five', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Punch,Kick,-,Guard/Y,B,-,X'),
-    (0xff80fc3f, 'Guilty Gear Isuka', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Kick,Slash,Heavy Slash,Punch,Turn/B,X,A,Y,R'),
-    (0x196431d6, 'Guilty Gear X ver. 1.5', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Kick,Slash,Heavy Slash,Punch/B,X,A,Y'),
-    (0x1ae8d064, 'Fist Of The North Star', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Heavy Punch,Boost,Light Kick,Heavy Kick/Y,X,R,B,A'),
-    (0xb181488f, 'Kenju', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Special,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x261b6fdf, 'Knights of Valour - The Seven Spirits', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Attack,Heavy Attack,Jump/Y,X,B'),
-    (0x88785d31, 'Knights of Valour - The Seven Spirits [Dubhe unlocked]', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Attack,Heavy Attack,Jump/Y,X,B'),
-    (0x0fd19260, 'Maximum Speed', 'usa', 'aw', 'problem', 'needs a wheel and pedals (no analogue inputs yet); black screen after the NAOMI logo (2026-12-06)', '-/-'),
-    (0x03a3fbf2, 'Metal Slug 6', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x7a3893de, 'Metal Slug 6 [debug]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x0190f3a6, 'Metal Slug 6 [debug, pause]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x780b9b8a, 'Metal Slug 6 [pause]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x910a3b7c, 'Metal Slug 6 [violent]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0xe8915350, 'Metal Slug 6 [violent, debug]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x93393328, 'Metal Slug 6 [violent, debug, pause]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0xeaa25b04, 'Metal Slug 6 [violent, pause]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
-    (0x5b5043e0, 'NeoGeo Battle Coliseum', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x15803eca, 'NeoGeo Battle Coliseum [unlocked]', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0xf56ad69b, 'Salaryman Kintaro', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Button 1,Button 2,Button 3,Button 4,Button 5/Y,X,B,A,R'),
-    (0x494859f0, 'Samurai Shodown VI', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Light Slash,Medium Slash,Heavy Slash,Kick,Special/Y,X,A,B,R'),
-    (0x8bd3ce2d, 'Sports Shooting USA', 'usa', 'aw', 'problem', 'needs a light gun (not in the core); black screen after the NAOMI logo (2026-12-06)', 'Gun Down/B'),
-    (0x32529f35, 'The King of Fighters NeoWave', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Heat Mode,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x4da38d00, 'The King of Fighters NeoWave [characters unlocked]', 'usa', 'aw', 'problem', 'stops after about a minute; black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Heat Mode,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x4f725ed8, 'The King of Fighters XI', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x0d3e36cb, 'The King of Fighters XI [all fighters]', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x5563389a, 'The Rumble Fish 2', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x2bac7ae5, 'The Rumble Fish 2 [unlocked]', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x73cc5521, 'The Rumble Fish', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x7bdee096, 'The Rumble Fish [characters unlocked]', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
-    (0x6f381b0c, 'Sushi Bar', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Rotate Left (A),Rotate Right (B),Drop (C)/A,B,X'),
-    (0xe5b225a0, 'Sega Bass Fishing Challenge', 'usa', 'aw', 'problem', 'black screen after the NAOMI logo (2026-12-06)', 'Rotate Left,Rotate Right/B,A'),
-    (0x134f6bfe, 'Sega Clay Challenge', 'usa', 'aw', 'problem', 'needs a light gun (not in the core); black screen after the NAOMI logo (2026-12-06)', 'Pump/B'),
+    # the Atomiswave conversions of "AW Header and BIOS Fixed" (game IDs AWnn), tested on the MMS2 (2026-12-03). The
+    # owner's black screens of 2026-12-06 were the other family's images (game ID ABC0), which aw_bank_patch mends.
+    (0xf4f62e7c, 'Animal Basket', 'usa', 'aw', 'works', '', 'A,B,C,D,E/A,B,X,Y,R'),
+    (0x7cefe90f, 'Demolish Fist', 'usa', 'aw', 'works', '', 'Guard,Attack,Jump/Y,B,A'),
+    (0xf4f2c7bd, 'Dirty Pigskin Football', 'usa', 'aw', 'works', '', 'Snap/Pass Red/Tackle,Pass Blue/Switch,Turbo/B,Y,A'),
+    (0x415fe2c9, 'Dolphin Blue', 'usa', 'aw', 'works', '', 'Shoot,Jump,Special/Y,B,X'),
+    (0xe0b0c0ae, 'Faster Than Speed', 'usa', 'aw', 'problem', 'needs a wheel and pedals (no analogue inputs yet)', 'Boost/A'),
+    (0x74f75880, 'Force Five', 'usa', 'aw', 'works', '', 'Punch,Kick,-,Guard/Y,B,-,X'),
+    (0xff80fc3f, 'Guilty Gear Isuka', 'usa', 'aw', 'works', '', 'Kick,Slash,Heavy Slash,Punch,Turn/B,X,A,Y,R'),
+    (0x196431d6, 'Guilty Gear X ver. 1.5', 'usa', 'aw', 'works', '', 'Kick,Slash,Heavy Slash,Punch/B,X,A,Y'),
+    (0x1ae8d064, 'Fist Of The North Star', 'usa', 'aw', 'works', '', 'Light Punch,Heavy Punch,Boost,Light Kick,Heavy Kick/Y,X,R,B,A'),
+    (0xb181488f, 'Kenju', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Special,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x261b6fdf, 'Knights of Valour - The Seven Spirits', 'usa', 'aw', 'works', '', 'Light Attack,Heavy Attack,Jump/Y,X,B'),
+    (0x88785d31, 'Knights of Valour - The Seven Spirits [Dubhe unlocked]', 'usa', 'aw', 'works', '', 'Light Attack,Heavy Attack,Jump/Y,X,B'),
+    (0x0fd19260, 'Maximum Speed', 'usa', 'aw', 'problem', 'needs a wheel and pedals (no analogue inputs yet)', '-/-'),
+    (0x03a3fbf2, 'Metal Slug 6', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x7a3893de, 'Metal Slug 6 [debug]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x0190f3a6, 'Metal Slug 6 [debug, pause]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x780b9b8a, 'Metal Slug 6 [pause]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x910a3b7c, 'Metal Slug 6 [violent]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0xe8915350, 'Metal Slug 6 [violent, debug]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x93393328, 'Metal Slug 6 [violent, debug, pause]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0xeaa25b04, 'Metal Slug 6 [violent, pause]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x5b5043e0, 'NeoGeo Battle Coliseum', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x15803eca, 'NeoGeo Battle Coliseum [unlocked]', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0xf56ad69b, 'Salaryman Kintaro', 'usa', 'aw', 'works', '', '-/-'),
+    (0x494859f0, 'Samurai Shodown VI', 'usa', 'aw', 'problem', 'stops after about a minute', 'Light Slash,Medium Slash,Heavy Slash,Kick,Special/Y,X,A,B,R'),
+    (0x8bd3ce2d, 'Sports Shooting USA', 'usa', 'aw', 'problem', 'needs a light gun (not in the core)', 'Pump/A'),
+    (0x32529f35, 'The King of Fighters NeoWave', 'usa', 'aw', 'problem', 'stops after about a minute', 'Light Punch,Strong Punch,Heat Mode,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x4da38d00, 'The King of Fighters NeoWave [characters unlocked]', 'usa', 'aw', 'problem', 'stops after about a minute', 'Light Punch,Strong Punch,Heat Mode,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x4f725ed8, 'The King of Fighters XI', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x0d3e36cb, 'The King of Fighters XI [all fighters]', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x5563389a, 'The Rumble Fish 2', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x2bac7ae5, 'The Rumble Fish 2 [unlocked]', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x73cc5521, 'The Rumble Fish', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x7bdee096, 'The Rumble Fish [characters unlocked]', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x6f381b0c, 'Sushi Bar', 'usa', 'aw', 'works', '', 'Rotate Left,Rotate Right,Drop/A,B,X'),
+    (0xe5b225a0, 'Sega Bass Fishing Challenge', 'usa', 'aw', 'works', '', 'Rotate Left,Rotate Right/Y,A'),
+    (0x134f6bfe, 'Sega Clay Challenge', 'usa', 'aw', 'problem', 'needs a light gun (not in the core)', 'Pump/A'),
+    # the other family's images (game ID ABC0, the "AWNAOMI" loader), by their CRC as they came (before aw_bank_patch;
+    # the zip's comment has it after the patched one), tested patched on the MMS2 at 115.7 MHz (2026-12-07)
+    (0x5a246d6b, 'Animal Basket', 'usa', 'aw', 'works', '', 'A,B,C,D,E/A,B,X,Y,R'),
+    (0xfae42151, 'Demolish Fist', 'usa', 'aw', 'works', '', 'Guard,Attack,Jump/Y,B,A'),
+    (0x32d17eaf, 'Dirty Pigskin Football', 'usa', 'aw', 'works', '', 'Snap/Pass Red/Tackle,Pass Blue/Switch,Turbo/B,Y,A'),
+    (0x15c5c9be, 'Dolphin Blue', 'usa', 'aw', 'works', '', 'Shoot,Jump,Special/Y,B,X'),
+    (0x2cce7de9, 'Dolphin Blue', 'usa', 'aw', 'works', '', 'Shoot,Jump,Special/Y,B,X'),     # (another repack: 128 MB)
+    (0x0b3f105e, 'Faster Than Speed', 'usa', 'aw', 'works', 'steering and pedals stay centred (no analogue inputs yet)', 'Boost/A'),
+    (0x85ae0523, 'Faster Than Speed', 'usa', 'aw', 'works', 'steering and pedals stay centred (no analogue inputs yet)', 'Boost/A'),
+    (0x9c74508f, 'Faster Than Speed', 'usa', 'aw', 'works', 'steering and pedals stay centred (no analogue inputs yet)', 'Boost/A'),
+    (0xac6f4ce4, 'Faster Than Speed', 'usa', 'aw', 'works', 'steering and pedals stay centred (no analogue inputs yet)', 'Boost/A'),
+    (0xe5e99f6b, 'Fist Of The North Star', 'usa', 'aw', 'works', '', 'Light Punch,Heavy Punch,Boost,Light Kick,Heavy Kick/Y,X,R,B,A'),
+    (0x0dc9d190, 'Guilty Gear Isuka', 'usa', 'aw', 'works', '', 'Kick,Slash,Heavy Slash,Punch,Turn/B,X,A,Y,R'),
+    (0xa83037c8, 'Guilty Gear X ver. 1.5', 'usa', 'aw', 'works', '', 'Kick,Slash,Heavy Slash,Punch/B,X,A,Y'),
+    (0x6ea22a0c, 'Knights of Valour - The Seven Spirits', 'usa', 'aw', 'works', '', 'Light Attack,Heavy Attack,Jump/Y,X,B'),
+    (0x540aeec7, 'Maximum Speed', 'usa', 'aw', 'works', 'steering and pedals stay centred (no analogue inputs yet)', '-/-'),
+    (0x1e326298, 'Metal Slug 6', 'usa', 'aw', 'works', '', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),   # (8c9ba216 with 2 bytes at 0x62B52 changed)
+    (0x8c9ba216, 'Metal Slug 6', 'usa', 'aw', 'works', '', 'Shoot,Jump,Grenade,Slug Attack,Switch Weapon/Y,B,X,A,R'),
+    (0x043b55dc, 'NeoGeo Battle Coliseum', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x188e93de, 'Salaryman Kintaro', 'usa', 'aw', 'works', '', '-/-'),
+    (0x2b80328b, 'Samurai Shodown VI', 'usa', 'aw', 'works', '', 'Light Slash,Medium Slash,Heavy Slash,Kick,Special/Y,X,A,B,R'),
+    (0x47715536, 'Sega Bass Fishing Challenge', 'usa', 'aw', 'works', '', 'Rotate Left,Rotate Right/Y,A'),
+    (0xd5527e31, 'Sega Clay Challenge', 'usa', 'aw', 'works', '', 'Pump/A'),
+    (0x465bb28e, 'Sega Clay Challenge', 'usa', 'aw', 'problem', 'two error screens as it starts', 'Pump/A'),
+    (0xbc969793, 'Sega Clay Challenge', 'usa', 'aw', 'works', '', 'Pump/A'),
+    (0x0c302177, 'Sports Shooting USA', 'usa', 'aw', 'works', '', 'Pump/A'),
+    (0xd4568eb4, 'Sports Shooting USA', 'usa', 'aw', 'works', '', 'Pump/A'),
+    (0x02c6356d, 'Sports Shooting USA', 'usa', 'aw', 'works', '', 'Pump/A'),
+    (0xb3474ed5, 'Sushi Bar', 'usa', 'aw', 'works', '', ''),
+    (0x742d2009, 'The King of Fighters NeoWave', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Heat Mode,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x71d7efc2, 'The King of Fighters XI', 'usa', 'aw', 'problem', 'garbled text stays on the screen', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x9fedb4a4, 'The King of Fighters XI', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0xdda1dcb7, 'The King of Fighters XI', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x339b87d1, 'The King of Fighters XI', 'usa', 'aw', 'problem', 'garbled text stays on the screen', 'Light Punch,Strong Punch,Blow-off,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x51ab289f, 'The Rumble Fish', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
+    (0x52bed176, 'The Rumble Fish 2', 'usa', 'aw', 'works', '', 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A'),
 ]
 KNOWN = {}
 for _r in KNOWN_ROWS:
@@ -258,14 +299,14 @@ for _r in KNOWN_ROWS:
 BUTTON_ROWS = {
     # Atomiswave conversions
     'anmlbskt': 'A,B,C,D,E/A,B,X,Y,R',
-    'basschal basschalo': 'Rotate Left,Rotate Right/B,A',
-    'claychal': 'Pump/B',
+    'basschal basschalo': 'Rotate Left,Rotate Right/Y,A',
+    'claychal': 'Pump/A',
     'demofist': 'Guard,Attack,Jump/Y,B,A',
-    'dirtypig': 'Pass Red,Pass Blue,Turbo/B,A,X',
+    'dirtypig': 'Snap/Pass Red/Tackle,Pass Blue/Switch,Turbo/B,Y,A',
     'dolphin': 'Shoot,Jump,Special/Y,B,X',
     'fotns': 'Light Punch,Heavy Punch,Boost,Light Kick,Heavy Kick/Y,X,R,B,A',
     'force5': 'Punch,Kick,-,Guard/Y,B,-,X',
-    'ftspeed': 'Boost/B',
+    'ftspeed': 'Boost/A',
     'ggisuka': 'Kick,Slash,Heavy Slash,Punch,Turn/B,X,A,Y,R',
     'ggx15': 'Kick,Slash,Heavy Slash,Punch/B,X,A,Y',
     'kenju': 'Light Punch,Strong Punch,Special,Light Kick,Strong Kick/Y,X,R,B,A',
@@ -277,10 +318,10 @@ BUTTON_ROWS = {
     'ngbc': 'Light Punch,Strong Punch,Tag,Light Kick,Strong Kick/Y,X,R,B,A',
     'rumblef': 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A',
     'rumblef2': 'Light Punch,Strong Punch,Dodge,Light Kick,Strong Kick/Y,X,R,B,A',
-    'salmankt': 'Button 1,Button 2,Button 3,Button 4,Button 5/Y,X,B,A,R',
+    'salmankt': '-/-',
     'samsptk': 'Light Slash,Medium Slash,Heavy Slash,Kick,Special/Y,X,A,B,R',
-    'sprtshot': 'Gun Down/B',
-    'sushibar': 'Rotate Left (A),Rotate Right (B),Drop (C)/A,B,X',
+    'sprtshot': 'Pump/A',
+    'sushibar': 'Rotate Left,Rotate Right,Drop/A,B,X',
     # NAOMI games
     '18wheelr 18wheelro 18wheelrt 18wheels 18wheelu': 'Horn/A',
     'alienfnt alienfnta': 'Left Shot,Right Rotate,Right Shot,Left Rotate/L,R,B,Y',
@@ -1020,6 +1061,73 @@ def classify(h, n, fname):
     return kind, dict(title=title_of(h), regions=h[0x428])
 
 
+# ------------------------------------------------------------------------- the Atomiswave loader's bank, patched
+# An Atomiswave conversion starts in its own loader (the first 64 KB, at 0x0D000000, entry 0x0D000500). One family of
+# them (DarkSoft's and ArcadeModBios's "AWNAOMI" images, game ID ABC0) looks up a cartridge bank (the 128 MB of a
+# multi-game cartridge) each time it starts, from the BIOS's DIP switch byte where another BIOS kept it,
+# 0x0C29622A: the rev H BIOS the .mras load doesn't keep it there, the bank comes out wrong, every read of the game's
+# ROM lands 128 MB off and the game stops on a black screen after the NAOMI logo (tested on MiSTer, 2026-12-07). The
+# fixed images (game ID AWnn) look it up only for a multi-game image. The patch: return (rts; nop) once the loader
+# has stored bank 0's base (0xA0000000 at 0x0D000FF0), as for a single game. Only for that loader reading that byte,
+# in an image that is no multi-game one (its header's 13F byte 1 or 2).
+AW_BANK = re.compile(rb'\x42\x25(.)\xd0\x00\x60\x0f\xca', re.S)   # mov.l r4,@r5; mov.l @(d,PC),r0; mov.b @r0,r0; xor #15,r0
+AW_BANK_BYTE = 0x0C29622A
+AW_PATCH = b'\x0b\x00\x09\x00'                                    # rts; nop
+
+
+def aw_bank_patch(h):
+    """the offset of the 4 bytes to patch in an image whose loader looks its bank up at 0x0C29622A, else None"""
+    if len(h) < 0x800 or h[0x13F] in (1, 2) or struct.unpack('<I', h[0x420:0x424])[0] != 0x0D000500:
+        return None
+    if struct.unpack('<2I', h[0x360:0x368]) != (0, 0x0D000000):    # the loader: the image's start at 0x0D000000
+        return None
+    m = AW_BANK.search(h, 0x500, 0x800)
+    if not m:
+        return None
+    p = m.start() + 2
+    lit = (p & ~3) + 4 + m.group(1)[0] * 4                          # the mov.l's literal (PC-relative)
+    if lit + 4 > len(h) or struct.unpack('<I', h[lit:lit + 4])[0] != AW_BANK_BYTE:
+        return None
+    return p
+
+
+def crc_patched(crc, size, off, old, new):
+    """the CRC of an image of size bytes and CRC crc with the bytes old at off made new: CRC-32 is affine, so the
+    change's CRC alone (the image itself isn't read again)"""
+    z = bytes(1 << 22)
+    def zeros(c, n):
+        while n:
+            k = min(n, len(z))
+            c, n = zlib.crc32(z[:k] if k < len(z) else z, c), n - k
+        return c
+    delta = bytes(a ^ b for a, b in zip(old, new))
+    d = zeros(zlib.crc32(delta, zeros(0, off)), size - off - len(delta))
+    return (crc ^ d ^ zeros(0, size)) & 0xffffffff
+
+
+class Patched:
+    """a file (an opener's context manager) read with data in place of its bytes at off"""
+    def __init__(self, cm, off, data):
+        self.cm, self.off, self.data, self.pos = cm, off, data, 0
+
+    def __enter__(self):
+        self.f = self.cm.__enter__()
+        return self
+
+    def __exit__(self, et, ev, tb):
+        return self.cm.__exit__(et, ev, tb)
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        lo, hi = max(self.off, self.pos), min(self.off + len(self.data), self.pos + len(b))
+        if lo < hi:
+            b = bytearray(b)
+            b[lo - self.pos:hi - self.pos] = self.data[lo - self.off:hi - self.off]
+            b = bytes(b)
+        self.pos += len(b)
+        return b
+
+
 # ---------------------------------------------------------------------------------------------- the MIE's EEPROM
 def eeprom_crc(buf):
     n = 0xdebdeb00
@@ -1069,8 +1177,8 @@ def hexbytes(b):
 
 def buttons_line(spec):
     """the .mra's <buttons> line from "names/pad places": the game's buttons, then Start, Coin, Test and Service; count:
-    the buttons it uses (not "-")"""
-    nm, _, pad = spec.partition('/')
+    the buttons it uses (not "-"). A name may hold a "/" (Snap/Pass Red/Tackle): the pad places follow the last one"""
+    nm, _, pad = spec.rpartition('/')
     names, pad = nm.split(','), pad.split(',')
     assert len(names) == len(pad) <= 6, spec
     shown = names + ['-'] * (6 - len(names)) + ['Start', 'Coin', 'Test', 'Service']
@@ -1230,12 +1338,13 @@ def prefix_crcs(opener):
     return prefix
 
 
-def games_for(crc, kind, info, h, src=None, prefix=None):
+def games_for(crc, kind, info, h, src=None, prefix=None, unpatched=None):
     """the .mras an image gets: the table's (by its CRC, or by its build), or one made from its header with MAME's
     name (not tested). src: the name of the file the image first came in (a name when there is none, and for a
-    clash); prefix: prefix_crcs, to tell revisions with one header apart"""
+    clash); prefix: prefix_crcs, to tell revisions with one header apart; unpatched: the CRC of a patched image as it
+    came (the table's key; the names have the patched one's)"""
     mame, mset, port = mame_name(h, kind, info['title'], prefix)
-    games = KNOWN.get(crc) or KNOWN.get(build_of(h))
+    games = KNOWN.get(unpatched if unpatched is not None else crc) or KNOWN.get(build_of(h))
     if games:
         games = [dict(g) for g in games]
     else:
@@ -1255,6 +1364,8 @@ def games_for(crc, kind, info, h, src=None, prefix=None):
         g['name'] += ' (%s)' % SYSTEM[g['kind']]
         if h[0x42C] and not g['note']:
             g['note'] = 'its serial chip check is patched out'
+        if unpatched is not None:
+            g['note'] = '; '.join(x for x in (g['note'], "its loader's cartridge bank lookup is patched out") if x)
     return games
 
 
@@ -1376,6 +1487,11 @@ def same_file(a, b):
         return False
 
 
+def with_tag(name, tag):
+    """name with [tag] at its end (once: a table name may end with the image's file name already)"""
+    return name if name.lower().endswith(' [%s]' % tag.lower()) else '%s [%s]' % (name, tag)
+
+
 def our_mras(mra_dir):
     """set name -> paths of the .mras this script (or tools/naomi_rom/mknetboot.py) made, in _netboot (or the
     _Atomiswave of the first versions)"""
@@ -1463,6 +1579,13 @@ class Image:
                     break
                 c, done = zlib.crc32(b, c), done + len(b)
         return c & 0xffffffff, done
+
+
+def patched_image(img, off):
+    """img read with the loader's bank lookup patched out at off (unpacking it, when it must be, gives the same)"""
+    new = Image(img.label, img.size, lambda: Patched(img.opener(), off, AW_PATCH), None, img.extract)
+    new.patch = off
+    return new
 
 
 class Member:
@@ -1700,7 +1823,19 @@ def first_src(path):
     return None if m.lower() == os.path.basename(path)[:-4].lower() else m
 
 
-def write_zip(img, dest, member, crc, src=None):
+def zip_unpatched(path):
+    """the CRC a patched image had as it came, from its zip's comment ("<CRC>/<CRC as it came>"), else None"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            c = z.comment.decode('utf-8', 'replace').split(' ', 2)
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    if c[0] == MARK and len(c) > 1 and re.match(r'[0-9a-f]{8}/[0-9a-f]{8}$', c[1]):
+        return int(c[1][9:], 16)
+    return None
+
+
+def write_zip(img, dest, member, crc, src=None, unpatched=None):
     tmp = os.path.join(os.path.dirname(dest), '.' + os.path.basename(dest) + '.part')
     if os.path.exists(tmp):
         os.remove(tmp)
@@ -1710,7 +1845,8 @@ def write_zip(img, dest, member, crc, src=None):
     t0, done, last = time.time(), 0, 0
     try:
         with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
-            z.comment = ('%s %08x %s' % (MARK, crc, src or '')).strip().encode('utf-8', 'replace')[:1000]
+            z.comment = ('%s %08x%s %s' % (MARK, crc, '' if unpatched is None else '/%08x' % unpatched,
+                                          src or '')).strip().encode('utf-8', 'replace')[:1000]
             with img.opener() as src, z.open(zi, 'w') as dst:
                 while True:
                     b = src.read(1 << 22)
@@ -1779,6 +1915,69 @@ class Run:
             canonical_folders(self.mra_dir)
         self.ours = our_mras(self.mra_dir)
         self.written = set()
+        self.games = {}                     # .mra path -> (the game it is, its name in it): mra_game's, read once
+
+    def mra_game(self, path):
+        """the game an .mra of ours is (the table's or the header's name, without the [file name] or [CRC] this script
+        put in it to tell two images of the game apart; a table name's own [violent] stays) and the name in it"""
+        if path not in self.games:
+            try:
+                t = open(path, 'rb').read(8192).decode('utf-8', 'replace')
+            except OSError:
+                return None, None
+            m = re.search(r'<name>([^<]*)</name>', t)
+            name = unescape(m.group(1)) if m else ''
+            game = re.sub(r' \((Naomi|Atomiswave|Port)\)$', '', name)
+            b = re.match(r'(.*) \[([^\]]*)\]$', game)
+            if b:
+                s = re.search(r'<setname>([^<]*)</setname>', t)
+                s = s.group(1) if s else ''
+                tags = set(re.findall(r'_([0-9a-f]{8})(?:_\d+)?$', s))
+                for z in re.findall(r'zip="([^"|]*)"', t):
+                    if z.lower() not in ('naomi.zip', 'awbios.zip'):
+                        tags.add(first_src(os.path.join(self.roms, z)) or '')
+                        break
+                if b.group(2) in tags:
+                    game = b.group(1)
+            self.games[path] = (game, name)
+        return self.games[path]
+
+    def tagged(self, g):
+        """g's name with the file its image came in (or its CRC) in it, as for two images of one game"""
+        return '%s (%s)' % (with_tag(g['base'], g['src'] or '%08x' % g['crc']), SYSTEM[g['kind']])
+
+    def twins_tagged(self, g):
+        """g's name, and the other images' of its game made so too: when two or more images are of one game, each one's
+        .mra has the file its image came in (or its CRC) in its name, the first one's as the later ones'"""
+        key = lambda n: re.sub(r'( \[[^\]]*\])+$', '', n or '').lower()     # (a table name's [violent] too)
+        twins = [(s, p) for s, paths in self.ours.items() if s != g['setname'] for p in paths
+                 if key(self.mra_game(p)[0]) == key(g['base'])]
+        if not twins:
+            return
+        g['name'] = self.tagged(g)
+        for s, p in twins:
+            game, name = self.mra_game(p)
+            if name != '%s (%s)' % (game, name.rsplit(' (', 1)[-1][:-1]):
+                continue                                    # (it has its file name in it already)
+            t = open(p, encoding='utf-8', errors='replace').read()
+            z = next((z for z in re.findall(r'zip="([^"|]*)"', t) if z.lower() not in ('naomi.zip', 'awbios.zip')), '')
+            src = first_src(os.path.join(self.roms, z)) if z else None
+            crc = re.search(r'_([0-9a-f]{8})(?:_\d+)?$', s)
+            new = '%s (%s)' % (with_tag(game, src or (crc.group(1) if crc else s)), name.rsplit(' (', 1)[-1][:-1])
+            q = os.path.join(os.path.dirname(p), safe_file_name(new) + '.mra')
+            if mra_setname(q) not in (None, s) and crc:
+                new = '%s [%s] (%s)' % (game, crc.group(1), name.rsplit(' (', 1)[-1][:-1])
+                q = os.path.join(os.path.dirname(p), safe_file_name(new) + '.mra')
+            say('    %s: now %s (another image of the game is here too)' % (os.path.basename(p), os.path.basename(q)))
+            if self.check:
+                continue
+            with open(q + '.renaming', 'w', newline='\n', encoding='utf-8') as f:
+                f.write(t.replace('<name>%s</name>' % escape(name), '<name>%s</name>' % escape(new), 1))
+            os.remove(p)
+            os.rename(q + '.renaming', q)
+            self.ours[s] = [q if x == p else x for x in self.ours[s]]
+            self.games.pop(p, None)
+            self.games[q] = (game, new)
 
     def zip_of(self, crc, size):
         """a zip made before that holds this image (*_<CRC>.zip: this version's name, or an earlier version's): its
@@ -1843,8 +2042,13 @@ class Run:
             crc, n = img.crc()
             if n != img.size:
                 return False, 'read %d of its %d bytes: the file is damaged' % (n, img.size)
+        unpatched, off = None, aw_bank_patch(h) if kind == 'aw' else None
+        if off is not None:
+            unpatched, crc = crc, crc_patched(crc, n, off, h[off:off + 4], AW_PATCH)
+            img, h = patched_image(img, off), h[:off] + AW_PATCH + h[off + 4:]
+            say("    its loader's cartridge bank lookup patched out")
         old, first = self.zip_of(crc, n)
-        games = games_for(crc, kind, info, h, first or srcname, prefix_crcs(img.opener))
+        games = games_for(crc, kind, info, h, first or srcname, prefix_crcs(img.opener), unpatched)
         # the zip: games/mame/<first set name>.zip, or that name and the CRC if another file has the name
         zname = games[0]['setname'] + '.zip'
         if old and old != zname:
@@ -1870,7 +2074,7 @@ class Run:
             if src.size != n:
                 raise IOError('unpacked %d bytes, the archive says %d' % (src.size, n))
             try:
-                secs = write_zip(src, dest, member, crc, srcname)
+                secs = write_zip(src, dest, member, crc, srcname, unpatched)
             finally:
                 shutil.rmtree(self.tmp, ignore_errors=True)
             say('    games/mame/%s written and checked (%d s)' % (zname, secs))
@@ -1885,15 +2089,19 @@ class Run:
             raise Stop('Not enough free space to unpack %s (%d MB needed). Stopped.' % (img.label, (img.size >> 20) + 64))
         say('    unpacking')
         path = img.extract()
-        return Image(img.label, os.path.getsize(path), lambda: open(path, 'rb'), img.known_crc)
+        new = Image(img.label, os.path.getsize(path), lambda: open(path, 'rb'), img.known_crc)
+        return patched_image(new, img.patch) if getattr(img, 'patch', None) is not None else new
 
     def place(self, g, already=False, quiet=False):
         folder = mra_folder(self.mra_dir, g['status'])
+        self.twins_tagged(g)
         path = os.path.join(folder, safe_file_name(g['name']) + '.mra')
         other = mra_setname(path)
         if other is not None and other != g['setname']:
-            # another game has the name (two versions of one): this one's file name, or its CRC, in it
-            g['name'] = '%s [%s] (%s)' % (g['base'], g['src'] or '%08x' % g['crc'], SYSTEM[g['kind']])
+            # another game has the name still (two versions of one, or two from files of one name): its file name, or
+            # its CRC, in it
+            g['name'] = self.tagged(g) if g['name'] == '%s (%s)' % (g['base'], SYSTEM[g['kind']]) else \
+                '%s [%08x] (%s)' % (g['base'], g['crc'], SYSTEM[g['kind']])
             path = os.path.join(folder, safe_file_name(g['name']) + '.mra')
         if not self.check:
             os.makedirs(folder, exist_ok=True)
@@ -1908,6 +2116,7 @@ class Run:
                 if mra_setname(old) == g['setname'] and not same_file(old, path):
                     os.remove(old)
             self.ours[g['setname']] = [path]
+            self.games[path] = (g['base'], g['name'])
         self.written.add(g['setname'])
         if not quiet:
             self.results.append((g['status'], g['name'], '; '.join(x for x in (g['note'], 'already converted' if already
@@ -2020,17 +2229,60 @@ class Run:
             kind, info = classify(h, i.file_size, i.filename)
             if kind is None or kind == OTHER:
                 continue
-            prefix = prefix_crcs(lambda p=p, n=i.filename: zip_member(p, n))
-            games = games_for(i.CRC, kind, info, h, first_src(p), prefix)
+            member, crc, unpatched = i.filename, i.CRC, zip_unpatched(p)
+            off = aw_bank_patch(h) if kind == 'aw' else None
+            if off is not None:             # made before the patch: made again, patched
+                done = self.patch_zip(f, i, h, off)
+                if done:
+                    f, member, h, crc, unpatched = done
+                    p = os.path.join(self.roms, f)
+            prefix = prefix_crcs(lambda p=p, n=member: zip_member(p, n))
+            games = games_for(crc, kind, info, h, first_src(p), prefix, unpatched)
             if f != games[0]['setname'] + '.zip':        # a name of an earlier version's: this version's
-                f = self.adopt(f, games[0]['setname'] + '.zip', i.CRC, i.file_size)
-            todo.append((f, i, h, games))
-        for f, i, h, games in todo:     # (every old name's .mras gone first: they would take the names)
+                f = self.adopt(f, games[0]['setname'] + '.zip', crc, i.file_size)
+            todo.append((f, member, crc, i.file_size, h, games))
+        for f, member, crc, size, h, games in todo:     # (every old name's .mras gone first: they would take the names)
             for g in games:
                 if g['setname'] in self.written:
                     continue
-                g.update(zip=f, member=i.filename, crc=i.CRC, size=i.file_size, header=h)
+                g.update(zip=f, member=member, crc=crc, size=size, header=h)
                 self.place(g, quiet=True)
+
+    def patch_zip(self, f, i, h, off):
+        """a zip made before the loader's bank lookup was patched out: made again patched (as the image would be now),
+        the old zip and its .mras gone; (zip name, member, header, CRC, CRC as it came), or None (check only, no
+        room)"""
+        p = os.path.join(self.roms, f)
+        n = i.file_size
+        crc = crc_patched(i.CRC, n, off, h[off:off + 4], AW_PATCH)
+        h = h[:off] + AW_PATCH + h[off + 4:]
+        kind, info = classify(h, n, i.filename)
+        src = first_src(p)
+        img = patched_image(Image(i.filename, n, lambda: zip_member(p, i.filename)), off)
+        games = games_for(crc, kind, info, h, src, prefix_crcs(img.opener), i.CRC)
+        zname = games[0]['setname'] + '.zip'
+        dest = os.path.join(self.roms, zname)
+        member = zip_holds(dest, crc, n) if os.path.exists(dest) else None
+        if os.path.exists(dest) and not member:         # the name is another file's
+            zname = '%s_%08x.zip' % (games[0]['setname'], crc)
+            dest = os.path.join(self.roms, zname)
+            member = zip_holds(dest, crc, n) if os.path.exists(dest) else None
+        if self.check:
+            say("games/mame/%s: would be made again as %s, its loader's cartridge bank lookup patched out" % (f, zname))
+            return None
+        if not member:
+            if shutil.disk_usage(self.roms).free < n + (64 << 20):
+                say('games/mame/%s: not patched, not enough free space (%d MB needed)' % (f, (n >> 20) + 64))
+                return None
+            member = games[0]['setname'] + '.bin'
+            say("games/mame/%s: its loader's cartridge bank lookup patched out" % f)
+            secs = write_zip(img, dest, member, crc, src, i.CRC)
+            say('    games/mame/%s written and checked (%d s)' % (zname, secs))
+        for m in self.mras_of_zip(f):
+            os.remove(m)
+        os.remove(p)
+        say('    games/mame/%s removed' % f)
+        return zname, member, h, crc, i.CRC
 
     def go(self):
         if not os.path.isdir(self.src):

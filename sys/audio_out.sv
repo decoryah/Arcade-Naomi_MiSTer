@@ -227,7 +227,8 @@ assign acl = {~is_signed ^ cl[15], cl[14:0]};
 assign acr = {~is_signed ^ cr[15], cr[14:0]};
 `endif
 
-wire [15:0] adl;
+wire [15:0] adl, adr;
+`ifndef MISTER_DISABLE_DC_BLOCKER
 DC_blocker dcb_l
 (
 	.clk(clk),
@@ -238,7 +239,6 @@ DC_blocker dcb_l
 	.dout(adl)
 );
 
-wire [15:0] adr;
 DC_blocker dcb_r
 (
 	.clk(clk),
@@ -248,6 +248,14 @@ DC_blocker dcb_r
 	.din(acr),
 	.dout(adr)
 );
+`else
+// (this core) the DC blocker left out for room (2026-12-12): its sound is signed and centred already; the sample as
+// it was, a sample late as through the blocker, and silent while muted
+reg [15:0] adl_r, adr_r;
+always @(posedge clk) if(sample_ce) begin adl_r <= acl; adr_r <= acr; end
+assign adl = ~a_en2 ? 16'd0 : adl_r;
+assign adr = ~a_en2 ? 16'd0 : adr_r;
+`endif
 
 wire [15:0] al, audio_l_pre;
 aud_mix_top audmix_l

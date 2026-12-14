@@ -214,6 +214,7 @@ int main(int argc, char **argv)
 	}
 	printf("%s: %d checks, %d failed; %d decryption runs stopped at an odd compressed line\n", fails ? "FAIL" : "PASS",
 		checks, fails, oddLines);
+	t->final();
 	delete t;
 	return fails != 0;
 }

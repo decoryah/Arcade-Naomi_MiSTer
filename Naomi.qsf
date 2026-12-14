@@ -48,12 +48,15 @@ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
-set_global_assignment -name SEED 9
+set_global_assignment -name SEED 5
 
 
 
 # the NAOMI core: the shared RTL built for the NAOMI's memories, ROM board and JVS I/O (docs/naomi.md)
 set_global_assignment -name VERILOG_MACRO "NAOMI=1"
+# sound RAM (8 MB) in the SDRAM module (rtl/aica_sdram.sv), as the Atomiswave core's releases since 2026-12-11: no
+# wave cache and no ARM data cache in front of DDR3 (room); the core then needs the SDRAM module
+set_global_assignment -name VERILOG_MACRO "AW_SND_SDRAM=1"
 # the ROM board's X76F100 serial chip (naomi_cart.sv): only for a game whose header asks for it (byte 42C = 1)
 #set_global_assignment -name VERILOG_MACRO "NAOMI_ROMID=1"
 
@@ -80,6 +83,8 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
 # the framework's audio filter (sys/audio_out.sv) left out for room, as on the Atomiswave core: about 440 ALMs; the
 # AICA's 44.1 kHz sound needs none
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_AUDIO_FILTER=1"
+# the framework's DC blocker out for room (the owner, 2026-12-12): the sound is signed and centred already
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_DC_BLOCKER=1"
 
 source sys/sys.tcl
 set_global_assignment -name FAMILY "Cyclone V"

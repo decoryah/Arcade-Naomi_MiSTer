@@ -18,6 +18,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2crypt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/x76f100.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_ddrarb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram_main.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aica_sdram.sv
 
 # the SH-4 (HS3-derived, BSD-2-Clause: rtl/sh4/LICENSE.HS3)
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_pkg.sv
@@ -47,6 +48,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/naomi_mie.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/naomi_maple.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_g2dma.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/bg_bias.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/ta_fifo.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_pvr.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vram_snap.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/dbg_log.sv
