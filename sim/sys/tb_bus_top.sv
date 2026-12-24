@@ -59,12 +59,17 @@ module tb_bus_top (
 `else
 	localparam int AL = 8;
 `endif
+`ifdef L2_LO16_ON
+	localparam bit L2_LO16 = 1'b1;      // main RAM's first 16 MB in the second-level cache only
+`else
+	localparam bit L2_LO16 = 1'b0;
+`endif
 	IBus_1 B();                         // the bench's bus, to the second-level cache; BB: to the bridge
 	IBus_1 BB();
 	logic rst_cpu_n, rst_sys_c, tok_valid, tok_all, tok_take, cb_pair, a_pair;
 	logic [31:0] cb_data2, a_data2;
 	logic [11:0] tok_idx;
-	sh4_l2 #(.AL(AL)) u_l2 (.clk(clk_cpu), .rst(rst_sys_c), .cpu_rst_n(rst_cpu_n), .dis(1'b0), .C(B), .B(BB),
+	sh4_l2 #(.AL(AL)) u_l2 (.clk(clk_cpu), .rst(rst_sys_c), .cpu_rst_n(rst_cpu_n), .dis(1'b0), .lo16(L2_LO16), .C(B), .B(BB),
 		.b_pair(cb_pair), .b_data2(cb_data2), .tok_valid, .tok_all, .tok_idx, .tok_take);
 	// what the second-level cache asks of the bridge on its own (reading ahead, down, on) is a read: an eight-line
 	// request (size 3) that is a write would wait for write beats that never come
@@ -118,6 +123,10 @@ module tb_bus_top (
 	aw_bus #(.L2_EN(1'b0), .AL(AL)
 `ifdef AW_MAIN_SDRAM
 		, .SDW(1'b1)
+`endif
+`ifdef NAOMI
+		// NAOMI (tb_bus.cpp's NAOMI mode: main RAM's 32 MB from word 0x3000000, the rest above it)
+		, .VRAM_BASE(26'h340_0000), .SND_BASE(26'h360_0000), .BIOS_BASE(26'h370_0000), .SRAM_BASE(26'h374_0000)
 `endif
 		) u_bus (.clk, .rst, .q_valid, .q_take, .q_write, .q_burst, .q_size, .q_addr, .q_wdata, .q_wstrb,
 		.a_push, .a_slow, .a_data, .a_pair, .a_data2, .lmmode0, .lmmode1, .l2_inv(1'b0), .l2_inv_word(26'd0), .l2_dis(1'b1), .r_req, .r_we, .r_addr, .r_wdata, .r_be, .r_ack, .r_rdata,

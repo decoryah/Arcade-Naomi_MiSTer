@@ -54,7 +54,10 @@ m80:    mari 5; ldm; beq 0xFF, m80e
         add FWL; st FWL; jnc m80a; ld FWH; addi 1; st FWH
 m80a:   outi 0x80; outi 0; outi 0x20; outi 1; out J1; outi 0; outi 0; outi 0
 m80b:   outi 0x07; outi 0; outi 0x20; outi 0; j fin
-m80e:   fclr crazy; ld FWH; andi 0xFF; jnz m80f; ld FWL; jnz m80f; fset crazy   # which program it was
+m80e:   fclr crazy; ld FWH; andi 0xFF; jz m80g; beq 0xFF, m80h; j m80f        # which program it was:
+m80g:   ld FWL; jz m80c; j m80f                         # Power Stone's (sum - 06F641 = 0)
+m80h:   ld FWL; addi 0x86; jnz m80f                     # House of the Dead 2's (06F5BB: sum - 06F641 = FFFF7A)
+m80c:   fset crazy
 m80f:   ldi 0x09BF; st FWL; ldi 0xF9; st FWH
         ldi 0; st RL0; fclr repall; j m80b              # the stored requests forgotten
 m82:    outi 0x83; outi 0; outi 0x20; outi 7; mari RAM_ID; ldi 28; setlc; outm+ rep    # 82, the ID: two answers
@@ -136,7 +139,7 @@ rv3:    addi 23; adda; adda; adda; adda; adda; adda; swap; call LL, r87     # (b
 rvd:    outa; ld J1; setlc; outm+ rep                   # the answers
         ld J1; addi 23; andi 0x7FFC; subi 19; sub J1; setlc; ldi 0; outa rep    # zeros to the words' end
         ldi 0; call LL, wrlen; ret LT
-rvhd:   outi 0xFF; outi 0xFF; outi 0xFF; outi 0; outi 0xFF; outi 0xF9; outi 0xFF   # the receive's second word on
+rvhd:   outi 0xFF; outi 0xFF; outi 0xFF; outi 0; outi 0xFF; outi 0xFF; outi 0xFF   # the receive's second word on
         ldi 8; setlc; ldi 0; outa rep; ret LL
 # before a packet (LEN bytes at CMDOFF) is sent: a reset sent before takes effect unless it is one too; A: the sense
 prepkt: ld LEN; jz pp1; mar CMDOFF; jnupend pp1; ldm; beq 0xF0, pp1; fclr addr; fclr upend

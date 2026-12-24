@@ -85,7 +85,8 @@ out while the next one is drawn. With `LINE_STEP = 2` it draws only the current 
   the read for a clock or two. The texture unit is told early which codebook comes next.
 - **Pixel path:** shading (decal, modulate, modulate alpha), offset colour, the eight depth tests, the eight blend
   factors on both sides.
-- **Not in it:** mip levels, fog, bump and YUV textures, modifier volumes, render to texture.
+- **Not in it:** mip levels (a mipmapped texture is drawn from its largest level only), fog, bump textures, YUV textures with VQ (YUV422 without: 2026-12-06, below), modifier
+  volumes, render to texture.
 
 ### The list builder
 
@@ -108,8 +109,12 @@ what the tile core reads: a record per primitive, an entry per primitive and til
   captured frames is 113 (Maximum Speed), in the 3D ones 771 (Demolish Fist).
 - **Culling** by orientation (the ISP word's cull modes 2 and 3, a strip's odd triangles the other way round) since
   2026-12-02, for MvC2 (`naomi.md`, "MvC2's intro and culling"); its "small" test is not done.
-- **Not in it:** user clipping (the nine games ask for none, see below), the punch-through list's
-  alpha test (the list is drawn as opaque; the games leave it empty), the background plane (the bench gives the
+- **The punch-through list's alpha test** since 2026-12-20 (`aw2d_core.sv`, the record's bit 61): a pixel of less
+  alpha than PT_ALPHA_REF is not drawn; the list's depth test is greater-or-equal and its depth always written, as
+  Flycast has them. Before, the list was drawn as opaque. No Atomiswave game sends it; Giga Wing 2's round bullets are
+  in it and came out as squares. In 240p half the threshold (a pixel averages two texel rows, a clear texel taking its
+  partner's colour).
+- **Not in it:** user clipping (the nine games ask for none, see below), the background plane (the bench gives the
   core its colour). A triangle with a corner beyond 1,024 pixels from the origin is left out, because its edge
   values would not fit the core's 32 bits; no captured frame has one.
 
@@ -691,3 +696,108 @@ busy at all: `aw2d_ddrarb.sv` says which write beat it takes (`w_take`) and whos
 registers), and the extra clock is gone. A flushed master's closing beats count too (they write nothing; an unfinished
 burst would leave `vw_left` counting into the next one). Simulation checks the beats against `m_we & ~m_busy` every
 clock.
+
+## YUV422 textures (2026-12-06, the NAOMI)
+
+The NAOMI's MPEG movies (CRI's Sofdec: WWF Royal Rumble's attract, Toukon Retsuden 4's intro and Sofdec logo) are
+decoded by the game into macroblocks that the YUV converter (`holly_ch2.sv`, 2026-12-05) turns into YUV 4:2:2 in video
+memory, a 320 x 240 picture in scan order 320 texels a row; the game draws it as a texture of format 3 (TCW bits 29-27),
+in scan order with the stride bit set (TEXT_CONTROL 10: 320 texels). In WWF's Flycast dumps it is one rectangle a
+frame, TSP size 512 x 256, at TA_YUV_TEX_BASE (0092D800 and 0096D800 in turn), stretched over the 640 x 480 screen or a
+window of it. The texture unit had no such format, so the movies were garbage. Now `aw2d_tex.sv` decodes YUV422 as Flycast does (`texconv.cpp`: `ConvertPlanarYUV`, `ConvertTwiddleYUV`,
+`YUV422()`), twiddled and in scan order, with and without a stride; YUV with VQ (which Flycast also reads) is still
+flagged as not supported and drawn as ARGB4444 as before (no game seen).
+
+- **The texels:** u and u ^ 1 (u even) share their colour: each texel's 16 bits are its own Y (high byte) and one
+  chroma byte, U in the even texel, V in the odd one. A texel needs its pair's other half, which always lies in the
+  same 64-bit word: in scan order the lane beside it (lane ^ 1), twiddled the lane two over (lane ^ 2, u's lowest bit
+  being the twiddled index's bit 1). So the four cache lanes are read in pairs for such a texture: a lane is read at the
+  word of the first texel whose pair holds it, and the two lanes of a pair always go to one word, so "the texel's own
+  lane read at its word" still says it is there. No new line requests, and no clock more than other formats: in scan
+  order a bilinear row's two texels always fit the four lanes (u0 even: one pair; u0 odd: two pairs, two lane pairs), the
+  second row costing a clock as for every scan-order texture; twiddled, u0 odd costs a clock (the next pair's lanes at
+  another word). B2 takes {Y, U} (the low byte's lane chosen by the format: no extra choice on the data) and V.
+- **The conversion,** per texel as Flycast's `YUV422()`: R = Y + 11v / 8, G = Y - (11u + 22v) / 32, B = Y + 110u / 64
+  (u = U - 128, v = V - 128, C's division towards zero), each clamped to 0..255, alpha 255; then the filter as for any
+  texel. B3 (otherwise a register stage for these textures) multiplies: -11u, -11v and 110u, three 9 x 9 products a
+  texel, in DSP blocks (`multstyle "dsp"`). B4 adds, with the division's rounding as bits in the places shifted out
+  (8Y + 7[v < 0] + 11v, 32Y + 31[11u + 22v >= 0] - 11u - 22v, 64Y + 63[u < 0] + 110u, then >> 3, 5, 6; the sign of
+  11u + 22v from u + 2v, a 10-bit sum in B3), clamps, and writes {R, G} into `d5` and B into `f5`; B5 takes the colour
+  as it is. Nothing is added in front of the lanes' addresses but the pairing in the lane match (a 4-input function of
+  registers), and each new stage is register to register.
+- **The models:** `tb_core.cpp`'s texel read decodes it with Flycast's `YUV422()` as written (C division), an
+  independent check of the RTL's rounding algebra; `lbmodel.h` and the bench count only YUV with VQ as lacking. The
+  random scenes now have two YUV textures among their fourteen (twiddled, scan order; the scan-order one drawn with a
+  random stride when its TCW bit 25 is set), and `-yuv` makes every texture YUV (half twiddled). `-probe` also says
+  whether the texture is twiddled, in scan order or strided.
+- **Checks.**
+  - Random scenes, RTL against the model, 0 pixels differ in every run: the default scenes, `-yuv`, `-yuv -alias`,
+    `-books -yuv`, `-busy` up to 50, `-txlat` 4 to 30, `-lmlat 2`, and the TB 23 build.
+  - Five deliberate faults were each caught by the `-yuv` scenes (60,000 to 420,000 of 614,400 pixels differ):
+    R's rounding left out, G's rounding inverted, V read from U's lane, the pair's lanes matched as separate lanes,
+    and V not kept while a texel waits.
+  - WWF Royal Rumble's attract movie in the awprof Flycast, dumped every 60 vblanks from 3960 to 4920 (17 frames),
+    drawn by the bench (`-ta`): 0 pixels differ between RTL and model in every frame, and the picture is the movie's,
+    as MAME's renderer (mameref) draws it.
+  - Toukon Retsuden 4's intro movie: dumped every 30 vblanks from 6540 to 7380 (29 frames), the same result. Its
+    rectangle covers the whole 640 x 480 screen (the texture at 009BC000, TEXT_CONTROL 10).
+    - The pictures match, but the colours are a few levels apart from mameref's, which is not a reference to the bit.
+    - MAME decodes YUV by its own formula: B = Y + 33u / 16 against Flycast's 110u / 64, and G with v / 16 rounded
+      apart. It also samples by point, where the core filters bilinearly.
+    - It also added no offset colour (this polygon has 060606). The first frame, almost black, shows that best: 2 in
+      MAME against the core's 8, from the texel (3, 3, 3) plus the offset of 6.
+  - `regress.sh` against the base commit 660d3a3: the 54 game frames give the same results in every step.
+    - The result files are byte for byte the same, but for the renamed "lacks: VQ YUV" count (0 in every frame).
+    - The 270 pictures are byte for byte the same, and so are the speed tables.
+    - The random scenes now differ (they have the YUV textures) and are all 0 differ.
+  - `pvr_all` (58 frames): the same 58 lines as the base commit's, clocks included, all 0 differ.
+- **Cost (estimated: no Quartus run).** `aw2d_tex.sv` alone (TB 24) through yosys's Cyclone V mapping
+  (`synth_intel_alm`, `../work/yuv/cost.sh`), the base commit against this one: LUTs 2,896 -> 3,226 (+330), adder bits
+  686 -> 848 (+162), registers 1,828 -> 2,084 (+256, of which 156 are the products', which a DSP block keeps in its
+  output registers), 9 x 9 multipliers 8 -> 20 (+12: four DSP blocks at three to a block). Quartus placed the unit in
+  `s27b` as 2,388 ALMs from 3,816 ALUTs, within 7% of yosys's 3,582 cells for the same code; scaled alike the YUV path
+  is about **+330 ALMs** (0.8% of the device) and **+4 DSP blocks** (87 -> 91 of 112). Where it goes, roughly: the four
+  converters' sums (13, 15 and 16 bits) and the 10-bit sign sum, a third; the clamps with `d5`'s choice and the YUV
+  choice in B5, another third; V's lane choice, its kept copy and the pairing of lanes, the rest. Cheaper and not
+  Flycast's to the bit: filter Y, U and V as they are and convert once after the filter (one converter, about 150 to
+  200 ALMs and three DSP blocks less, a stage more after B8; clamping after the filter instead of per texel). Not done.
+- **On the main branch (2026-12-19),** merged by hand with the texture unit's work since (the registered format, the
+  side band's delay line in block RAM). New there: the three format choices (`yuv`, `yuvs`, `yuvt`) are registers, as
+  `fmt5` is, so the format is not part of the lanes' address, the system clock's old worst path. yosys again, old
+  against new: LUTs 2,967 -> 3,329, adder bits 692 -> 853, registers 1,746 -> 2,005, 9 x 9 multipliers 8 -> 20.
+  `regress.sh` against 7802505: 0 differ everywhere, the 270 pictures byte for byte the same and the speed tables too;
+  five sets of `-yuv` scenes (`-alias`, `-books`, `-p240`, slow and busy memory): 0 differ; `pvr_all`: 58 frames, 0
+  differ. The movies' own frame dumps are gone, so those were not drawn again with the merged code.
+  On the MMS2 the same day (build `mv14`, 115.7 MHz) both movies come out right (`naomi.md`).
+- **A render to texture in 240p (2026-12-19, the Atomiswave's a8a1d4e).** In 240p a render to texture was never drawn,
+  and the game showed what the texture's memory held (Dolphin Blue's continue screen: red noise behind the text, on
+  the owner's MiSTercade with the Atomiswave core). The lists hold the even rows only in 240p, so they are drawn twice,
+  into the texture's even rows and then its odd ones (`holly_pvr.sv`, `rtt_par`). `run_pvr.sh -rtt` on three frames,
+  480i and `-p240`: both packings, 0 pixels wrong, nothing outside the clip changed, the frame buffer untouched.
+
+## Mipmapped 4-bit palette textures (2026-12-23, the NAOMI)
+
+Trizeal's warning screen, the bottom of its title screen and its other text came out as noise on the board (the
+owner, 2026-12-23: "garbled fonts"): the colours right, the pixels inside each letter scrambled. Its font is one
+256 x 256 4-bit palette texture (at 0xCB3B40 in video memory, palette 16, translucent), and it is mipmapped. The list
+builder added the smaller levels' offset to the address of every mipmapped palette texture but the 4-bit ones, so
+these were read from their smallest levels.
+
+- **Where the largest level is.** Flycast puts a mipmapped palette texture's largest level at the TCW address plus
+  `MipPoint[size] x bpp / 8`: the 8-bit offsets (0x3, 0xB, 0x2B, ... 0xAAAB in 8-byte units, the 1x1 level with three
+  bytes of padding) and half of them for 4 bits. The 8-bit offsets are all odd, so the 4-bit one is a whole number of
+  8-byte units and 4 bytes more: for 256 x 256, 0x2AAC bytes. The board's own video memory decoded from 0xCB3B40 +
+  0x2AAC holds a clean font (from +0x2AA8 or +0x2AB0, noise).
+- **The fix.** The list builder adds half the 8-bit offset (`mip_ofs >> 1`) and sets record bit 62 (`t_half`); the tile
+  core hands it to the texture unit (`c_half`), which puts it in bit 2 of the texture's byte address
+  (`aw2d_tex.sv`, `base`). Both models (`lbmodel.h`, `tb_core.cpp`) do the same, and the random scenes draw one 4-bit
+  texture in fourteen 4 bytes past its address.
+- **Checked on the PC.** Random scenes (`run.sh`, several sets: busy memory, `-alias -txlat 12`, `-books`) 0 pixels
+  differ; the list builder's random streams 0 words; Trizeal's four Flycast frames through the list builder 0 words
+  differ, and its title frame drawn by the RTL shows "1ST EXTEND 900000 PTS. / 2ND EXTEND 2700000 PTS. / (c)2004
+  TRIANGLE SERVICE / FREE PLAY" as MAME's renderer draws it (the base commit: the same noise as the board).
+  `regress.sh` against the base commit: the 54 frames' results, pictures and speed tables byte for byte the same; only
+  the random scenes' clocks moved (their 4-bit textures now read other words), all 0 differ.
+- **Open in the bench, not the core.** The model draws most of Trizeal's frame background black (000000) where the RTL
+  and MAME draw its dark blue (0B0405 at the corner): 242,455 of the frame's pixels differ RTL against model, before
+  the fix as after it.

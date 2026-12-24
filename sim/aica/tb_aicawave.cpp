@@ -48,7 +48,7 @@ typedef Vaica_top Top;
 #include "voice.h"
 
 static Top *t;
-static int att = 0;                                     // -att: the output level aica_top is given (out_att)
+static int att = 0;                                     // -att: the output level aica_top is given (out_att; -1 +6 dB, -2 +12 dB)
 static uint64_t rs = 0x9e3779b97f4a7c15ull;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)rs; }
 #ifdef NAOMI
@@ -82,7 +82,7 @@ static void onPass()
 	}
 	// aica_top's output: the mix as it is (Flycast's level; the Atomiswave core shifts it 3 more, -18 dB), shifted by
 	// the NAOMI's Audio level (-att: out_att, 6 dB a step), clamped
-	ml >>= att; mr >>= att;
+	if (att >= 0) { ml >>= att; mr >>= att; } else { ml *= 1 << -att; mr *= 1 << -att; }
 	ml = std::max(-32768, std::min(32767, ml)); mr = std::max(-32768, std::min(32767, mr));
 	passes++;
 	if (skip > 0) { skip--; skipped++; }
@@ -223,8 +223,9 @@ static void waitIdle()
 	for (int i = 0; i < 400000; i++) {
 		const auto *r = t->rootp;
 		if (r->P(u_voices__DOT__qs) == 0 && r->P(u_voices__DOT__owed) == 0 &&
-			r->P(mph) == 0 && !r->P(v_done) && !t->audio_tick && !r->P(sample) && r->P(sacc) < 81000000u - 44100u * 200u)
+			r->P(mph) == 0 && !r->P(v_done) && !t->audio_tick && !r->P(sample) && r->P(sacc) < (81000000u - 44100u * 200u) / 900u)
 			break;   // (mph: a pass done, its output not out yet)   // 200 clocks to the next sample at least
+			         // (aica_top's sample clock counts in units of 900 since 2026-12-17: 49 a clock in 90,000)
 		tick();
 	}
 	busyPct = b; latMin = l0; latMax = l1;
@@ -256,7 +257,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-nowrites")) nowrites = true;
 		else if (!strcmp(argv[i], "-phase1")) phase1only = true;
 		else if (!strcmp(argv[i], "-keys")) keyRounds = atol(argv[++i]);
-		else if (!strcmp(argv[i], "-att")) att = atoi(argv[++i]) & 3;
+		else if (!strcmp(argv[i], "-att")) { att = atoi(argv[++i]); if (att < -2) att = -2; if (att > 3) att = 3; }
 	}
 	model.ram.assign(2 << 20, 0);
 	// the ARM's copy loop (tb_aicamem's): 0x10000 to 0x20100, 256 bytes round and round
@@ -272,9 +273,9 @@ int main(int argc, char **argv)
 #ifdef AW_SND_SDRAM
 	sdm.bl = 1;
 	for (uint32_t hw = 0; hw < SD_HW; hw++) sdm.mem[sdm.idx((int)(hw >> 20), (int)((hw >> 9) & 2047), (int)(hw & 511))] = (uint16_t)(mem[hw >> 2] >> (16 * (hw & 3)));
-	t->rst = 1; t->r_req = 0; t->t_req = 0; t->out_att = att; t->p_rd = 0; t->p_we = 0; t->clk = 0; t->eval();
+	t->rst = 1; t->r_req = 0; t->t_req = 0; t->out_att = att & 7; t->p_rd = 0; t->p_we = 0; t->clk = 0; t->eval();
 #else
-	t->rst = 1; t->r_req = 0; t->t_req = 0; t->snd_wr = 0; t->out_att = att;
+	t->rst = 1; t->r_req = 0; t->t_req = 0; t->snd_wr = 0; t->out_att = att & 7;
 #endif
 	for (int i = 0; i < 20; i++) tick();
 	t->rst = 0;

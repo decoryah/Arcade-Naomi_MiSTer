@@ -21,7 +21,8 @@
 // With the NAOMI macro this is the NAOMI (docs/naomi.md): the ROM board (naomi_cart) for the cartridge, the MIE and its
 // JVS I/O board on Maple (naomi_maple), the main board's X76F100 on port A, no I/O registers at 0x00600000; pad[0] and
 // pad[1] carry NAOMI key bits (naomi_maple.sv), pad[2] bit 0 the test switch, coin[1:0] the coin slots. The header
-// ("NAO1", flags (bit 0: a netboot image, so the DIMM board), cartridge size, key) also holds the EEPROMs' first contents, read after it: the MIE's at +0x100
+// ("NAO1", flags (bit 0: a netboot image, so the DIMM board; bit 1: the elastic vblank off in Auto;
+// bits 4:2: the Audio level in Auto; bit 5: sh4_l2.sv holds main RAM's first 16 MB only), cartridge size, key) also holds the EEPROMs' first contents, read after it: the MIE's at +0x100
 // (128 bytes), the main board's X76F100 at +0x200 and the ROM board's at +0x300 (132 bytes each).
 `default_nettype none
 module aw_sys
@@ -35,10 +36,14 @@ module aw_sys
 	input  logic        clk_cpu,
 	input  logic [8:0]  pclk_num,       // (PCLK_RT) changes only while rst holds the machine
 	input  logic        clk,
-	input  logic        rst_mem,        // the DDR3 arbiter (power-on only: the loader writes through it)
+	input  logic        rst_mem,        // the DDR3 arbiter and the scan-out (MiSTer's own reset, not the machine's: the loader writes through it)
 	input  logic        rst,            // the whole machine, held while the game image loads; after it the image's header
 	                                    // is read (key, cartridge size) and then the machine starts
 	output logic        hdr_ok,         // the header read "AWG1"
+	output logic        hdr_noel,       // (NAOMI) header flags bit 1: a game that runs slower with the elastic vblank
+	                                    // (holly_pvr.sv), so the top level's Auto turns it off
+	output logic [2:0]  hdr_aud,        // (NAOMI) header flags bits 4:2: the game's Audio level in Auto: 0 the core's default,
+	                                    // 1 0 dB, 2 -6 dB, 3 -12 dB, 4 -18 dB (the Atomiswave conversions: that core's level)
 
 	input  logic [15:0] pad [0:3],      // AW key bits, 1 = pressed (holly_maple.sv)
 	input  logic [3:0]  pad_present,
@@ -63,7 +68,8 @@ module aw_sys
 	output logic [23:0] rgb,
 
 	output logic signed [15:0] audio_l,
-	input  logic [1:0]  audio_att,      // the AICA's output level (aica_top out_att): 0 Flycast's, 1 -6 dB, 2 -12 dB, 3 -18 dB
+	input  logic [2:0]  audio_att,      // the AICA's output level (aica_top out_att): 0 Flycast's, 1 -6 dB, 2 -12 dB, 3 -18 dB,
+	                                    // -1 +6 dB, -2 +12 dB
 	output logic signed [15:0] audio_r,
 
 	// the loader: 64-bit words into DDR3 (word address in the window), while rst is held
@@ -117,6 +123,8 @@ module aw_sys
 	localparam int N = 16;              // (a debug build: the register log's master, dbg_log.sv)
 `elsif NAOMI_DBG
 	localparam int N = 16;              // (the NAOMI's lighter debug build: the same master, below)
+`elsif NAOMI_DBGPIC
+	localparam int N = 16;              // (the NAOMI's picture timing build: the same master, below)
 `else
 	localparam int N = 15;
 `endif
@@ -171,8 +179,10 @@ module aw_sys
 	logic        ch2_done;
 	logic [31:0] ch2_moved;
 	logic [4:0]  l2_ev;
+	logic        l2_bk;                 // debug: the second-level cache's lines read ahead arriving (sh4_l2.sv dbg_bk)
 	logic [3:0]  snd_ev;
 	logic [1:0]  pvr_tw;                // debug: the TA's input waits (holly_pvr.sv dbg_tw)
+	logic [16:0] pvr_pic;               // debug: a picture's events (holly_pvr.sv dbg_pic; NAOMI_DBGPIC logs them)
 	logic [31:0] pc_c, pc_s1, pc_s2;     // the CPU's last retired PC (below)
 	logic [127:0] pvr_dbg;              // the renderer's state (holly_pvr dbg)
 	logic [23:0] snap_dbg;               // the texture copy's state (vram_snap dbg)
@@ -182,8 +192,9 @@ module aw_sys
 	logic        sw_q;
 	logic [25:0] sw_w;
 	logic        audio_tick;             // the AICA's new sample (an audio build logs it, AW_AUDLOG)
-	sh4_l2 #(.AL(SD_AL)) u_l2 (.clk(clk_cpu), .rst(rst_sys_c), .cpu_rst_n(rst_cpu_n), .dis(l2_dis), .C(CC), .B(CB),
-		.b_pair(cb_pair), .b_data2(cb_data2), .tok_valid, .tok_all, .tok_idx, .tok_take, .dbg_ev(l2_ev));
+	logic        hdr_lo16;               // (NAOMI) header flags bit 5: the second-level cache holds main RAM's first 16 MB only
+	sh4_l2 #(.AL(SD_AL)) u_l2 (.clk(clk_cpu), .rst(rst_sys_c), .cpu_rst_n(rst_cpu_n), .dis(l2_dis), .lo16(hdr_lo16), .C(CC), .B(CB),
+		.b_pair(cb_pair), .b_data2(cb_data2), .tok_valid, .tok_all, .tok_idx, .tok_take, .dbg_ev(l2_ev), .dbg_bk(l2_bk));
 	cpu_bridge #(.PCLK_NUM(PCLK_NUM), .PCLK_DEN(PCLK_DEN), .PCLK_RT(PCLK_RT), .MAIN_BASE(MAIN_BASE)) u_bridge (
 		.clk_cpu, .rst_cpu_n, .rst_sys_c, .pclk_num, .B(CB), .rsp_pair(cb_pair), .rsp_data2(cb_data2), .tok_valid, .tok_all, .tok_idx, .tok_take, .inv(sd_inv),
 		.inv_word(sd_inv_word), .pclk_tick, .irl_cpu, .sar2_cpu, .dmatcr2_cpu, .chcr2_cpu, .dmaor_cpu,
@@ -218,14 +229,20 @@ module aw_sys
 	wire  [2:0]  fw_t = m_we[11:9] & ~m_busy[11:9];
 `endif
 	wire         fw_take = |fw_t;
-	wire  [25:0] fw_a0 = fw_t[0] ? m_addr[9] : fw_t[1] ? m_addr[10] : m_addr[11];
-	wire  [7:0]  fw_b0 = fw_t[0] ? m_burst[9] : fw_t[1] ? m_burst[10] : m_burst[11];
-	wire  [25:0] fw_cur = (fw_left == 8'd0) ? fw_a0 : fw_addr;
+	// whose: the arbiter's word for the write's master, from its registers (the same as fw_t when one is taken, checked at
+	// the arbiter below; without one the word is not used). By fw_t the CPU bus's address went through the arbiter's
+	// choice into it (-0.070 ns, build cb14, 2026-12-20)
+	logic [N-1:0] a_wown;
+	wire  [25:0] fw_a0 = a_wown[9] ? m_addr[9] : a_wown[10] ? m_addr[10] : m_addr[11];
+	wire  [7:0]  fw_b0 = a_wown[9] ? m_burst[9] : a_wown[10] ? m_burst[10] : m_burst[11];
+	// fw_addr: the last word taken. The next one's adder starts from it, beside the choice (from the arbiter's grant,
+	// late); fw_cur + 1 stored made the adder wait for the choice (-0.63 ns, the only miss of build mh11, 2026-12-19)
+	wire  [25:0] fw_cur = (fw_left == 8'd0) ? fw_a0 : fw_addr + 26'd1;
 	always_ff @(posedge clk)
 	begin
 		if (fw_take)
 		begin
-			fw_addr <= fw_cur + 26'd1;
+			fw_addr <= fw_cur;
 			fw_left <= (fw_left == 8'd0) ? fw_b0 - 8'd1 : fw_left - 8'd1;
 		end
 		if (rst_core) fw_left <= 8'd0;
@@ -362,6 +379,9 @@ module aw_sys
 	logic [31:0] c2dstat, c2dlen, mdstar, gdstar, gdlen, adstag, adstar, adlen;
 	logic        c2d_start, c2d_done, md_start, md_done, gd_start, gd_done, gddir, ad_start, ad_done, addir, mmsel;
 	logic [31:0] c2dstat_end;
+	logic [24:5] pdstap, pdstar;        // the PVR DMA (holly_sb -> holly_ch2)
+	logic [23:5] pdlen;
+	logic        pddir, pd_start, pd_done;
 	wire  [28:0] sb_off = r_addr - 29'h005F_6800;
 	logic [159:0] sb_dbg;
 	holly_sb u_sb (
@@ -371,6 +391,7 @@ module aw_sys
 		.mdstar, .md_start, .md_done,
 		.gdstar, .gdlen, .gddir, .gd_start, .gd_done,
 		.adstag, .adstar, .adlen, .addir, .ad_start, .ad_done,
+		.pdstap, .pdstar, .pdlen, .pddir, .pd_start, .pd_done,
 		.lmmode0, .lmmode1, .mmsel, .sfres(cpu_rst), .dbg(sb_dbg)
 	);
 
@@ -468,7 +489,7 @@ module aw_sys
 		.tw_valid, .tw_ready, .tw_data, .tw_last, .c2_valid, .c2_ready, .c2_data,
 		.nrm_ev(pvr_ev), .snap_flip, .snap_req, .snap_busy, .snap_hold, .snap_merge, .yuv_base, .yuv_size, .yuv_init, .yuv_cnt, .ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb,
 		.m_rd(p_rd), .m_we(p_we), .m_addr(p_addr), .m_burst(p_burst), .m_wdata(p_wdata), .m_be(p_be), .m_busy(p_busy),
-		.m_rvalid(p_rvalid), .m_rdata, .dbg(pvr_dbg), .dbg_tw(pvr_tw), .dbg_ta
+		.m_rvalid(p_rvalid), .m_rdata, .dbg(pvr_dbg), .dbg_tw(pvr_tw), .dbg_pic(pvr_pic), .dbg_ta
 	);
 	// pvr masters 0 scan-out, 1 fbw, 2 tex, 3 list writes, 4 list reads, 5 background -> arbiter 0, 3, 4, 6, 5, 7
 	`define PVRM(k, a) 		assign m_rd[a] = p_rd[k]; assign m_we[a] = p_we[k]; assign m_addr[a] = p_addr[k]; assign m_burst[a] = p_burst[k]; 		assign m_wdata[a] = p_wdata[k]; assign m_be[a] = p_be[k]; assign p_busy[k] = m_busy[a]; assign p_rvalid[k] = m_rvalid[a];
@@ -481,6 +502,21 @@ module aw_sys
 	`PVRM(6, 13)
 	`undef PVRM
 
+`ifdef NAOMI_DBGPIC
+`ifndef NAOMI_DBG
+	// The NAOMI's picture timing build (the macro NAOMI_DBGPIC alone, 2026-12-16; not for release): a picture's events
+	// and the CPU's waits in dbg_log.sv's ring (pic_log.sv: the records; tools/board/awpic.py reads them)
+	pic_log u_piclog (
+		.clk, .rst(rst_core), .clk_cpu, .rst_cpu_n,
+		.c_req_valid(CC.req_valid), .c_req_ready(CC.req_ready), .c_req_write(CC.req_write), .c_req_area(CC.req_addr[28:26]),
+		.c_rsp_valid(CC.rsp_valid), .c_retire(ret_valid), .c_l2miss(l2_ev[2] || l2_ev[4]), .c_bk(l2_bk),
+		.pic(pvr_pic), .ev_vbi(pvr_ev[3]), .ev_rd(pvr_ev[2]), .tw(pvr_tw), .b_rd(m_rd[1]), .b_busy(m_busy[1]), .b_rvalid(m_rvalid[1]),
+		.vblank, .m_rd(m_rd[15]), .m_we(m_we[15]), .m_addr(m_addr[15]), .m_burst(m_burst[15]), .m_wdata(m_wdata[15]),
+		.m_be(m_be[15]), .m_busy(m_busy[15])
+	);
+`endif
+`endif
+
 	// the renderer's copy of video memory (vram_snap.sv): every write beat DDR3 takes is followed (one write burst is on
 	// the port at a time), whoever makes it. The arbiter says which (a_wtake; its master a_wown, from its registers): taken
 	// from the masters' busy (m_we & ~m_busy), it was every master's request through the arbiter's choice into vw_left
@@ -490,7 +526,6 @@ module aw_sys
 	logic [25:0] vw_addr, vw_a0;
 	logic [7:0]  vw_left, vw_b0;
 	logic         a_wtake;
-	logic [N-1:0] a_wown;
 	wire         vw_take = a_wtake;
 	always_comb
 	begin
@@ -563,6 +598,7 @@ module aw_sys
 	holly_ch2 #(.MAIN_BASE(MAIN_BASE), .VRAM_BASE(VRAM_BASE)) u_ch2 (
 		.clk, .rst(rst_core), .start(c2d_start), .sar2, .dmaor, .c2dstat, .c2dlen, .lmmode0, .lmmode1,
 		.done(c2d_done), .stat_end(c2dstat_end), .moved(ch2_moved), .busy(),
+		.pd_start, .pdstap, .pdstar, .pdlen, .pddir, .pd_done,
 		.yuv_base, .yuv_size, .yuv_init, .yuv_cnt, .yuv_done,
 		.ta_valid(c2_valid), .ta_ready(c2_ready), .ta_data(c2_data),
 		.m_rd(m_rd[8]), .m_we(m_we[8]), .m_addr(m_addr[8]), .m_burst(m_burst[8]), .m_wdata(m_wdata[8]), .m_be(m_be[8]),
@@ -633,34 +669,58 @@ module aw_sys
 	logic  [7:0] nv_m_be;
 	wire         nv_own = rst ? !ld_we : (hph == 3'd2);
 	wire         nv_on = nv_m_rd || nv_m_we;
+	// The master's request waits in a register (l_*: what is asked for here; lq_*: the register; l_busy: it is full, so
+	// a request is taken every other clock at most, the clearing of video memory 53 ms longer). Straight from here it
+	// reached the arbiter's grant and everything behind that in one clock: the worst system clock path of builds mv5
+	// (from rst, -0.57 ns) and mv9 (from all_quiet, -0.23 ns), 2026-12-19. What is taken is always asked for, so the
+	// answers stay in order for whoever asked.
+	logic        lq_rd, lq_we, l_rd, l_we;
+	logic [25:0] lq_addr, l_addr;
+	logic  [7:0] lq_burst, l_burst, lq_be, l_be;
+	logic [63:0] lq_wdata, l_wdata;
+	wire         l_busy = lq_rd || lq_we;
+	always_ff @(posedge clk)
+	begin
+		if (l_busy) begin if (!m_busy[12]) begin lq_rd <= 1'b0; lq_we <= 1'b0; end end
+		else begin lq_rd <= l_rd; lq_we <= l_we; lq_addr <= l_addr; lq_burst <= l_burst; lq_wdata <= l_wdata; lq_be <= l_be; end
+		if (rst_mem) begin lq_rd <= 1'b0; lq_we <= 1'b0; end
+	end
+	assign m_rd[12] = lq_rd;
+	assign m_we[12] = lq_we;
+	assign m_addr[12] = lq_addr;
+	assign m_burst[12] = lq_burst;
+	assign m_wdata[12] = lq_wdata;
+	assign m_be[12] = lq_be;
 	aw_nvram #(.SRAM_BASE(SRAM_BASE)) u_nvram (
 		.clk, .rst(rst_mem), .clr(nv_clr), .dl(nv_dl), .wr(nv_wr), .ul(nv_ul), .addr(nv_addr), .wdata(nv_wdata),
 		.rdata(nv_rdata), .stall(nv_stall), .busy(nv_busy), .own(nv_own), .m_rd(nv_m_rd), .m_we(nv_m_we),
-		.m_addr(nv_m_addr), .m_wdata(nv_m_wdata), .m_be(nv_m_be), .m_busy(m_busy[12]), .m_rvalid(m_rvalid[12] && nv_own),
+		.m_addr(nv_m_addr), .m_wdata(nv_m_wdata), .m_be(nv_m_be), .m_busy(l_busy), .m_rvalid(m_rvalid[12] && nv_own),
 		.m_rdata(m_rdata)
 	);
-	assign sram_wr = m_we[1] && !m_busy[1] && ((m_addr[1] - SRAM_BASE) < 26'd4096);     // the 32 KB only
-	assign m_rd[12] = nv_on ? nv_m_rd : rst ? 1'b0 : ((hph == 3'd0 && all_quiet) || hph == 3'd4);
-	assign m_we[12] = nv_on ? nv_m_we : rst ? ld_we : vclr_on;
-	assign m_addr[12] = nv_on ? nv_m_addr : rst ? ld_addr : vclr_on ? vclr_addr : (hph == 3'd4) ? ee_word : HDR_BASE;
-	assign m_burst[12] = (nv_on || rst || vclr_on || hph == 3'd4) ? 8'd1 : 8'd2;
-	assign m_wdata[12] = nv_on ? nv_m_wdata : vclr_on ? 64'd0 : ld_data;
-	assign m_be[12] = nv_on ? nv_m_be : vclr_on ? 8'hFF : ld_be;
-	assign ld_busy = m_busy[12] || nv_on;
+	// (the 32 KB only.) A write asked for, not one taken (2026-12-19): the request stands until it is taken, so the flag
+	// this sets is set at its last clock too, and the arbiter's answer is not on the way (build fw11, -0.53 ns)
+	always_ff @(posedge clk) sram_wr <= m_we[1] && ((m_addr[1] - SRAM_BASE) < 26'd4096);
+	assign l_rd = nv_on ? nv_m_rd : rst ? 1'b0 : ((hph == 3'd0 && all_quiet) || hph == 3'd4);
+	assign l_we = nv_on ? nv_m_we : rst ? ld_we : vclr_on;
+	assign l_addr = nv_on ? nv_m_addr : rst ? ld_addr : vclr_on ? vclr_addr : (hph == 3'd4) ? ee_word : HDR_BASE;
+	assign l_burst = (nv_on || rst || vclr_on || hph == 3'd4) ? 8'd1 : 8'd2;
+	assign l_wdata = nv_on ? nv_m_wdata : vclr_on ? 64'd0 : ld_data;
+	assign l_be = nv_on ? nv_m_be : vclr_on ? 8'hFF : ld_be;
+	assign ld_busy = l_busy || nv_on;
 	always_ff @(posedge clk)
 	begin
 		ee_we <= 1'b0;
 		if (rst) begin hph <= 3'd0; hbeat <= 1'b0; rst_core <= 1'b1; end
 		else case (hph)
-			3'd0: if (all_quiet && !m_busy[12]) hph <= 3'd1;
+			3'd0: if (all_quiet && !l_busy) hph <= 3'd1;
 			3'd1:
 				if (m_rvalid[12])
 				begin
 					hbeat <= 1'b1;
-					if (!hbeat) begin hdr_ok <= m_rdata[31:0] == 32'h314F_414E; cart_dimm <= m_rdata[32]; end  // "NAO1", flags
+					if (!hbeat) begin hdr_ok <= m_rdata[31:0] == 32'h314F_414E; cart_dimm <= m_rdata[32]; hdr_noel <= m_rdata[33]; hdr_aud <= m_rdata[36:34]; hdr_lo16 <= m_rdata[37]; end  // "NAO1", flags
 					else begin cart_size <= m_rdata[31:0]; cart_key32 <= m_rdata[63:32]; hph <= 3'd4; eek <= 6'd0; end
 				end
-			3'd4: if (!m_busy[12]) hph <= 3'd5;
+			3'd4: if (!l_busy) hph <= 3'd5;
 			3'd5: if (m_rvalid[12]) begin eew <= m_rdata; eej <= 3'd0; hph <= 3'd6; end
 			3'd6:
 			begin
@@ -678,7 +738,7 @@ module aw_sys
 				end
 			end
 			3'd3:
-				if (!m_busy[12])
+				if (!l_busy)
 				begin
 					vclr <= vclr + 22'd1;
 					if (vclr[21] && vclr[13:0] == 14'h3FFF) begin hph <= 3'd2; rst_core <= 1'b0; end
@@ -687,6 +747,9 @@ module aw_sys
 		endcase
 	end
 `else
+	assign hdr_noel = 1'b0;
+	assign hdr_aud = 3'd0;
+	assign hdr_lo16 = 1'b0;
 	// the loader while rst is held; then the header read
 	logic [1:0] hph;                    // 0 read it, 1 wait, 3 clear video memory, 2 done
 	logic       hbeat;
@@ -719,7 +782,7 @@ module aw_sys
 		.m_addr(nv_m_addr), .m_wdata(nv_m_wdata), .m_be(nv_m_be), .m_busy(m_busy[12]), .m_rvalid(m_rvalid[12] && nv_own),
 		.m_rdata(m_rdata)
 	);
-	assign sram_wr = m_we[1] && !m_busy[1] && ((m_addr[1] - SRAM_BASE) < 26'd16384);
+	always_ff @(posedge clk) sram_wr <= m_we[1] && ((m_addr[1] - SRAM_BASE) < 26'd16384);     // asked for, as above
 	assign m_rd[12] = nv_on ? nv_m_rd : rst ? 1'b0 : (hph == 2'd0 && all_quiet);
 	assign m_we[12] = nv_on ? nv_m_we : rst ? ld_we : vclr_on;
 	assign m_addr[12] = nv_on ? nv_m_addr : rst ? ld_addr : vclr_on ? VRAM_BASE + {6'd0, vclr} : HDR_BASE;

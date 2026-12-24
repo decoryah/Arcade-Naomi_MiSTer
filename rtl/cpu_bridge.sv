@@ -137,7 +137,11 @@ module cpu_bridge #(
 	logic [25:0] inv_word_q;
 	always_ff @(posedge clk) begin inv_q <= inv && !rst; inv_word_q <= inv_word; end
 	wire  [25:0] inv_d = inv_word_q - MAIN_BASE;
+`ifdef NAOMI
+	wire         inv_m = inv_q && (inv_d[25:22] == 4'd0);   // main RAM's 32 MB
+`else
 	wire         inv_m = inv_q && (inv_d[25:21] == 5'd0);
+`endif
 	wire  [11:0] inv_i = inv_d[13:2];
 	wire         t_push = !a_full && (tq_all || tqn != 3'd0);
 	wire         a_direct = a_push && af_empty && !t_push && !a_full && !inv_m;

@@ -10,6 +10,11 @@ module tb_ch2_top (
 	output logic        done,
 	output logic [31:0] stat_end, moved,
 	output logic        busy,
+	input  logic        pd_start,
+	input  logic [24:5] pdstap, pdstar,
+	input  logic [23:5] pdlen,
+	input  logic        pddir,
+	output logic        pd_done,
 	input  logic [23:0] yuv_base,
 	input  logic [11:0] yuv_size,
 	input  logic        yuv_init,
@@ -39,6 +44,7 @@ module tb_ch2_top (
 	holly_ch2 u_ch2 (
 `endif
 		.clk, .rst, .start, .sar2, .dmaor, .c2dstat, .c2dlen, .lmmode0, .lmmode1, .done, .stat_end, .moved,
+		.pd_start, .pdstap, .pdstar, .pdlen, .pddir, .pd_done,
 		.yuv_base, .yuv_size, .yuv_init, .yuv_cnt, .yuv_done,
 		.busy, .ta_valid, .ta_ready, .ta_data, .m_rd, .m_we, .m_addr, .m_burst, .m_wdata, .m_be, .m_busy, .m_rvalid,
 		.m_rdata);

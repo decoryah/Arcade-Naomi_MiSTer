@@ -57,6 +57,13 @@ module holly_sb (
 	output logic        addir,
 	output logic        ad_start,
 	input  logic        ad_done,        // SB_ADST 0, ISTNRM bit 15
+	// the PVR DMA (holly_ch2): SB_PDSTAP, SB_PDSTAR, SB_PDLEN, SB_PDDIR; started by SB_PDST (SB_PDEN not looked at,
+	// as Flycast)
+	output logic [24:5] pdstap, pdstar,
+	output logic [23:5] pdlen,
+	output logic        pddir,
+	output logic        pd_start,
+	input  logic        pd_done,        // SB_PDST 0, ISTNRM bit 11
 	output logic        lmmode0, lmmode1,
 	output logic        mmsel,          // SB_MMSEL: 0 = Maple words byte-swapped (Flycast swap_msb)
 	output logic        sfres,          // SB_SFRES written 0x7611: the game asks for a system reset
@@ -73,7 +80,8 @@ module holly_sb (
 		W_GDSTAR = 11'h301, W_GDLEN = 11'h302, W_GDDIR = 11'h303, W_GDEN = 11'h305, W_GDST = 11'h306,
 		W_ADSTAG = 11'h400, W_ADSTAR = 11'h401, W_ADLEN = 11'h402, W_ADDIR = 11'h403, W_ADEN = 11'h405,
 		W_ADST = 11'h406, W_E1ST = 11'h40E, W_E2ST = 11'h416, W_DDST = 11'h41E, W_G2ID = 11'h420,
-		W_PDST = 11'h506, W_MMSEL = 11'h13A;
+		W_PDSTAP = 11'h500, W_PDSTAR = 11'h501, W_PDLEN = 11'h502, W_PDDIR = 11'h503, W_PDST = 11'h506,
+		W_MMSEL = 11'h13A;
 
 	// ---------------------------------------------------------------- Flycast's write masks (sb.cpp setRW): what a
 	// register keeps of a write, and bits always set; known = 0: not a stored register (read 0, writes ignored)
@@ -151,6 +159,7 @@ module holly_sb (
 	assign md_start  = wr1 && widx == W_MDST && mden && !mdst;
 	assign gd_start  = wr1 && widx == W_GDST && gden && !gdst;
 	assign ad_start  = wr1 && widx == W_ADST && aden && !adst;
+	assign pd_start  = wr1 && widx == W_PDST && !pdst;
 	assign sfres     = wr && widx == W_SFRES && wdata[15:0] == 16'h7611;
 
 	always_ff @(posedge clk) begin
@@ -172,7 +181,7 @@ module holly_sb (
 		end else begin
 			// status: set by the sources, cleared by writing 1s (a source in the same clock wins)
 			istnrm <= (wr && widx == W_ISTNRM ? istnrm & ~wdata[21:0] : istnrm) | nrm_ev |
-			          {2'b00, c2d_done, 3'd0, ad_done, gd_done, 1'b0, md_done, 12'd0};   // 19, 15, 14, 12
+			          {2'b00, c2d_done, 3'd0, ad_done, gd_done, 1'b0, md_done, pd_done, 11'd0};   // 19, 15, 14, 12, 11
 			isterr <= (wr && widx == W_ISTERR ? isterr & ~wdata[27:0] : isterr) | err_ev;
 			if (wr) case (widx)
 				W_IML2NRM: iml2n <= wdata[21:0];
@@ -197,6 +206,10 @@ module holly_sb (
 				W_ADLEN:   adlen <= mval;
 				W_ADDIR:   addir <= wdata[0];
 				W_ADEN:    aden <= wdata[0];
+				W_PDSTAP:  pdstap <= wdata[24:5];
+				W_PDSTAR:  pdstar <= wdata[24:5];
+				W_PDLEN:   pdlen <= wdata[23:5];
+				W_PDDIR:   pddir <= wdata[0];
 				W_LMMODE0: lmmode0 <= wdata[0];
 				W_LMMODE1: lmmode1 <= wdata[0];
 				W_MMSEL: mmsel <= wdata[0];
@@ -210,6 +223,8 @@ module holly_sb (
 			if (gd_done) gdst <= 1'b0;
 			if (ad_start) adst <= 1'b1;
 			if (ad_done) adst <= 1'b0;
+			if (pd_start) pdst <= 1'b1;
+			if (pd_done) pdst <= 1'b0;
 		end
 	end
 

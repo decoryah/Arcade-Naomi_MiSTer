@@ -79,6 +79,15 @@ module aica_vstep (
         dq3 <= 19'(q >> 1) + 19'(q);
     end
     wire  [28:0]  inc = rate * plfo;
+    // the read's address: c's in T_DEC, nx's in T_RD1 (2026-12-17, room, the Atomiswave's 3e24995: one adder for both and
+    // the three formats, not six; the same address; 23 bits here, the NAOMI's 8 MB)
+    logic [16:0]  ra_p;
+    logic [22:0]  ra;
+    always_comb begin
+        ra_p = (st == T_RD1) ? nx : c;
+        ra = sa + ((fmt == PCM16) ? 23'({ra_p, 1'b0}) : (fmt == PCM8) ? 23'(ra_p) : 23'(ra_p[16:1]));
+        if (fmt == PCM16) ra[0] = 1'b0;
+    end
 
     // one ADPCM decode: the new sample and the new predictor step
     function automatic [30:0] dec(input logic [3:0] nb, input logic signed [15:0] p, input logic [14:0] qq);
@@ -172,8 +181,7 @@ module aica_vstep (
                     end
                     rd_req <= 1'b1;
                     rd_byte <= fmt != PCM16;
-                    rd_addr <= (fmt == PCM16) ? 23'((sa + {c, 1'b0}) & ~23'd1) :
-                               (fmt == PCM8)  ? 23'(sa + {6'd0, c}) : 23'(sa + {7'd0, c[16:1]});
+                    rd_addr <= ra;
                     st <= T_RD0;
                 end
             end
@@ -212,8 +220,7 @@ module aica_vstep (
                     // mode 2 looks ahead across the loop with the predictor saved at the loop start
                     if (fmt == ADPCM && nx == {1'b0, lsa} && n_in_loop) begin q <= n_ls_quant; prev <= n_ls_prev; end
                     rd_req <= 1'b1;
-                    rd_addr <= (fmt == PCM16) ? 23'((sa + {nx, 1'b0}) & ~23'd1) :
-                               (fmt == PCM8)  ? 23'(sa + {6'd0, nx}) : 23'(sa + {7'd0, nx[16:1]});
+                    rd_addr <= ra;
                     st <= T_RD0;
                 end else st <= (n == 11'd0) ? T_DONE : T_STEP;
             end

@@ -90,12 +90,22 @@ wire        fs_int = (ar == 2'd1) && (scale_sel != 3'd0) && (HDMI_WIDTH != 12'd0
 // No file line: the games come from .mra files only. Service menu (T12) holds the cabinet's Test switch (the BIOS's
 // test menu). The DV1 / CRT build (MISTER_DEBUG_NOHDMI: no HDMI scaler) leaves out what only the scaler uses, as the
 // Atomiswave core's: the HDMI deinterlace, Aspect ratio and Scale lines, video_freak, and the scandoubler (31 kHz VGA).
+// Clock is status[9:8], as in the release 20261214. The test cores of 2026-12-16 to 12-18 had it in 21:19 (125 MHz, its
+// fifth choice, out again 2026-12-19): those bits and 13 (the s3/s4 builds' Test clock) are left unused, as those cores'
+// CFGs and the board scripts still set them.
+// the switch build (NAOMI_WOVRSW, below) shows its two bits as a menu line, so that the menu passes them on for certain
+`ifdef NAOMI_WOVRSW
+localparam CONF_NV = "O[10],Autosave NVRAM,On,Off;O[23:22],DDR3 wovr (test),Off,Lists+FIFO,CPU,Both;";
+`else
+localparam CONF_NV = "O[10],Autosave NVRAM,On,Off;";
+`endif
 localparam CONF_STR = {
 	"Naomi;;",
 	"O[2],Video,480i,240p;",
 	"D1O[3],480i fields,Normal,Swapped;",
 	"D1O[6],480i flicker filter,On,Off;",
 	"O[16],Flip screen,Off,On;",
+	"O[25:24],Elastic vblank,Auto,On,Off;",
 `ifndef MISTER_DEBUG_NOHDMI
 	"O[4],HDMI deinterlace,Weave,Bob;",
 `endif
@@ -115,8 +125,8 @@ localparam CONF_STR = {
 	"P1-,should not harm the MiSTer.;",
 	"P1-,Use it at your own risk.;",
 	"-;",
-	"O[15:14],Audio level,0 dB,-6 dB,-12 dB,-18 dB;",
-	"O[10],Autosave NVRAM,On,Off;",
+	"O[28:26],Audio level,Auto,0 dB,-6 dB,-12 dB,-18 dB,+6 dB,+12 dB;",
+	CONF_NV,
 	"T[11],Save NVRAM;",
 	"T[12],Service menu;",
 	"-;",
@@ -287,17 +297,68 @@ wire [255:0] dbg;
 wire [191:0] dbg2;
 wire [31:0] dbg3;
 wire        hdr_ok;
+wire        hdr_noel;          // the game's header page: flags bit 1, a game that runs slower with the elastic vblank
+// The OSD's Elastic vblank (status 25:24, never used before, so an earlier core's CFG starts at Auto; 2026-12-17, as
+// the Atomiswave core's d062daf): Auto as the game's header says (off where tools/naomi_rom marks the game: the
+// Atomiswave conversions Metal Slug 6 and Dirty Pigskin Football, which draw a picture every two vblanks, so that
+// holding the interrupt for the scene stretches them: on the Atomiswave 40.5 / 21-27 and 34.4 / 28.0 game frames a
+// second without / with it; and NeoGeo Battle Coliseum, whose intro stutters with it there),
+// On, Off (to try a game the other way).
+wire        elastic = (status[25:24] == 2'd0) ? ~hdr_noel : (status[25:24] == 2'd1);
+// The OSD's Audio level (status 28:26, never used before; 2026-12-19, the owner: the Atomiswave games at that core's level
+// without a tweak): Auto is the game's own level from its header page (flags bits 4:2, the same numbers as the menu's:
+// -18 dB in the Atomiswave conversions, which is the Atomiswave core's output), else AUD_DEF. The release 20261214 had
+// it in 15:14 without Auto (0 dB first): those bits are left unused. +6 and +12 dB (5 and 6, 2026-12-22, the owner: some
+// games are quiet) after the rest, so that the numbers saved and in the header pages keep their meaning.
+localparam [2:0] AUD_DEF = 3'd2;   // the NAOMI games': 1 0 dB, 2 -6 dB, 3 -12 dB, 4 -18 dB (the owner, 2026-12-19: -6 dB a
+                                   // good default for every one; at 0 dB Heavy Metal, Giga Wing 2 and CvS2 clip)
+wire  [2:0] hdr_aud;
+reg   [2:0] audio_att;             // aica_top's out_att: the menu's number less one, +6 dB -1, +12 dB -2
+always @(posedge clk_sys) begin
+	logic [2:0] lvl;
+	lvl = (status[28:26] != 3'd0) ? status[28:26] : (hdr_aud != 3'd0) ? hdr_aud : AUD_DEF;
+	audio_att <= (lvl == 3'd5) ? 3'b111 : (lvl == 3'd6) ? 3'b110 : (lvl == 3'd7) ? 3'd0 : lvl - 3'd1;
+end
 wire signed [15:0] audio_l, audio_r;
 // the timers' 50 MHz against the CPU's clock: 25 x divider / 405 of it (cpu_clk.sv)
-// the end-of-list interrupts from the list builder as before 2026-12-10 (ta_late) and the DDR3 arbiter's writes over
-// reads (ddr_wovr): status bits in an Atomiswave debug build (AW_DBGTAW), off here as in its releases
+// the end-of-list interrupts from the list builder as before 2026-12-10 (ta_late): off, as in the Atomiswave's releases.
+// The DDR3 arbiter's writes over reads (ddr_wovr, aw2d_ddrarb.sv): on again (3'b011, 2026-12-17: the list builder's
+// and the TA FIFO's writes, bit 0, and the CPU bus's write-backs, bit 1, as in the Atomiswave's releases since 20261210m),
+// for a candidate that must qualify at 115.7 MHz on its own placement before it ships (else back to 3'b000, as the
+// release). kx14 and kz3 (on) stood still in games he14 (off) runs; the switch build wsw3 ran those games either way in
+// one placement, and it has the DDR3 port terminator's fix that kx14 and kz3 lacked (docs/naomi.md).
+// The switch build (the macro NAOMI_WOVRSW, a diagnostic, never a release; 2026-12-17): bits 0 and 1 from status 22 and
+// 23, which no menu line shows (the CFG's byte 2, bits 6 and 7), so that one placement tries both ways (on the
+// Atomiswave only such a build told a placement's freeze from the switch's, 20261210e_sw).
+`ifdef NAOMI_WOVRSW
+wire  [2:0] ddr_wovr = {1'b0, status[23:22]};
+`else
+wire  [2:0] ddr_wovr = 3'b011;
+`endif
+// The DDR3 side (the arbiter, the scan-out, aw_nvram.sv) is held in reset with the MiSTer's own reset, RESET, and 1,024
+// clocks after it, as in the Dreamcast core. Main_MiSTer keeps the FPGA's DDR3 ports in reset while it configures the
+// FPGA, opens them just after (do_bridge), and lets RESET go once its next program has started. Until 2026-12-20 this
+// reset was ~pll_locked alone: with the PLL locked before the registers started there was none, the scan-out read at
+// once, the read was lost at the closed port, and the arbiter waited for its data forever with every write held behind
+// it: no header, no game, a black picture (build dd14, Puyo Puyo Da! loaded again and again: 8 of 24 loads, in which
+// nothing was written to DDR3 from the load's beginning, not even aw_nvram.sv's clear; tb_aw.cpp -nomemrst -portlate
+// does the same). hold outlasts it by 3,000 clocks, and Main_MiSTer's downloads come only after RESET.
+(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *) reg [1:0] rst_sys_s = 2'b11;
+reg  [9:0] rst_mem_n = 10'h3FF;
+reg        rst_mem = 1'b1;
+always @(posedge clk_sys)
+begin
+	rst_sys_s <= {rst_sys_s[0], RESET};
+	rst_mem_n <= (rst_sys_s[1] | ~pll_locked) ? 10'h3FF : (rst_mem_n != 10'd0) ? rst_mem_n - 10'd1 : 10'd0;
+	rst_mem <= rst_sys_s[1] | ~pll_locked | (rst_mem_n != 10'd0);
+end
 aw_sys #(.PCLK_NUM(275), .PCLK_DEN(405), .PCLK_RT(1), .CLK_HZ(81_000_000)) u_sys
 (
-	.clk_cpu(clk_cpu), .clk(clk_sys), .rst_mem(~pll_locked), .rst(hold), .hdr_ok(hdr_ok), .pclk_num(cpu_pclk),
+	.clk_cpu(clk_cpu), .clk(clk_sys), .rst_mem(rst_mem), .rst(hold), .hdr_ok(hdr_ok), .hdr_noel(hdr_noel), .hdr_aud(hdr_aud), .pclk_num(cpu_pclk),
 	.pad(pad), .pad_present(4'b0011), .coin(coin),
-	.p240(status[2]), .swap(status[3]), .filt(~status[6]), .flip(status[16]), .elastic(1'b1), .ta_late(1'b0), .ddr_wovr(3'b000), .spg_fast(1'b0), .l2_dis(1'b0),
+	.p240(status[2]), .swap(status[3]), .filt(~status[6]), .flip(status[16]), .elastic(elastic), .ta_late(1'b0), .ddr_wovr(ddr_wovr), .spg_fast(1'b0), .l2_dis(1'b0),
 	.ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb,
-	.audio_l, .audio_r, .audio_att(status[15:14]),
+	.audio_l, .audio_r, .audio_att(audio_att),
 	.ld_we(1'b0), .ld_addr(26'd0), .ld_data(64'd0), .ld_be(8'd0), .ld_busy(),
 	.nv_clr, .nv_dl, .nv_wr(ioctl_wr), .nv_ul, .nv_addr(ioctl_addr[16:0]), .nv_wdata(ioctl_dout), .nv_rdata, .nv_stall,
 	.sram_wr,

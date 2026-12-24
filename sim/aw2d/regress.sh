@@ -10,12 +10,17 @@
 #   speed          clocks a field of each game's heaviest captured frame at three memory delays; the list
 #                  builder's clocks for the longest streams
 # ~/awprof/dumps_v1 is the first capture (lists only), ~/awprof/dumps the second (with the raw polygon streams).
+# R (the checkout, default the main one), CBDIR and LBDIR (the benches' build folders) may be given, for a worktree.
 OUT=${1:?usage: regress.sh <out dir>}
-S=/mnt/c/repos/naomi-mister/mister/sim/aw2d
-B=~/build_naomi/aw2d/Vaw2d_core
-L=~/build_naomi/aw2d_lb/Vaw2d_lb
-bash $S/run.sh -scenes 1 -prims 100 -quiet > /dev/null || { echo "core bench: build failed"; exit 1; }
-bash $S/run_lb.sh -scenes 1 -polys 20 -quiet > /dev/null || { echo "list builder bench: build failed"; exit 1; }
+export R=${R:-/mnt/c/repos/naomi-mister/mister}
+S=$R/sim/aw2d
+CBDIR=${CBDIR:-~/build_naomi/aw2d}
+LBDIR=${LBDIR:-~/build_naomi/aw2d_lb}
+export CORE=$CBDIR/Vaw2d_core LBB=$LBDIR/Vaw2d_lb      # for frames.sh, chain.sh
+B=$CORE
+L=$LBB
+BDIR=$CBDIR bash $S/run.sh -scenes 1 -prims 100 -quiet > /dev/null || { echo "core bench: build failed"; exit 1; }
+BDIR=$LBDIR bash $S/run_lb.sh -scenes 1 -polys 20 -quiet > /dev/null || { echo "list builder bench: build failed"; exit 1; }
 mkdir -p "$OUT"
 echo "== tile core: random scenes"
 $B -scenes 6 -prims 500 -seed 7 -busy 30 -quiet | tail -n 1

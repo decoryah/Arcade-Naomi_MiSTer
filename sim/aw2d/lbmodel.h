@@ -3,7 +3,7 @@
 // primitive, an entry per primitive and tile, and a header per tile.
 //
 // What it does with the stream:
-//   - polygons in the opaque, translucent and punch-through lists (the last drawn as opaque), with packed, float or
+//   - polygons in the opaque, translucent and punch-through lists (the last drawn as opaque, alpha tested), with packed, float or
 //     intensity colours, with or without a texture, float or 16-bit texture coordinates; sprites. Modifier volumes
 //     are skipped; polygons with two volumes are counted and left out (an offset intensity is read: the face offset
 //     colour times the vertex's offset intensity). A textured vertex's float colours come in its second 32 bytes.
@@ -31,10 +31,12 @@ struct Prim {
     bool tri, tex, grad, ofs, usea, igna, nozw, vq, twid, clampu, clampv, flipu, flipv, bil, bilv;  // filter u, v
     bool fill;                          // a texel with alpha 0 takes its vertical partner's colour
     bool vqmip = false;                 // VQ and mipmapped: the largest level's codes after the smaller levels'
+    bool half = false;                  // the texture 4 bytes past texaddr x 8 (a mipmapped 4-bit palette texture)
     int src, dst, zmode, shade, fmt, su, sv, palsel;
     uint32_t texaddr, depth, ofsrgb, flat;
     int x0, x1, y0, y1;
     int32_t ref[10], ddx[10], ddy[10];  // u v a r g b e0 e1 e2 z
+    bool punch;                 // from the punch-through list: pixels below PT_ALPHA_REF are not drawn
     bool translucent;
     bool zg = false;                    // a triangle's depth per pixel: plane z, exponent zexp
     uint32_t zmin = 0;                  // with zg: the farthest of its corners' depths (the tile key's floor)
@@ -58,7 +60,8 @@ static inline void packRecord(const Prim& p, std::vector<uint64_t>& b)
        | (uint64_t)p.sv << 40 | (uint64_t)p.clampu << 43 | (uint64_t)p.clampv << 44 | (uint64_t)p.flipu << 45
        | (uint64_t)p.flipv << 46 | (uint64_t)p.palsel << 47 | (uint64_t)p.bil << 53
        | (uint64_t)p.bilv << 54 | (uint64_t)p.fill << 55 | (uint64_t)p.vqmip << 56 | (uint64_t)p.zg << 57
-       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60;
+       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60 | (uint64_t)p.punch << 61
+       | (uint64_t)p.half << 62;
     b.push_back(c);
     b.push_back((uint64_t)p.texaddr | (uint64_t)p.vspan << 21 | (uint64_t)(p.zg ? p.zmax : p.depth) << 32);
     b.push_back((uint64_t)p.x0 | (uint64_t)p.x1 << 10 | (uint64_t)p.y0 << 20 | (uint64_t)p.y1 << 29 | (uint64_t)p.ofsrgb << 38);
@@ -86,7 +89,8 @@ static inline Prim unpackRecord(const uint64_t *b)
     p.sv = (c >> 40) & 7; p.clampu = (c >> 43) & 1; p.clampv = (c >> 44) & 1; p.flipu = (c >> 45) & 1;
     p.flipv = (c >> 46) & 1; p.palsel = (c >> 47) & 63; p.bil = (c >> 53) & 1;
     p.bilv = (c >> 54) & 1; p.fill = (c >> 55) & 1; p.vqmip = (c >> 56) & 1; p.zg = (c >> 57) & 1;
-    p.persp = (c >> 58) & 1; p.vcl = (c >> 59) & 1; p.translucent = (c >> 60) & 1;
+    p.persp = (c >> 58) & 1; p.vcl = (c >> 59) & 1; p.translucent = (c >> 60) & 1; p.punch = (c >> 61) & 1;
+    p.half = (c >> 62) & 1;
     p.texaddr = b[1] & 0x1fffff; p.vspan = (b[1] >> 21) & 2047; p.depth = (uint32_t)(b[1] >> 32);
     p.x0 = b[2] & 1023; p.x1 = (b[2] >> 10) & 1023; p.y0 = (b[2] >> 20) & 511; p.y1 = (b[2] >> 29) & 511;
     p.ofsrgb = (b[2] >> 38) & 0xffffff;
@@ -183,7 +187,7 @@ struct LbModel {
     std::vector<uint32_t> primAddr;         // and their records' addresses
     int farHist[32] = {};   // vertices out of range, by log2 of their distance in pixels
     int want[300] = {};     // entries each tile was given, dropped or not
-    int nTexWhy[6] = {};    // textures the core lacks: YUV, bump, format 7, mipmapped VQ, mipmapped 4-bit palette, VQ with stride
+    int nTexWhy[6] = {};    // textures the core lacks: VQ YUV, bump, format 7, mipmapped VQ, mipmapped 4-bit palette, VQ with stride
     int nPolyWhy[3] = {};   // polygons not read: [1] two volumes ([0] float colours and [2] an offset intensity are read)
     int nRect = 0, nTri = 0, nDegenerate = 0, nEmpty = 0, nBad = 0, nBadRange = 0, nBadAllFar = 0, nBadFarSprite = 0, nBig = 0, nUnsup = 0, nUnsupTex = 0, nClamped = 0,
         nNotFlat = 0, nEntries = 0, nDropped = 0, nRecFull = 0, maxEntries = 0, nVerts = 0, nParams = 0;
@@ -533,10 +537,11 @@ struct LbModel {
 
         p.tri = !rect;
         p.translucent = tr;
+        p.punch = list == 4;
         p.tex = (gpcw >> 3) & 1;
         p.ofs = p.tex && ((gpcw >> 2) & 1);
-        p.zmode = isp >> 29;
-        p.nozw = (isp >> 26) & 1;
+        p.zmode = p.punch ? 6 : isp >> 29;
+        p.nozw = !p.punch && ((isp >> 26) & 1);
         p.src = tr ? tsp >> 29 : 1;
         p.dst = tr ? (tsp >> 26) & 7 : 0;
         p.usea = (tsp >> 20) & 1;
@@ -553,7 +558,7 @@ struct LbModel {
         p.texaddr = tcw & 0x1fffff;
         p.bil = p.tex && ((tsp >> 13) & 3) != 0;
         p.bilv = p.tex && (p.bil || p240);
-        p.fill = p.tex && p240 && tr;
+        p.fill = p.tex && p240 && (tr || p.punch);
         p.vqmip = mip && p.vq;
         if (mip) p.sv = p.su;                   // mipmapped textures are square
         // 240p: the texel rows the corners' v span (the first: floor; the last: ceiling - 1, at least the first), which
@@ -564,14 +569,17 @@ struct LbModel {
             const int32_t lo = vl >> 12, hi = std::max(lo, ((vh + 4095) >> 12) - 1);
             if (lo >= -2048 && lo <= 2047 && hi - lo <= 2047) { p.vcl = true; p.vlo = lo; p.vspan = hi - lo; }
         }
-        if (p.tex && (p.fmt == 3 || p.fmt == 4 || p.fmt == 7 || (mip && !p.vq && p.fmt == 5) || (!p.twid && p.vq && ((tcw >> 25) & 1)))) {
+        // (YUV422 is drawn since 2026-12-06, but not with VQ)
+        if (p.tex && ((p.fmt == 3 && p.vq) || p.fmt == 4 || p.fmt == 7 || (!p.twid && p.vq && ((tcw >> 25) & 1)))) {
             nUnsupTex++;
             nTexWhy[p.fmt == 3 ? 0 : p.fmt == 4 ? 1 : p.fmt == 7 ? 2 : (mip && p.vq) ? 3 : (mip && p.fmt == 5) ? 4 : 5]++;
         }
-        if (mip && !p.vq && p.fmt != 5) {       // the largest level follows the smaller ones
+        if (mip && !p.vq) {                     // the largest level follows the smaller ones
             static const uint32_t mip8[8] = { 0x3, 0xb, 0x2b, 0xab, 0x2ab, 0xaab, 0x2aab, 0xaaab };
             static const uint32_t mip16[8] = { 0x6, 0x16, 0x56, 0x156, 0x556, 0x1556, 0x5556, 0x15556 };
-            p.texaddr = (p.texaddr + (pal8 ? mip8[p.su] : mip16[p.su])) & 0x1fffff;
+            // 4-bit palette: half the 8-bit offset, which is odd in 8-byte units: 4 bytes more (2026-12-23, Trizeal)
+            if (p.fmt == 5) { p.texaddr = (p.texaddr + (mip8[p.su] >> 1)) & 0x1fffff; p.half = true; }
+            else p.texaddr = (p.texaddr + (pal8 ? mip8[p.su] : mip16[p.su])) & 0x1fffff;
         }
         // the depth the entries are sorted by: the first corner's as sent (a far triangle's corner in range instead was
         // tried, 2026-12-04: Knights of Valour's summon glow right, its beast hidden and its swirl holed)

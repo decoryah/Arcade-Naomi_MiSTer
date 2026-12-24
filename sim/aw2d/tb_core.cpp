@@ -1,7 +1,7 @@
 // tb_core.cpp: bench for aw2d_core. Builds random scenes (rectangles and triangles over a handful of textures in
 // every supported format), renders both fields in the RTL and in the model below, and compares every pixel.
 //
-// usage: Vaw2d_core [-scenes n] [-prims n] [-seed n] [-busy percent] [-alias] [-books] [-ppm file] [-quiet]
+// usage: Vaw2d_core [-scenes n] [-prims n] [-seed n] [-busy percent] [-alias] [-books] [-yuv] [-ppm file] [-quiet]
 //        Vaw2d_core -dump frame.bin [-ta] [-ppm file] [-lmlat clocks] [-txlat clocks]    a game's frame (../work/awprof/tool)
 //        -ta: the lists come from the frame's raw polygon stream through the list builder's model (lbmodel.h),
 //        not from the profiler's parsed strips through the floating-point code below
@@ -30,7 +30,7 @@ static const int W = 640, H = 480, TW = 20, TH = 15;
 static const uint32_t VMASK = (1u << TB_BITS) - 1;
 static std::vector<uint8_t> vram(1u << TB_BITS);
 static uint32_t pal[1024];
-static int palCtrl;
+static int palCtrl, ptRef = 255;
 static int textStride;      // TEXT_CONTROL's stride: a stride texture's line is textStride x 32 texels
 static std::vector<uint64_t> lm;
 static uint32_t bgArgb, bgDepth;
@@ -68,6 +68,15 @@ static uint32_t twiddle(int u, int v, int nu, int nv)
     return r;
 }
 static uint16_t rd16(uint32_t a) { a &= VMASK & ~1u; return vram[a] | (vram[a + 1] << 8); }
+// Flycast's YUV422() (core/rend/texconv.cpp), as it is: C's division (to zero), each channel clamped
+static uint32_t yuv422(int Y, int Yu, int Yv)
+{
+    Yu -= 128;
+    Yv -= 128;
+    const int R = Y + Yv * 11 / 8, G = Y - (Yu * 11 + Yv * 22) / 32, B = Y + Yu * 110 / 64;
+    auto c = [](int x) { return (uint32_t)std::min(255, std::max(0, x)); };
+    return 0xff000000u | c(R) << 16 | c(G) << 8 | c(B);
+}
 static uint32_t texel(const Prim& p, int ui, int vi)
 {
     int tu = wrapc(ui, p.su, p.clampu, p.flipu), tv = wrapc(vi, p.sv, p.clampv, p.flipv);
@@ -75,8 +84,17 @@ static uint32_t texel(const Prim& p, int ui, int vi)
     // a stride texture (in scan order, not VQ, TCW bit 25, the core's palsel bit 4): TEXT_CONTROL's line length
     const bool stride = !p.twid && !p.vq && ((p.palsel >> 4) & 1);
     uint32_t idx = p.twid ? twiddle(tu, tv, nu, nv) : stride ? (uint32_t)tv * textStride * 32 + tu : ((uint32_t)tv << nu) | tu;
-    uint32_t base = (p.texaddr << 3) & VMASK;
+    uint32_t base = ((p.texaddr << 3) + (p.half ? 4 : 0)) & VMASK;
     bool pal4 = p.fmt == 5, pal8 = p.fmt == 6;
+    if (p.fmt == 3 && !p.vq) {
+        // YUV422 (Flycast's ConvertPlanarYUV, ConvertTwiddleYUV): u and u ^ 1 share U (the even texel's low byte) and
+        // V (the odd one's); each texel's Y is its high byte. The pair's other texel: index ^ 1 in scan order, ^ 2
+        // twiddled (u's lowest bit is the twiddled index's bit 1)
+        const uint32_t ip = idx ^ (p.twid ? 2u : 1u);
+        const uint16_t own = rd16(base + idx * 2), oth = rd16(base + ip * 2);
+        const bool odd = (p.twid ? idx >> 1 : idx) & 1;
+        return yuv422(own >> 8, odd ? oth & 255 : own & 255, odd ? own & 255 : oth & 255);
+    }
     uint16_t d;
     if (p.vq) {
         // the codes after the codebook, in a mipmapped texture after the smaller levels' (MAME's offsets, bytes)
@@ -151,6 +169,7 @@ static void drawPixel(const Prim& p, int x, int y, Px& px)
     }
     if (p.ofs) for (int c = 0; c < 3; c++) s[c] = add8(s[c], (p.ofsrgb >> (8 * c)) & 255);
     uint32_t dz = px.valid ? px.z : bgDepth, dc = px.valid ? px.argb : bgArgb;
+    if (p.punch && s[3] < ptRef) { if (prb) printf("alpha %d below %d: not drawn\n", s[3], ptRef); return; }
     const uint32_t z = p.zg ? zfloat(p.zexp, at[9]) : p.depth;
     bool pass;
     switch (p.zmode) { case 0: pass = false; break; case 1: pass = z < dz; break; case 2: pass = z == dz; break;
@@ -183,27 +202,31 @@ static void drawPixel(const Prim& p, int x, int y, Px& px)
 
 // ---------------------------------------------------------------------------------------------- the scene
 static std::vector<Prim> prims;
-struct Tex { uint32_t addr; int fmt, su, sv; bool vq, twid, vqmip = false; };
+struct Tex { uint32_t addr; int fmt, su, sv; bool vq, twid, vqmip = false, half = false; };
 static std::vector<Tex> texs;
 
-static bool aliasTex, manyBooks;
+static bool aliasTex, manyBooks, yuvOnly;     // -yuv: every texture YUV422, half of them twiddled
 static void makeTextures()
 {
     for (auto& b : vram) b = (uint8_t)rnd();
     for (auto& e : pal) e = rnd();
     texs.clear();
     uint32_t a = 0x1000;        // in 8-byte units
-    static const int fmts[] = { 0, 1, 2, 5, 6, 0, 1, 0, 2, 6, 5, 0 };
+    // twelve textures in every format, then two YUV422 ones (twiddled, scan order; a scan-order one may be drawn with
+    // a stride)
+    static const int fmts[] = { 0, 1, 2, 5, 6, 0, 1, 0, 2, 6, 5, 0, 3, 3 };
     // -books: forty textures, three in four VQ: more codebooks than the texture unit keeps
-    for (int i = 0; i < (manyBooks ? 40 : 12); i++) {
+    for (int i = 0; i < (manyBooks ? 40 : 14); i++) {
         Tex t;
-        t.fmt = fmts[i % 12]; t.vq = i == 5 || i == 6 || i == 11; t.twid = i != 7 && i != 8;
-        if (i >= 12) { t.vq = i % 4 != 0; t.twid = true; t.fmt = t.vq ? i % 3 : fmts[i % 12]; }
+        t.fmt = fmts[i % 14]; t.vq = i == 5 || i == 6 || i == 11; t.twid = i != 7 && i != 8 && i != 13;
+        if (i >= 14) { t.vq = i % 4 != 0; t.twid = true; t.fmt = t.vq ? i % 3 : fmts[i % 14]; }
+        if (yuvOnly) { t.fmt = 3; t.vq = false; t.twid = i % 2; }
         // -alias: large textures, whose own lines (and a VQ texture's codes and codebook) share cache lines
         const int big = aliasTex ? 7 : 5;
         t.su = rndi(aliasTex ? 4 : 0, big); t.sv = t.vq ? t.su : rndi(aliasTex ? 4 : 0, big);
         if (!t.twid) t.sv = std::min(t.sv, 4);
         t.vqmip = t.vq && (i % 2);        // half the VQ textures mipmapped (their codes after the smaller levels)
+        t.half = t.fmt == 5 && i % 14 == 3;   // one 4-bit palette texture 4 bytes past its address (mipmapped)
         t.addr = a;
         texs.push_back(t);
         a += 0x4000 + (rnd() & 0xfff);      // far enough apart, and at varying cache alignments
@@ -220,6 +243,7 @@ static Prim makePrim(int n)
     p.igna = rndi(0, 9) < 2;
     p.nozw = rndi(0, 9) < 1;
     p.translucent = rndi(0, 9) < 7;
+    p.punch = !p.translucent && rndi(0, 1);
     static const int blends[][2] = { {4, 5}, {4, 5}, {4, 5}, {4, 1}, {1, 0}, {1, 1}, {2, 3}, {6, 7}, {0, 4}, {5, 2} };
     int b = p.translucent ? rndi(0, 9) : 4;
     p.src = blends[b][0]; p.dst = blends[b][1];
@@ -228,7 +252,7 @@ static Prim makePrim(int n)
     static const int sh[] = { 3, 3, 3, 3, 3, 3, 1, 1, 0, 2 };
     p.shade = sh[rndi(0, 9)];
     const Tex& t = texs[rndi(0, (int)texs.size() - 1)];
-    p.fmt = t.fmt; p.vq = t.vq; p.twid = t.twid; p.su = t.su; p.sv = t.sv; p.texaddr = t.addr; p.vqmip = t.vqmip;
+    p.fmt = t.fmt; p.vq = t.vq; p.twid = t.twid; p.su = t.su; p.sv = t.sv; p.texaddr = t.addr; p.vqmip = t.vqmip; p.half = t.half;
     p.clampu = rndi(0, 3) == 0; p.clampv = rndi(0, 3) == 0; p.flipu = rndi(0, 3) == 0; p.flipv = rndi(0, 3) == 0;
     p.palsel = rndi(0, 63);
     p.bil = rndi(0, 1);
@@ -299,7 +323,8 @@ static std::pair<uint32_t, int> writeRecord(const Prim& p)
        | (uint64_t)p.sv << 40 | (uint64_t)p.clampu << 43 | (uint64_t)p.clampv << 44 | (uint64_t)p.flipu << 45
        | (uint64_t)p.flipv << 46 | (uint64_t)p.palsel << 47 | (uint64_t)p.bil << 53
        | (uint64_t)p.bilv << 54 | (uint64_t)p.fill << 55 | (uint64_t)p.vqmip << 56 | (uint64_t)p.zg << 57
-       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60;
+       | (uint64_t)p.persp << 58 | (uint64_t)p.vcl << 59 | (uint64_t)p.translucent << 60 | (uint64_t)p.punch << 61
+       | (uint64_t)p.half << 62;
     lm.push_back(c);
     // the v range's bits are noise when it is not used (the core must not care)
     lm.push_back((uint64_t)p.texaddr | (uint64_t)(p.vcl ? p.vspan : rnd() & 2047) << 21 | (uint64_t)(p.zg ? p.zmax : p.depth) << 32);
@@ -425,10 +450,11 @@ static void renderModel(int field, std::vector<uint32_t>& img)
                         const int32_t u = p->ref[0] + (x - p->x0) * p->ddx[0] + (y - p->y0) * p->ddy[0];
                         const int32_t v = p->ref[1] + (x - p->x0) * p->ddx[1] + (y - p->y0) * p->ddy[1];
                         printf("probe (%d,%d): %s%s%s depth %08x test %d%s, colour %08x%s offset %06x%s, shade %d, blend %d/%d, "
-                               "use alpha %d, ignore texture alpha %d, format %d%s size %dx%d at %06x, texel (%d,%d) %08x -> pixel %08x\n",
+                               "use alpha %d, ignore texture alpha %d, format %d%s%s size %dx%d at %06x, texel (%d,%d) %08x -> pixel %08x\n",
                                x, y, p->tri ? "triangle" : "rectangle", p->translucent ? " translucent" : "", p->tex ? " textured" : "",
                                p->depth, p->zmode, p->nozw ? " no write" : "", p->flat, p->grad ? " (gradient)" : "", p->ofsrgb,
                                p->ofs ? " (used)" : "", p->shade, p->src, p->dst, p->usea, p->igna, p->fmt, p->vq ? " vq" : "",
+                               p->twid ? " twiddled" : !p->vq && ((p->palsel >> 4) & 1) ? " stride" : " scan order",
                                8 << p->su, 8 << p->sv, p->texaddr * 8, u >> 16, v >> 16,
                                p->tex ? texel(*p, u >> 16, v >> 16) : 0, q.valid ? q.argb : 0);
                     }
@@ -496,10 +522,13 @@ static void addPrim(const DStrip& s, const DVert *v, bool rect, int list)
     p.bilv = p.bil;
     p.vqmip = mip && p.vq;
     if (mip) p.sv = p.su;                           // mipmapped textures are square
-    if (p.tex && (p.fmt == 3 || p.fmt == 4 || p.fmt == 7 || (mip && !p.vq && p.fmt == 5) || (!p.twid && p.vq && ((tcw >> 25) & 1)))) nUnsupTex++;
-    if (p.tex && mip && !p.vq && p.fmt != 5) {      // the largest level follows the smaller ones
+    if (p.tex && ((p.fmt == 3 && p.vq) || p.fmt == 4 || p.fmt == 7 || (!p.twid && p.vq && ((tcw >> 25) & 1)))) nUnsupTex++;
+    if (p.tex && mip && !p.vq) {                    // the largest level follows the smaller ones
         static const uint32_t mipPoint[11] = { 3, 4, 8, 0x18, 0x58, 0x158, 0x558, 0x1558, 0x5558, 0x15558, 0x55558 };
-        p.texaddr += mipPoint[p.su + 3] * (pal ? 1 : 2) / 8;
+        if (p.fmt == 5) {                           // 4-bit palette: half the 8-bit offset (4 bytes past a whole word)
+            const uint32_t bytes = mipPoint[p.su + 3] / 2;
+            p.texaddr += bytes / 8; p.half = (bytes >> 2) & 1;
+        } else p.texaddr += mipPoint[p.su + 3] * (p.fmt == 6 ? 1 : 2) / 8;
     }
     memcpy(&p.depth, &v[0].z, 4);
     if (!(v[0].z > 0)) p.depth = 0;
@@ -636,6 +665,7 @@ static bool loadDump(const char *path)
     if (head[0] == 0x32445741 && fread(&n, 4, 1, f) == 1 && (regs.resize(n), fread(regs.data(), 1, n, f) == n) &&
         fread(&n, 4, 1, f) == 1) {
         if (regs.size() >= 0x7c) memcpy(&cullVal, &regs[0x78], 4);      // FPU_CULL_VAL
+        if (regs.size() >= 0x120) ptRef = regs[0x11c];                   // PT_ALPHA_REF
         taStream.resize(n / 4);
         if (fread(taStream.data(), 4, taStream.size(), f) != taStream.size()) return false;
     }
@@ -697,7 +727,7 @@ static bool buildFromStream()
            "no room for their records%s\n",
            lbm.nParams, lbm.nVerts, lbm.nDegenerate, lbm.nEmpty, lbm.nSubpix, lbm.nBad, lbm.nBig, lbm.nUnsup, lbm.nRecFull,
            bgPlaneOdd ? "; the background plane is not one colour" : "");
-    printf("textures the core lacks: YUV %d, bump %d, format 7 %d, mipmapped VQ %d, mipmapped 4-bit palette %d, VQ with stride %d; "
+    printf("textures the core lacks: VQ YUV %d, bump %d, format 7 %d, mipmapped VQ %d, mipmapped 4-bit palette %d, VQ with stride %d; "
            "polygons not read: two volumes %d; vertices with float colours (read) %d\n", lbm.nTexWhy[0], lbm.nTexWhy[1],
            lbm.nTexWhy[2], lbm.nTexWhy[3], lbm.nTexWhy[4], lbm.nTexWhy[5], lbm.nPolyWhy[1], lbm.cFloat);
     printf("vertices out of range, by distance (pixels, up to 2^k):"); for (int k = 12; k < 32; k++) if (lbm.farHist[k]) printf(" 2^%d %d", k, lbm.farHist[k]); printf("\n");
@@ -811,6 +841,7 @@ static void runScene(int s, const char *ppm)
     std::vector<uint32_t> frame(W * H);
     if (!listsReady) buildLists();
     top->pal_ctrl = palCtrl;
+    top->pt_ref = ptRef;
     top->text_stride = textStride;
     for (int i = 0; i < 1024; i++) { top->pal_we = 1; top->pal_waddr = i; top->pal_wdata = pal[i]; tick(); }
     top->pal_we = 0;
@@ -872,6 +903,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-txlat")) txLat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-alias")) aliasTex = true;
         else if (!strcmp(argv[i], "-books")) manyBooks = true;
+        else if (!strcmp(argv[i], "-yuv")) yuvOnly = true;
         else if (!strcmp(argv[i], "-quiet")) quiet = true;
         else if (!strcmp(argv[i], "-ta")) useTa = true;
         else if (!strcmp(argv[i], "-smallcull")) smallCull = true;
@@ -922,6 +954,7 @@ int main(int argc, char **argv)
     for (int s = 0; s < scenes; s++) {
         makeTextures();
         palCtrl = rndi(0, 3);
+        ptRef = rndi(0, 255);
         textStride = rndi(0, 31);
         bgArgb = rnd(); float bz = 0.0005f; memcpy(&bgDepth, &bz, 4);
         prims.clear();

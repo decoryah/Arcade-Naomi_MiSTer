@@ -1,17 +1,17 @@
-Fitter Status : Successful - Mon Dec 14 16:15:23 2026
+Fitter Status : Successful - Wed Dec 23 16:21:14 2026
 Quartus Prime Version : 17.0.2 Build 602 07/19/2017 SJ Lite Edition
 Revision Name : Naomi
 Top-level Entity Name : sys_top
 Family : Cyclone V
 Device : 5CSEBA6U23I7
 Timing Models : Final
-Logic utilization (in ALMs) : 40,538 / 41,910 ( 97 % )
-Total registers : 38849
+Logic utilization (in ALMs) : 38,140 / 41,910 ( 91 % )
+Total registers : 38168
 Total pins : 145 / 314 ( 46 % )
 Total virtual pins : 0
-Total block memory bits : 3,615,783 / 5,662,720 ( 64 % )
-Total RAM Blocks : 541 / 553 ( 98 % )
-Total DSP Blocks : 87 / 112 ( 78 % )
+Total block memory bits : 3,621,467 / 5,662,720 ( 64 % )
+Total RAM Blocks : 547 / 553 ( 99 % )
+Total DSP Blocks : 101 / 112 ( 90 % )
 Total HSSI RX PCSs : 0
 Total HSSI PMA RX Deserializers : 0
 Total HSSI TX PCSs : 0

@@ -37,7 +37,7 @@ machine is checked against MAME 0.289 and Flycast. No ROMs are in this repositor
 ## Games
 
 > [!IMPORTANT]
-> **The core runs many more games than the 24 cartridges that load straight from MAME's romsets: 62 more run as
+> **The core runs many more games than the 24 cartridges that load straight from MAME's romsets: 72 more run as
 > netboot images** (optional), the GD-ROM games and the M1 and M4 boards' cartridges among them. They are the table's
 > last two rows; [Netboot images](#netboot-images-optional) says how to make them into games for the core.
 
@@ -48,7 +48,7 @@ machine is checked against MAME 0.289 and Flycast. No ROMs are in this repositor
 | Cosmic Smash (Rev A) | `csmash` | Works |
 | Dead or Alive 2 Millennium | `doa2m` | Works |
 | Giant Gram: All Japan Pro Wrestling 2 (Japan) | `ggram2` | Works |
-| Giga Wing 2 | `gwing2` | Works, graphical glitches, audio issues |
+| Giga Wing 2 | `gwing2` | Works |
 | Guilty Gear X | `ggx` | Works |
 | Heavy Metal: Geomatrix (Rev B) | `hmgeo` | Works |
 | Kasei Channel Mars TV (Japan) | `marstv` | Works |
@@ -58,16 +58,16 @@ machine is checked against MAME 0.289 and Flycast. No ROMs are in this repositor
 | Power Stone 2 | `pstone2` | Works |
 | Project Justice (Rev B) | `pjustic` | Works |
 | Puyo Puyo Da! (Japan) | `puyoda` | Works |
-| Shin Nihon Pro Wrestling Toukon Retsuden 4 Arcade Edition (Japan) | `toukon4` | Works, MPEG movies garbled |
+| Shin Nihon Pro Wrestling Toukon Retsuden 4 Arcade Edition (Japan) | `toukon4` | Works, MPEG movies choppy |
 | Slashout | `slasho` | Works |
 | Spawn: In the Demon's Hand (Rev B) | `spawn` | Works |
 | Toy Fighter | `toyfight` | Works |
 | Virtua NBA (USA) | `virnba` | Works |
 | Virtua Striker 2 Ver. 2000 (Rev C) | `vs2_2k` | Works |
 | Virtua Tennis / Power Smash | `vtennis` | Works, graphical glitches |
-| WWF Royal Rumble | `wwfroyal` | Works, MPEG movies garbled |
+| WWF Royal Rumble | `wwfroyal` | Works, MPEG movies choppy |
 | Zero Gunner 2 | `zerogu2` | Works |
-| **+ 42 more NAOMI games as netboot images (optional)**: Akatsuki Blitzkampf Ausf. Achse, Alien Front, Asian Dynamite, Azumanga Daioh Puzzle Bobble, Border Down, Capcom vs. SNK Pro, Capcom vs. SNK 2, Cleopatra Fortune Plus, Cyber Troopers Virtual-On Oratorio Tangram, Dead or Alive 2, Doki Doki Idol Star Seeker, Giant Gram 2000, Guilty Gear XX, Guilty Gear XX #Reload, Guilty Gear XX Accent Core, Ikaruga, Illvelo, Jingi Storm, Karous, Kurukuru Chameleon, Mamoru-kun wa Norowarete Shimatta!, Melty Blood Act Cadenza (and Version B), Mobile Suit Gundam: Federation vs. Zeon DX, Moeru Casinyo, Musapey's Choco Marker, Noukone Puzzle Takoron, Puyo Pop Fever, Quiz Keitai Q mode, Radirgy, Radirgy Noa, Sega Tetris, Senko no Ronde (and Special), Shikigami no Shiro II, Shooting Love 2007, Spikers Battle, Street Fighter Zero 3 Upper, Super Shanghai 2005, Under Defeat, Usagi: Yamashiro Mahjong Hen, Virtua Tennis 2, World Series Baseball: Super Major League, Zombie Revenge; and the netboot versions of the games above | [netboot](#netboot-images-optional) | Work, some with faults |
+| **+ 52 more NAOMI games as netboot images (optional)**: Akatsuki Blitzkampf Ausf. Achse, Alien Front, Asian Dynamite, Azumanga Daioh Puzzle Bobble, Border Down, Capcom vs. SNK Pro, Capcom vs. SNK 2, Chaos Field, Cleopatra Fortune Plus, Cyber Troopers Virtual-On Oratorio Tangram, Dead or Alive 2, Doki Doki Idol Star Seeker, Giant Gram 2000, Guilty Gear XX, Guilty Gear XX #Reload, Guilty Gear XX Accent Core, Guilty Gear XX Slash, Ikaruga, Illvelo, Jingi Storm, Karous, Kurukuru Chameleon, Mamoru-kun wa Norowarete Shimatta!, Melty Blood Act Cadenza (and Version B), Mobile Suit Gundam: Federation vs. Zeon DX, Moeru Casinyo, Musapey's Choco Marker, Noukone Puzzle Takoron, Psyvariar 2, Puyo Pop Fever, Quiz Keitai Q mode, Radirgy, Radirgy Noa, Rhythm Tengoku, Sega Strike Fighter, Sega Tetris, Senko no Ronde (and Special), Shikigami no Shiro II, Shooting Love 2007, Spikers Battle, Sports Jam, Street Fighter Zero 3 Upper, Super Shanghai 2005, Tetris Kiwamemichi, Trigger Heart Exelica, Trizeal, Under Defeat, Usagi: Yamashiro Mahjong Hen, Virtua Athletics, Virtua Tennis 2, World Series Baseball: Super Major League, Zombie Revenge; and the netboot versions of the games above | [netboot](#netboot-images-optional) | Work, some with faults |
 | **+ 20 Atomiswave games converted to the NAOMI, as netboot images (optional)**: Animal Basket, Demolish Fist, Dirty Pigskin Football, Dolphin Blue, Fist of the North Star, Force Five, Guilty Gear Isuka, Guilty Gear X ver. 1.5, Kenju, Knights of Valour: The Seven Spirits, Metal Slug 6, NeoGeo Battle Coliseum, Salaryman Kintaro, Samurai Shodown VI, Sega Bass Fishing Challenge, Sushi Bar, The King of Fighters NeoWave, The King of Fighters XI, The Rumble Fish, The Rumble Fish 2 | [netboot](#netboot-images-optional) | Work, some with faults |
 
 **Preliminary** (in `_preliminary/`): Nittere Shiki! Mirai Yosou Studio (`ntvmys`). It boots, but stops at its
@@ -75,14 +75,8 @@ call-the-staff page (it expects a touch screen and printer the core lacks).
 
 **Known limits** for all games: the PowerVR2's modifier volumes (shadows) and mip levels are not drawn; translucent
 polygons are sorted per tile, each by one depth (the chip sorts them per pixel); heavy 3D scenes take longer than a field,
-so those games slow down (a raised CPU clock helps).
-
-**Sofdec MPEG movies come out garbled**: the games decode them on the CPU and draw the frames as YUV textures, which the
-renderer does not have yet. Toukon Retsuden 4's and WWF Royal Rumble's intros and attracts show it, and several netboot
-games.
-
-**Giga Wing 2**: its loudest sound effects distort at the OSD's Audio level 0 dB (-6 dB helps), and its shots show
-graphical glitches.
+so those games slow down (a raised CPU clock helps). MPEG (Sofdec) movies play, but their picture and above all their
+sound are choppy (WWF Royal Rumble's and Toukon Retsuden 4's intros, Melty Blood).
 
 The pictures show only the games above, the cartridges of one type (the M2 ROM board) that load from MAME's sets: not
 all the games the core runs. Many more run as netboot images (below), and those are not pictured here. They are the
@@ -117,9 +111,10 @@ core's own frame buffer on a MiSTer (480i): each game's title and a moment of it
 
 ## Status
 
-The release build ran the table's cartridge games, the preliminary one and a set of netboot games (33 in all) at
-115.7 MHz on a MiSTer without a freeze, and the owner played them on a MiSTercade v1: the states above. The netboot
-games of the table's last two rows were tested on a MiSTer with the converter's earlier builds of the core.
+The release build ran the table's cartridge games, the preliminary one and a set of netboot games (34 in all) at
+115.7 MHz on a MiSTer without a freeze, and the owner played them on a MiSTercade v1 with the builds before it: the
+states above. The netboot games of the table's last two rows were tested on a MiSTer with the converter's earlier builds
+of the core, the ten new ones (Chaos Field to Virtua Athletics) with this release's.
 
 * The whole board is in the FPGA: the SH-4 with its caches, FPU and peripherals; Holly's system block and DMA engines; the
   M2 ROM board with the 315-5881; the MIE (its Maple bus and the Z80 program the BIOS and some games upload) and a JVS I/O
@@ -174,6 +169,9 @@ next to the core's MRAs. The original image is deleted once its zip is written a
 Some Atomiswave conversions (the "AWNAOMI" ones, game ID `ABC0`) look for their cartridge bank where this BIOS doesn't
 keep it, and stop on a black screen after the NAOMI logo; the script patches those 4 bytes so they start. Zips it made
 before get patched (and renamed for their new CRC) the next time it runs.
+**After updating the core, run the converter of the same release once**, even with nothing new to convert: it makes the
+MRAs of the games converted before again, with the release's per-game settings (Elastic vblank, Audio level) and button
+names.
 Settings (folders, archive passwords) go in `naomi_netboot_converter.ini` next to the script: see the script's header.
 
 ## Controls
@@ -194,15 +192,23 @@ with Test, so map both in the OSD's input mapping to use it.
 
 * **Video**: 480i (the default) or 240p; **480i fields** (normal or swapped) and **480i flicker filter** (the games' own
   vertical filter), greyed out in 240p; **Flip screen**: the picture turned 180 degrees, for cabinets with the monitor
-  mounted the other way.
+  mounted the other way; **Elastic vblank**: Auto (the default) holds the vblank interrupt while a picture is still
+  being sent, so a scene a little too slow costs a little time instead of a whole frame, except in the games it slows or
+  makes stutter (Gun Survivor 2, Alien Front, Cleopatra Fortune Plus, Death Crimson OX, Kurukuru Chameleon, Radirgy Noa,
+  Super Shanghai 2005, Psyvariar 2, and the Atomiswave conversions Metal Slug 6, Dirty Pigskin Football, NeoGeo Battle Coliseum and
+  Sega Bass Fishing Challenge); On and Off force it, to try a game the other way.
 * **CPU clock (overclock)**, a page of its own: **Clock** 73.6 MHz (No OC, safe: the default), 90 MHz (Min OC), 101 MHz
   (Avg OC) or 115.7 MHz (Max OC), kept per game; **Reset to apply**. Above 73.6 MHz the CPU runs faster than the FPGA
-  design is verified for: games may hang, restart or show glitches, and then the clock is lowered for that game.
-  Overclocking only raises the clock (no voltage) and should not harm the MiSTer, but it is at your own risk. **If a game
-  hangs or restarts at a raised clock, switch the MiSTer off and on** before playing on: a failure at 115.7 MHz can leave
-  the FPGA's way into memory stuck, and every core then stops at the BIOS's "MAIN MEMORY ERROR" until a power cycle.
-* **Audio level**: 0 dB (the default, the level of the Flycast emulator), -6, -12 or -18 dB, applied before the output's
-  limit: if a game's loudest sounds distort (Giga Wing 2), lower it.
+  design is verified for: games may hang, restart or show glitches, and then
+  the clock is lowered for that game. Overclocking only raises the clock (no voltage) and should not harm the MiSTer,
+  but it is at your own risk. **If a game hangs or restarts at a raised clock, switch the MiSTer off and on** before
+  playing on: a failure at 115.7 MHz can leave the FPGA's way into memory stuck, and every core then stops at the BIOS's
+  "MAIN MEMORY ERROR" until a power cycle.
+* **Audio level**: Auto (the default), 0, -6, -12, -18, +6 or +12 dB, kept per game. Auto is -6 dB in the NAOMI games
+  and -18 dB in the Atomiswave conversions, the Atomiswave core's own level (their .mra files say so). 0 dB is the
+  level of the Flycast emulator, where some games' loudest sounds distort (Giga Wing 2, Heavy Metal: Geomatrix's
+  announcer): the level is applied before the output's limit, so if a game still distorts, lower it. +6 and +12 dB
+  are for quiet games; their loudest sounds may reach the limit.
 * **Autosave NVRAM**, **Save NVRAM**: the backup memory and EEPROMs (settings, high scores, bookkeeping) to the SD card, as
   `config/nvram/<game>.nvm`; with Autosave on it is saved when the OSD is opened.
 * **Service menu**, **Reset**.
@@ -210,17 +216,18 @@ with Test, so map both in the OSD's input mapping to use it.
 ## Timing
 
 The SH-4 on a clock of its own: 73.6 MHz (810 MHz / 11; what timing analysis signs off), 90, 101.25 or 115.7 MHz (810 MHz /
-9, 8 or 7), set while the machine is held in reset. The rest of the machine at 81 MHz. The video: 640 pixels a line at 13.5
-MHz, NTSC line timing (858 samples, 15.73 kHz): 480i at 59.94 fields a second, or 240p at 60.05 Hz (each line the average of
-the game's two).
+9, 8 or 7), set while the machine is held in reset. The rest of the machine
+at 81 MHz. The video: 640 pixels a line at 13.5 MHz, NTSC line timing (858 samples, 15.73 kHz): 480i at 59.94 fields a
+second, or 240p at 60.05 Hz (each line the average of the game's two).
 
 ## Build
 
 Quartus Prime Lite 17.0.2 (MiSTer's toolchain): open `Naomi.qpf` or `quartus_sh --flow compile Naomi`. The release is the
 DV1 build (`MISTER_DEBUG_NOHDMI`, set in `Naomi.qsf`), `NaomiDV1`, with the sound RAM in the SDRAM module (`AW_SND_SDRAM`,
-set there too). The core fills 97% of the FPGA's logic, so the fitter's seed matters: the release was placed with seed 5,
-the fitter told the clocks are a little tighter than they are (the CPU clock by 0.7 ns, the system clock by 0.3 ns; the
-timing analysis then signs off against the real clocks), and every new placement is first tried on all games at 115.7 MHz
+set there too). The core fills 91% of the FPGA's logic and 99% of its RAM blocks, so the fitter's seed matters: the
+release was placed with seed 7, the fitter told the clocks are tighter than they are (setup uncertainties it alone adds:
+0.7 and 1.2 ns on the CPU clock, 0.3 and 0.5 ns on the system clock; the timing analysis then signs off against the real
+clocks), and every new placement is first tried on all games at 115.7 MHz
 on a MiSTer (`tools/board/`) before it is released. Naomi.qsf and Naomi.sdc carry these settings. The cartridge MRAs (`mra/_DV1/`) are written by
 `python tools/naomi_rom/mknaomi.py mra mra/_DV1` from MAME 0.289's `naomi.cpp` sets and Flycast's keys and layouts.
 

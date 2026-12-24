@@ -68,8 +68,13 @@ static u32 addressed, unaddr_pend;
  * stores a request), a collected answer without its node (status 00, the length, the answer), the sense 8E in its
  * receive and send answers. Recognised here by the sum of every upload frame's 28 bytes (as answered, din[0..27], in
  * 32 bits) at the upload's end frame: Power Stone's (epr-21597, 0C169160-0C16A14F to Z80 8010, 170 frames of 24)
- * sums to 06F641; any other upload (the BIOS's) puts the model back. work/pstone1/fwhash.py computes both. */
-#define FW_CRAZY_SUM 0x06F641u          /* (24 bits, as naomi_mie.sv keeps it) */
+ * sums to 06F641; any other upload (the BIOS's) puts the model back. work/pstone1/fwhash.py computes both.
+ * House of the Dead 2's program is one more of that kind (2026-12-22: Flycast's XXH32 ae841e36, "HOTD2" in its list;
+ * the netboot image's 0C144898-0C145887, 170 frames, sums to 06F5BB): with the BIOS's model the game never got the
+ * JVS answers it parses, reset the bus again and again and restarted. Sega Strike Fighter's upload (0AA7C3, Flycast's
+ * 96a9b83b) is not one: Flycast runs it in its normal mode. */
+#define FW_CRAZY_SUM  0x06F641u         /* (24 bits, as naomi_mie.sv keeps it) */
+#define FW_CRAZY_SUM2 0x06F5BBu         /* House of the Dead 2's */
 static u32 fw_sum, crazy;
 
 /* answers a JVS packet's commands (data[0..len)) into o; returns its bytes (0: none) */
@@ -271,11 +276,14 @@ static void send_msgs(u32 node, u32 ch, int use_repeat, u32 len, const u8 *data,
 
 /* the receive answer as the real MIE gives it: 16 (or 32: nothing), FF FF FF, 00 FF in(5) FF, eight 00, then 00, the
  * channel, the sense and the collected answers; (19 + bytes) / 4 + 1 words, the rest zero */
+/* the receive's second word 00 FF FF FF, as Flycast's (MAME's MIE has the DIP byte there, F9): Sega Strike Fighter
+ * reads its cabinet number from that byte (0C0D14DE, 0C0D33BA: (~b & 15) >> 1), F9 made it 3 and the game never
+ * drew its attract (2026-12-22); FF is 0, as in Flycast, where it runs. 86 31's answer keeps F9 (Flycast's too). */
 static void recv_head(u32 code, u32 words)
 {
 	reply(0x87, words);
 	w8(code); w8(0xff); w8(0xff); w8(0xff);
-	w8(0x00); w8(0xff); w8(MIE_DIP5); w8(0xff);
+	w8(0x00); w8(0xff); w8(0xff); w8(0xff);
 	w32(0); w32(0);
 }
 
@@ -496,7 +504,7 @@ static void frame(u32 words)
 		if (din[1] == 0xff)
 		{
 			/* the upload's end: which program it was (above); the stored requests forgotten, as Flycast does */
-			crazy = (fw_sum & 0xFFFFFFu) == FW_CRAZY_SUM;
+			crazy = (fw_sum & 0xFFFFFFu) == FW_CRAZY_SUM || (fw_sum & 0xFFFFFFu) == FW_CRAZY_SUM2;
 			fw_sum = 0;
 			rep[0][0] = rep[1][0] = 0;
 			rep_node[0] = rep_node[1] = rep_node[2] = rep_node[3] = 0;

@@ -167,7 +167,10 @@ int main(int argc, char **argv)
                     want = B;                       // a finite product, however large, plus an infinity
                 else if (std::isnan(xa) || std::isnan(xb) || std::isnan(xc) || std::isinf(xa) || std::isinf(xb) || std::isinf(xc))
                     want = fb(xc * xa + xb);        // the special cases: no rounding involved
-                else if ((__float128)xc * xa + xb == 0) want = (xc * xa == 0 && xb == 0) ? fb(xc * xa + xb) : 0;
+                else if ((__float128)xc * xa + xb == 0)  // a zero product and a zero FRn: the sum of zeros, but FRn a
+                    // denormal keeps its sign (sh4_fpu.sv, 2026-12-15: as Flycast gives it)
+                    want = (xc * xa == 0 && xb == 0) ? (((b & 0x7f800000) == 0 && (b & 0x7fffff)) ? (b & 0x80000000)
+                                                                                           : fb(xc * xa + xb)) : 0;
                 else want = round128((__float128)xc * (__float128)xa + (__float128)xb);
                 break;
             }

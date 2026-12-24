@@ -23,6 +23,14 @@ without anyone at the board. Screenshots need the build with the HDMI scaler; th
   The NAOMI core has no room for that one's counters: `NAOMI_DBG=1` builds the same ring (same place, `awlog.py`)
   with only the register accesses, the PC samples (FFFF20), each G1 DMA's end (FFFF30, its SB_GDSTAR) and Holly's
   interrupt level when it changes (FFFF31).
+- `awpic.py [-raw] [-from s] [-to s] [-f file]` (on the board, python3): the picture timing build's log
+  (`NAOMI_DBGPIC=1`, `rtl/pic_log.sv`, the same ring without the register accesses): STARTRENDER, TA_LIST_INIT, the
+  ends of list at the input and in the list builder, the lists built, each field's drawing start and done, the
+  vblank-in line and vblank-in raised (the elastic wait between), render done, the swap, each with the system clock's
+  count; after each STARTRENDER the CPU's clocks, instructions and bus waits (main RAM, the TA, the rest) and the
+  system side's waits (a full TA FIFO, a hand-off, the list builder's input, the CPU's DDR3 reads); from build `jr14`
+  on also the main RAM wait on writes, the wait while a miss's lines read ahead arrive, the second-level misses. A line a picture:
+  where its time went (the columns in the script's head).
 - The debug build also logs, at each vertical blank, the CPU's exceptions (FFFF0A: count, FFFF0B: the last one's PC,
   FFFF0C: EXPEVT, FFFF0D: its access address), the caches' fills and write-backs (FFFF0E, FFFF0F, FFFF10) and, 32 times a field, the last retired PC (FFFF20). `awdump.py <address>
   <bytes>` prints main RAM as 16-bit words and `shdis.py -` disassembles that.

@@ -8,6 +8,9 @@
 // NAOMI only: -g1log prints every G1 (cartridge) DMA's start (its registers and the ROM board's DMA offset) and end;
 // -ring n keeps the last n register accesses (each with its answer), G1 DMA starts and ends and changes of Holly's
 // interrupt level, and prints them when the run ends (what the CPU waits on in a hang).
+// -portlate n: the DDR3 port takes the commands of the first n system clocks and loses them (the MiSTer's, until
+// Main_MiSTer opens it after the FPGA's configuration); -memhold n: rst_mem is held for n (Naomi.sv holds it past that);
+// -nomemrst: rst_mem is never up (the PLL locked before the FPGA's registers started: from ~locked alone, no reset).
 #include "Vtb_aw_top.h"
 #include "verilated.h"
 #include "ddr3port.h"
@@ -31,6 +34,7 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 static Vtb_aw_top *t;
 static Ddr3Port ddr;
 static u64 sysClocks, nextCpu, nextSys, pCpu = 13889, pSys = 12346;
+static u64 portLate;
 static int audioPeak;                  // the largest |sample| since the last -pcs report
 static const u64 IMG = 0x24000000, FB = 0x3A000000;
 #ifdef NAOMI
@@ -49,7 +53,7 @@ static void sysEdge()
 	ddr.before();
 	t->ddr_busy = ddr.busy; t->ddr_dout_ready = ddr.doutReady; t->ddr_dout = ddr.dout;
 	t->clk = 0; t->eval();
-	ddr.after(t->ddr_rd, t->ddr_we, t->ddr_addr, t->ddr_burst, t->ddr_din, t->ddr_be);
+	if (sysClocks >= portLate || ddr.busy) ddr.after(t->ddr_rd, t->ddr_we, t->ddr_addr, t->ddr_burst, t->ddr_din, t->ddr_be);
 	t->clk = 1; t->eval();
 #ifdef AW_SDRAM_PINS
 	t->sd_dq_i = sdm.edge(t->sd_cmd, t->sd_ba, t->sd_a, t->sd_dq_o, t->sd_dq_oe);
@@ -101,6 +105,8 @@ int main(int argc, char **argv)
 	std::string dumpFile, vdumpFile;
 	std::string prefix = "frame";
 	bool g1log = false;
+	u64 memHold = 0;
+	bool noMemRst = false;
 	int ringN = 0;
 	std::vector<std::string> evr;          // -ring: the last events (evp: the oldest once full)
 	size_t evp = 0;
@@ -127,6 +133,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-resetat")) resetAt = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-trail")) trail = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-g1log")) g1log = true;
+		else if (!strcmp(argv[i], "-portlate")) portLate = strtoull(argv[++i], nullptr, 0);
+		else if (!strcmp(argv[i], "-nomemrst")) noMemRst = true;
+		else if (!strcmp(argv[i], "-memhold")) memHold = strtoull(argv[++i], nullptr, 0);
 		else if (!strcmp(argv[i], "-ring")) ringN = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-stall")) { stallN = atoi(argv[++i]); stallMin = atoi(argv[++i]); }
 		else if (!strcmp(argv[i], "-stalllen")) stallLen = atoi(argv[++i]);
@@ -144,11 +153,12 @@ int main(int argc, char **argv)
 	t = new Vtb_aw_top;
 	t->spg_fast = fastboot;   // until the renderer first draws a field: the BIOS's waits on the sync generator pass
 	nextCpu = pCpu; nextSys = pSys;
-	t->rst_mem = 1; t->rst = 1;
-	for (int i = 0; i < 40; i++) step();
+	t->rst_mem = !noMemRst; t->rst = 1;
+	for (int i = 0; i < 40 || sysClocks < memHold; i++) step();
 	t->rst_mem = 0;
-	for (int i = 0; i < 40; i++) step();
+	for (int i = 0; i < 40 || sysClocks < portLate + 4096; i++) step();
 	t->rst = 0;
+	bool hdrSeen = false;
 	int field = 0;
 	std::map<u32, u32> hist;               // PCs sampled every 997 system clocks
 	struct RegUse { u32 rd = 0, wr = 0, last = 0; };
@@ -168,6 +178,7 @@ int main(int argc, char **argv)
 			printf("field %d, clock %llu: reset, PC %08X\n", field, (unsigned long long)sysClocks, t->dbg[7]);
 		}
 		if (resetEnd && t->rst && sysClocks >= resetEnd) { t->rst = 0; resetAt = -1; printf("clock %llu: reset released\n", (unsigned long long)sysClocks); }
+		if (t->hdr_ok && !hdrSeen) { hdrSeen = true; printf("clock %llu: the header is read\n", (unsigned long long)sysClocks); }
 		if (sysClocks != sc && sysClocks % 997 == 0) hist[t->dbg[7] & ~0xFu]++;
 #ifdef NAOMI
 		if (sysClocks != sc && t->mie_ch_v)
@@ -346,6 +357,16 @@ int main(int argc, char **argv)
 		printf("register log: count %08X %08X;", ddr.rd32(LB), ddr.rd32(LB + 4));
 		for (int i = 1; i <= 6; i++) printf(" %08X%08X", ddr.rd32(LB + 8 * i + 4), ddr.rd32(LB + 8 * i));
 		printf("\n");
+	}
+	if (const char *rf = getenv("AW_DBGRING"))      // the log's ring to that file, as the board's /dev/mem holds it
+	{                                               // (tools/board/awpic.py -f file reads it)
+		FILE *f = fopen(rf, "wb");
+		if (f)
+		{
+			for (u64 b = 0; b < 8 * ((1 << 17) + 1); b += 4) { const u32 w = ddr.rd32(0x39C00000 + b); fwrite(&w, 4, 1, f); }
+			fclose(f);
+			printf("log ring written to %s\n", rf);
+		}
 	}
 	printf("done: %d fields, %llu system clocks, DDR3 %llu beats read, %llu written\n", field,
 		(unsigned long long)sysClocks, (unsigned long long)ddr.rdBeats, (unsigned long long)ddr.wrBeats);

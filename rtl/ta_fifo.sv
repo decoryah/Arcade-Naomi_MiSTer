@@ -140,18 +140,25 @@ module ta_fifo #(
 	assign m_burst = 8'(1 << LB);
 	assign m_wdata = {fb, fa};
 	assign empty = fn == '0 && ring_mt && st == S_IDLE && !byp_v && bn == '0 && bres == '0 && !tf_mv && !tf_qv;
+	// the front's and the back's next counts, with and without the ring's beat taken: the take (the arbiter's busy,
+	// from every master's request) only chooses between them, not into the sums' carry chains (the back's was among
+	// the system clock's slowest paths in kz14: cart DMA's state -> bres, -0.194 ns)
+	wire  [FB:0]   fn_b = fn + (FB+1)'(w) - (FB+1)'(go_byp);
+	wire  [FB:0]   fn_t = fn_b - (FB+1)'(2);
+	wire  [BB:0]   bres_b = bres + (BB+1)'(go_byp) - (BB+1)'(b_w1) - (b_w2 ? (BB+1)'(2) : '0);
+	wire  [BB:0]   bres_t = bres_b + (BB+1)'(BW);
 
 	always_ff @(posedge clk)
 	begin
 		byp_v <= go_byp;
 		if (w) fwp <= fwp + 1'd1;
-		fn <= fn + (FB+1)'(w) - (FB+1)'(go_byp) - ((st == S_WH && !m_busy) ? (FB+1)'(2) : '0);
+		fn <= (st == S_WH && !m_busy) ? fn_t : fn_b;
 		if (go_byp) frp <= frp + 1'd1;
 		if (b_w1) bwp <= bwp + 1'd1;
 		if (b_w2) bwp <= bwp + BB'(2);
 		if (tf_rd) brp <= brp + 1'd1;
 		bn <= bn + (BB+1)'(b_w1) + (b_w2 ? (BB+1)'(2) : '0) - (BB+1)'(tf_rd);
-		bres <= bres + (BB+1)'(go_byp) - (BB+1)'(b_w1) + ((st == S_RQ && !m_busy) ? (BB+1)'(BW) : '0) - (b_w2 ? (BB+1)'(2) : '0);
+		bres <= (st == S_RQ && !m_busy) ? bres_t : bres_b;
 		case (st)
 			S_IDLE:
 				if (go_rd) st <= S_RQ;

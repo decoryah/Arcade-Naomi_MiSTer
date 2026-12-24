@@ -23,7 +23,7 @@ module aw2d_ooc (
         .start(i[0]), .field(i[1]), .hdr_base(i[25:2]), .bg_argb(i[57:26]), .bg_depth(i[89:58]),
         .lm_ack(i[90]), .lm_valid(i[91]), .lm_data(i[155:92]),
         .pal_ctrl(i[157:156]), .pal_we(i[158]), .pal_waddr(i[168:159]), .pal_wdata(i[200:169]),
-        .tx_ack(i[201]), .tx_valid(i[202]), .tx_data(i[266:203]), .fb_ready(i[267]), .text_stride(i[272:268]),
+        .tx_ack(i[201]), .tx_valid(i[202]), .tx_data(i[266:203]), .fb_ready(i[267]), .text_stride(i[272:268]), .pt_ref(i[176:169]),
         .busy(q[0]), .lm_req(q[1]), .lm_addr(q[25:2]), .lm_len(q[33:26]),
         .tx_req(q[34]), .tx_addr(q[54:35]), .tx_beats(q[63:55]),
         .fb_valid(q[64]), .fb_x(q[74:65]), .fb_y(q[83:75]), .fb_rgb(q[107:84])

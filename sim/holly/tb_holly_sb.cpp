@@ -1,7 +1,7 @@
 // tb_holly_sb.cpp: directed checks of Holly's system block (rtl/holly_sb.sv) against what Flycast's sb.cpp and
 // holly_intc.cpp do: masked register writes and their read-back, the fixed read-only values, the interrupt
 // controller (status set by sources, cleared by writing 1s, masked onto three levels, IRL 9 / 11 / 13 / 15, ISTNRM's
-// two summary bits), and the DMA starts and their done handshakes. Build and run: run_holly_sb.sh.
+// two summary bits), and the DMA starts and their done handshakes (CH2, G1, the PVR DMA). Build and run: run_holly_sb.sh.
 #include "Vholly_sb.h"
 #include "verilated.h"
 #include <cstdint>
@@ -15,7 +15,7 @@ static void tick()
 {
 	t->clk = 0; t->eval();
 	t->clk = 1; t->eval();
-	t->nrm_ev = 0; t->err_ev = 0; t->c2d_done = 0; t->md_done = 0; t->gd_done = 0; t->ad_done = 0;
+	t->nrm_ev = 0; t->err_ev = 0; t->c2d_done = 0; t->md_done = 0; t->gd_done = 0; t->ad_done = 0; t->pd_done = 0;
 }
 static void expect(bool ok, const char *what, u32 got, u32 want)
 {
@@ -109,6 +109,29 @@ int main(int argc, char **argv)
 	chk(0x005F7418, 1, "SB_GDST reads 1 while running");
 	t->gd_done = 1; tick();
 	chk(0x005F7418, 0, "SB_GDST 0 after done");
+	// the PVR DMA (Flycast do_pvr_dma): the registers out to the engine, started by SB_PDST without looking at SB_PDEN,
+	// done: SB_PDST 0 and ISTNRM bit 11 (Trigger Heart Exelica's values)
+	wr(0x005F6900, 0xFFFFFFFF);
+	wr(0x005F7C00, 0x0576A000); wr(0x005F7C04, 0x8DA6E060); wr(0x005F7C08, 0x00096000); wr(0x005F7C0C, 1);
+	wr(0x005F7C10, 0); wr(0x005F7C14, 0);
+	expect(t->pdstap == (0x0576A000u >> 5 & 0xFFFFF), "SB_PDSTAP out", t->pdstap, 0x0576A000u >> 5 & 0xFFFFF);
+	expect(t->pdstar == (0x0DA6E060u >> 5 & 0xFFFFF), "SB_PDSTAR out (its mask 1fffffe0)", t->pdstar, 0x0DA6E060u >> 5 & 0xFFFFF);
+	expect(t->pdlen == 0x96000u >> 5, "SB_PDLEN out", t->pdlen, 0x96000u >> 5);
+	expect(t->pddir == 1, "SB_PDDIR out", t->pddir, 1);
+	t->req = 1; t->we = 1; t->widx = idx(0x005F7C18); t->wdata = 1;
+	t->clk = 0; t->eval();
+	const bool ps = t->pd_start;
+	tick(); t->req = 0; t->we = 0;
+	expect(ps, "SB_PDST written 1 starts the PVR DMA (SB_PDEN 0)", ps, 1);
+	chk(0x005F7C18, 1, "SB_PDST reads 1 while running");
+	t->req = 1; t->we = 1; t->widx = idx(0x005F7C18); t->wdata = 1;
+	t->clk = 0; t->eval();
+	const bool ps2 = t->pd_start;
+	tick(); t->req = 0; t->we = 0;
+	expect(!ps2, "  written 1 again while running: no second start", ps2, 0);
+	t->pd_done = 1; tick();
+	chk(0x005F7C18, 0, "SB_PDST 0 after done");
+	chk(0x005F6900, 1 << 11, "ISTNRM bit 11 (PVR DMA end) raised by done");
 
 	printf("%s: %d of %d checks\n", fails ? "FAIL" : "PASS", checks - fails, checks);
 	delete t;

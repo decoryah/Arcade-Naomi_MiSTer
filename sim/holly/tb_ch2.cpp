@@ -2,7 +2,9 @@
 // tile accelerator's FIFO (every word checked in order against main RAM, the FIFO taking words at random), into video
 // memory over the 64-bit and the 32-bit texture paths (every byte of video memory checked against a model that writes
 // through pvr_map32), the YUV path (read and dropped), a source that wraps at the end of main RAM, a source outside area 3
-// and a DMAOR that forbids the transfer. Build and run: run_ch2.sh [transfers].
+// and a DMAOR that forbids the transfer; the PVR DMA (SB_PDST) both ways over both paths, against a model of Flycast's
+// do_pvr_dma (video memory and main RAM around it checked byte for byte), with a CH2 transfer started while it runs.
+// Build and run: run_ch2.sh [transfers].
 // NAOMI=1 (the NAOMI's 32 MB main RAM and its YUV converter): the YUV path against Flycast's YUV_data and
 // YUV_ConvertMacroBlock (pvr_mem.cpp) copied below: every byte of video memory, TA_YUV_TEX_CNT when the transfer is done
 // and the converter's ISTNRM bit 6 pulses; whole pictures in pieces that split macroblocks, a picture's data going on
@@ -39,6 +41,7 @@ static uint32_t rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; ret
 
 static int readyPct = 70;
 static std::vector<u32> taGot;
+static int pdDones;                                             // the PVR DMA's done pulses seen
 static int yuvDone;                                             // the converter's done pulses seen
 static int yuvTotal;                                            // macroblocks the model converted
 
@@ -113,7 +116,9 @@ static void tick()
 	if (t->yuv_done) yuvDone++;
 	t->yuv_init = 0;
 #endif
+	if (t->pd_done) pdDones++;
 	t->start = 0;
+	t->pd_start = 0;
 	clocks++;
 }
 
@@ -132,10 +137,12 @@ static void expect(bool ok, const char *what, u32 got, u32 want)
 	if (!ok) { fails++; printf("  FAIL %s: %08X (want %08X)\n", what, got, want); }
 }
 
+// a 32-bit path offset's place in video memory (Flycast pvr_map32, the bank bit 0x400000): on the NAOMI's 16 MB the
+// offset's bit 23 stays (the upper 8 MB)
 static u32 map32(u32 o)
 {
-	o &= 0x7fffff;
-	return (o & 3) | ((o & 0x3ffffc) << 1) | (((o >> 22) & 1) << 2);
+	o &= VSIZE - 1;
+	return (o & ((VSIZE - 1) & ~0x7fffffu)) | (o & 3) | ((o & 0x3ffffc) << 1) | (((o >> 22) & 1) << 2);
 }
 
 // one transfer; returns false if it never finished
@@ -214,7 +221,7 @@ static bool run(u32 sar2, u32 stat, u32 len, bool lm0, bool lm1, u32 dmaor, int 
 		{
 			const uint8_t v = ddr.rd8(MAIN + ((src + i) & MAINMASK));
 			const u32 o = (dst & 0xffffff) + i;
-			if (p64) vref[o & 0x7fffff] = v;
+			if (p64) vref[o & (VSIZE - 1)] = v;
 			else vref[map32(o)] = v;
 		}
 		int bad = 0;
@@ -235,15 +242,97 @@ static bool run(u32 sar2, u32 stat, u32 len, bool lm0, bool lm1, u32 dmaor, int 
 	return true;
 }
 
+// the PVR DMA (holly_sb's SB_PDST, Flycast's do_pvr_dma): SB_PDLEN bytes between main RAM at SB_PDSTAR and video memory
+// at SB_PDSTAP (0x04...: the 64-bit path, 0x05...: the 32-bit path), into video memory (dir 0) or back (dir 1). With
+// ch2len, a CH2 transfer into the FIFO is started three clocks after: it must wait for the PVR DMA and then run.
+static bool runpv(u32 stap, u32 star, u32 len, bool dir, u32 dmaor, bool quiet, u32 ch2sar = 0, u32 ch2len = 0)
+{
+	taGot.clear();
+	const u32 len_eff = len & 0x00ffffe0, v0 = stap & 0x00ffffe0, m0 = star & 0x01ffffe0 & MAINMASK;
+	const bool p32 = stap & 0x01000000;
+	// main RAM around the transfer's place there, as it should be after
+	const u32 w0 = (m0 - 256) & MAINMASK;
+	std::vector<uint8_t> mwant(len_eff + 512);
+	for (u32 i = 0; i < len_eff + 512; i++) mwant[i] = ddr.rd8(MAIN + ((w0 + i) & MAINMASK));
+	t->pdstap = (stap >> 5) & 0xFFFFF; t->pdstar = (star >> 5) & 0xFFFFF; t->pdlen = (len_eff >> 5) & 0x7FFFF;
+	t->pddir = dir; t->dmaor = dmaor;
+	const int d0 = pdDones;
+	t->pd_start = 1;
+	tick();
+	bool ch2done = false;
+	if (ch2len)
+	{
+		for (int i = 0; i < 3; i++) tick();
+		t->sar2 = ch2sar; t->c2dstat = 0x10000000; t->c2dlen = ch2len; t->start = 1;
+		tick();
+	}
+	const uint64_t lim = clocks + 200000 + 64ull * (len_eff + ch2len);
+	while (clocks < lim && (pdDones == d0 || (ch2len && !ch2done)))
+	{
+		tick();
+		if (t->done) ch2done = true;
+	}
+	for (int i = 0; i < 200; i++) tick();
+	if ((dmaor & 0xffff8201) != 0x8201)
+	{
+		expect(pdDones == d0, "a DMAOR that forbids the PVR DMA: no done", pdDones - d0, 0);
+		return true;
+	}
+	expect(pdDones - d0 == 1, "PVR DMA: one done", pdDones - d0, 1);
+	if (pdDones == d0) return false;
+	if (ch2len)
+	{
+		expect(ch2done, "a CH2 transfer started meanwhile: done", ch2done, 1);
+		expect(taGot.size() == ch2len / 4, "  its FIFO words", (u32)taGot.size(), ch2len / 4);
+		int bad = 0;
+		for (size_t i = 0; i < taGot.size() && i < ch2len / 4; i++)
+		{
+			const u32 want = ddr.rd32(MAIN + ((ch2sar + 4 * i) & MAINMASK));
+			if (taGot[i] != want && bad++ < 4) printf("  FAIL FIFO word %zu: %08X (want %08X)\n", i, taGot[i], want);
+		}
+		checks++; if (bad) fails++;
+	}
+	for (u32 i = 0; i < len_eff; i++)
+	{
+		const u32 o = v0 + i;
+		uint8_t &v = p32 ? vref[map32(o)] : vref[o & (VSIZE - 1)];
+		if (!dir) v = ddr.rd8(MAIN + ((m0 + i) & MAINMASK));
+		else mwant[256 + i] = v;
+	}
+	int bad = 0;
+	for (u32 a = 0; a < VSIZE; a += 8)
+	{
+		uint64_t w = ddr.word((u32)((VRAM + a) >> 3)), r;
+		memcpy(&r, &vref[a], 8);
+		if (w != r && bad++ < 4) printf("  FAIL video memory %06X: %016llX (want %016llX)\n", a,
+			(unsigned long long)w, (unsigned long long)r);
+	}
+	checks++; if (bad) fails++;
+	bad = 0;
+	for (u32 i = 0; i < len_eff + 512; i++)
+	{
+		const uint8_t g = ddr.rd8(MAIN + ((w0 + i) & MAINMASK));
+		if (g != mwant[i] && bad++ < 4) printf("  FAIL main RAM %07X: %02X (want %02X)\n", (w0 + i) & MAINMASK, g, mwant[i]);
+	}
+	checks++; if (bad) fails++;
+	if (!quiet) printf("  PVR DMA %08X %s %08X, %u bytes (%s path)%s: done at clock %llu\n", star, dir ? "<-" : "->",
+		stap, len_eff, p32 ? "32-bit" : "64-bit", ch2len ? ", a CH2 transfer started meanwhile" : "",
+		(unsigned long long)clocks);
+	return true;
+}
+
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
 	const int nrand = argc > 1 ? atoi(argv[1]) : 60;
+	const int vfrom = argc > 2 ? atoi(argv[2]) : 1 << 30;    // print the random transfers from this one on
 	t = new Vtb_ch2_top;
 	// main RAM with a pattern
 	for (u32 a = 0; a <= MAINMASK; a += 4) ddr.wr32(MAIN + a, a * 0x9E3779B1u ^ 0x5A5A0000u);
+	// video memory with a pattern too (the PVR DMA reads it back)
+	for (u32 a = 0; a < VSIZE; a += 4) { const u32 v = a * 0x85EBCA6Bu ^ 0x3C3C0000u; ddr.wr32(VRAM + a, v); memcpy(&vref[a], &v, 4); }
 	t->rst = 1; tick(); tick(); t->rst = 0; tick();
-	int n_ta = 0;
+	int n_ta = 0, npv = 0;
 
 	printf("directed\n");
 	run(0x0C001000, 0x10000000, 0x400, false, false, 0x8201, n_ta, false);
@@ -277,6 +366,25 @@ int main(int argc, char **argv)
 	// Demolish Fist's character select (2026-12-05): 512 KB in one transfer, its textures, high in video memory
 	run(0x8CACE4E0, 0x116DE020, 0x80000, false, false, 0x8201, n_ta, false);     //   64-bit path
 	run(0x8CACE4E0, 0x116DE020, 0x80000, true, false, 0x8201, n_ta, false);      //   32-bit path
+	printf("PVR DMA\n");
+	// Trigger Heart Exelica at the end of its demo (2026-12-22): its last picture back into main RAM over the 32-bit path
+	runpv(0x0576A000, 0x8DA6E060, 0x96000, true, 0x8201, false);
+	runpv(0x04100020, 0x0C010000, 0x1000, false, 0x8201, false);      // into video memory, 64-bit path
+	runpv(0x05100040, 0x0C011000, 0x1000, false, 0x8201, false);      //   32-bit path
+	runpv(0x053FFF80, 0x0C012020, 0x200, false, 0x8201, false);       //   32-bit path across the banks
+	runpv(0x053FFF80, 0x0C013020, 0x200, true, 0x8201, false);        // back into main RAM across the banks
+	runpv(0x04200000, 0x0C014000, 0x2000, true, 0x8201, false);       //   64-bit path
+	runpv(0x04200020, 0x0C0140E0, 0x1A0, true, 0x8201, false);        //   lines split at both ends
+	runpv(0x05200020, 0x0C0150E0, 0x1A0, true, 0x8201, false);        //   and on the 32-bit path
+	runpv(0x04200000, 0x0C014000, 0x40, true, 0x0001, false);         // DMAOR forbids
+	runpv(0x04200000, 0x0C016000, 0, true, 0x8201, false);            // nothing to move
+	runpv(0x05300000, 0x0C017000, 0x4000, true, 0x8201, false, 0x0C020000, 0x800);   // a CH2 transfer meanwhile
+	runpv(0x04300000, 0x0C01B000, 0x4000, false, 0x8201, false, 0x0C024000, 0x400);
+#ifdef NAOMI
+	runpv(0x05F00000, 0x0D000000, 0x2000, true, 0x8201, false);       // the upper 8 MB, 32-bit path
+	runpv(0x04F00000, 0x0D002000, 0x2000, false, 0x8201, false);      //   64-bit path
+	runpv(0x05FFFF00, 0x0DFFFF00, 0x200, true, 0x8201, false);        // both ends wrap
+#endif
 
 	printf("random (%d)\n", nrand);
 	for (int k = 0; k < nrand; k++)
@@ -284,6 +392,16 @@ int main(int argc, char **argv)
 		readyPct = 20 + rnd() % 81;
 		ddr.busyPct = rnd() % 40;
 		ddr.lat = 5 + rnd() % 40;
+		if (rnd() % 4 == 0)
+		{
+			// a PVR DMA: either way, either path, anywhere
+			const u32 plen = 32 * (1 + rnd() % 512);
+			const u32 stap = (rnd() & 1 ? 0x05000000 : 0x04000000) | (rnd() & (VSIZE - 1) & ~31u);
+			const u32 star = 0x0C000000 | (rnd() & MAINMASK & ~31u);
+			if (!runpv(stap, star, plen, rnd() & 1, 0x8201, k < vfrom)) break;
+			npv++;
+			continue;
+		}
 		const u32 sar2 = 0x0C000000 | ((rnd() & 0xffffe0) % 0x1000000);
 		const u32 len = 32 * (1 + rnd() % 256);
 		u32 stat;
@@ -300,10 +418,10 @@ int main(int argc, char **argv)
 			stat = (rnd() & 1 ? 0x12800000 : 0x10800000) | (rnd() & 0x7fffe0);
 		}
 		else stat = (rnd() & 1 ? 0x13000000 : 0x11000000) | (rnd() & 0x7fffe0);
-		if (!run(sar2, stat, len, rnd() & 1, rnd() & 1, 0x8201, n_ta, true)) break;
+		if (!run(sar2, stat, len, rnd() & 1, rnd() & 1, 0x8201, n_ta, k < vfrom)) break;
 	}
-	printf("%s: %d of %d checks; %d FIFO words, %d YUV macroblocks (%d pictures done), %llu clocks, DDR3 %llu beats read, %llu written\n",
-		fails ? "FAIL" : "PASS", checks - fails, checks, n_ta, yuvBlocks(), ym.irq, (unsigned long long)clocks,
+	printf("%s: %d of %d checks; %d FIFO words, %d random PVR DMAs, %d YUV macroblocks (%d pictures done), %llu clocks, DDR3 %llu beats read, %llu written\n",
+		fails ? "FAIL" : "PASS", checks - fails, checks, n_ta, npv, yuvBlocks(), ym.irq, (unsigned long long)clocks,
 		(unsigned long long)ddr.rdBeats, (unsigned long long)ddr.wrBeats);
 	delete t;
 	return fails ? 1 : 0;

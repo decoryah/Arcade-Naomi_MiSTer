@@ -4,7 +4,7 @@
 # With -ta the lists are built from the dump's raw polygon stream by the list builder's model.
 set -u
 OUT=$1; shift
-B=~/build_naomi/aw2d/Vaw2d_core
+B=${CORE:-~/build_naomi/aw2d/Vaw2d_core}
 mkdir -p "$OUT"
 for d in ${DUMPS:-~/awprof/dumps}/*.dump*.bin; do
 	n=$(basename "$d" .bin)

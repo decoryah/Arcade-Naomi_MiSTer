@@ -169,6 +169,7 @@ int main(int argc, char **argv)
 
 		unsigned words;
 		static std::vector<std::vector<unsigned char>> pre;   // PSTONE_FW=<epr>: Power Stone's program uploaded first
+		                                                      // (FW_OFF=<hex>, FW_LEN=<hex>: another program's place)
 		static bool pre_made;
 		if (!pre_made && getenv("PSTONE_FW"))
 		{
@@ -177,10 +178,12 @@ int main(int argc, char **argv)
 			FILE *fp = fopen(getenv("PSTONE_FW"), "rb");
 			if (fp) { fread(epr, 1, sizeof epr, fp); fclose(fp); }
 			unsigned a = 0x8010;
-			for (int k = 0; k < 0xFF0; k += 24, a += 24)
+			const unsigned off = getenv("FW_OFF") ? strtoul(getenv("FW_OFF"), 0, 16) : 0x149160;
+			const unsigned len = getenv("FW_LEN") ? strtoul(getenv("FW_LEN"), 0, 16) : 0xFF0;
+			for (unsigned k = 0; k < len; k += 24, a += 24)
 			{
 				std::vector<unsigned char> u = { 0x80, 0x20, 0x00, 0x07, 0x00, 0x00, (unsigned char)(a >> 8), (unsigned char)a };
-				for (int i = 0; i < 24; i++) u.push_back(epr[0x149160 + k + i]);
+				for (int i = 0; i < 24; i++) u.push_back(epr[off + k + i]);
 				pre.push_back(u);
 			}
 			pre.push_back({ 0x80, 0x20, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF });

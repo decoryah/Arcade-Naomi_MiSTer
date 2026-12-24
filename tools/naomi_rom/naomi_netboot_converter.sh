@@ -59,7 +59,7 @@ import zipfile
 import zlib
 from xml.sax.saxutils import escape, unescape
 
-VERSION = '2026-12-07'
+VERSION = '2026-12-23'
 MARK = 'naomi_netboot_converter'
 
 # ------------------------------------------------------------------------------------------------ the core's layout
@@ -110,7 +110,7 @@ KNOWN_ROWS = [
     ('ABC0/20000804', 'Capcom Vs. SNK - Millennium Fight 2000 (Rev C)', 'usa', 'nb', 'works', '', ''),
     ('BDQ0/20010502', 'Capcom Vs. SNK - Millennium Fight 2000 Pro (Japan) (GDL-0004)', 'japan', 'nb', 'works', '', ''),
     ('BDV0/20010705', 'Capcom Vs. SNK 2', 'usa', 'nb', 'works', 'some voices distorted', ''),
-    ('BJB /20040624', 'Chaos Field (Japan) (GDL-0025)', 'usa', 'nb', 'problem', 'hangs in its gameplay demo', ''),
+    ('BJB /20040624', 'Chaos Field (Japan) (GDL-0025)', 'usa', 'nb', 'works', '', ''),
     ('BES /20011022', 'Cleopatra Fortune Plus (GDL-0012)', 'usa', 'nb', 'works', '', ''),
     ('BCR0/20000630', 'Confidential Mission (GDS-0001)', 'usa', 'nb', 'works', '', ''),
     ('BCHB/20001228', 'Cosmic Smash (Rev A)', 'usa', 'nb', 'works', '', ''),
@@ -126,7 +126,7 @@ KNOWN_ROWS = [
     ('BGB0/20030101', 'Guilty Gear XX #Reload', 'japan', 'nb', 'works', '', ''),
     ('BER0/20020411', 'Guilty Gear XX (GDL-0011)', 'usa', 'nb', 'works', '', ''),
     ('BMX0/20061107', 'Guilty Gear XX Accent Core (Japan) (GDL-0041)', 'usa', 'nb', 'works', '', ''),
-    ('BKY0/20050825', 'Guilty Gear XX Slash (Japan, Rev A) (GDL-0033A)', 'usa', 'nb', 'problem', 'hangs in its intro', ''),
+    ('BKY0/20050825', 'Guilty Gear XX Slash (Japan, Rev A) (GDL-0033A)', 'usa', 'nb', 'works', '', ''),
     (0x431e0b09, 'Gun Survivor 2 Biohazard Code - Veronica (Japan, BHF1 Ver.E)', 'usa', 'nb', 'problem', 'black screen (the version without the comm patch)', ''),
     (0x7dbe83d3, 'Gun Survivor 2 Biohazard Code - Veronica (Japan, BHF1 Ver.E) [GunSurv2_nocomm]', 'usa', 'nb', 'works', '', ''),
     ('BCW0/20010606', 'Heavy Metal - Geomatrix (Rev B)', 'usa', 'nb', 'works', '', ''),
@@ -138,14 +138,14 @@ KNOWN_ROWS = [
     ('BMW /20061010', 'Karous (Japan) (GDL-0040)', 'usa', 'nb', 'works', '', ''),
     ('BLD0/20060220', 'Kurukuru Chameleon (Japan) (GDL-0034)', 'usa', 'nb', 'works', 'a garbled logo in its intro', ''),
     ('BEB0/20010919', 'La Keyboard (GDS-0017)', 'usa', 'nb', 'problem', 'stays on Now Loading (its keyboard is not in the core)', ''),
-    ('BEC0/20010901', 'Lupin The Third - The Shooting', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    ('BEN0/20020124', 'Lupin The Third - The Typing (Rev A) (GDS-0021A)', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    ('BQS0/20080531', 'Mamoru-kun wa Norowarete Shimatta! (Japan)', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
+    ('BEC0/20010901', 'Lupin The Third - The Shooting', 'usa', 'nb', 'works', 'intro movie (MPEG) a little choppy', ''),
+    ('BEN0/20020124', 'Lupin The Third - The Typing (Rev A) (GDS-0021A)', 'usa', 'nb', 'works', 'intro movie (MPEG) a little choppy', ''),
+    ('BQS0/20080531', 'Mamoru-kun wa Norowarete Shimatta! (Japan)', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
     (0x4cbbe697, 'Marvel Vs. Capcom 2 - New Age of Heroes (Export, Korea, Rev A)', 'usa', 'nb', 'works', "its intro's sound out of step with the pictures", ''),
     (0xca3afd82, 'Marvel Vs. Capcom 2 - New Age of Heroes (Export, Korea, Rev A) [MarvelVsCapcom2_unlocked]', 'usa', 'nb', 'works', "its intro's sound out of step with the pictures", ''),
-    ('BJP0/20050324', 'Melty Blood Act Cadenza (Japan) (GDL-0028)', 'japan', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    (0xc67afaee, 'Melty Blood Act Cadenza Version B (Japan) (GDL-0039)', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    (0xe35f1909, 'Melty Blood Act Cadenza Version B (Japan) (GDL-0039) [MeltyBloodActCadenzaVerB_v3]', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
+    ('BJP0/20050324', 'Melty Blood Act Cadenza (Japan) (GDL-0028)', 'japan', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
+    (0xc67afaee, 'Melty Blood Act Cadenza Version B (Japan) (GDL-0039)', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
+    (0xe35f1909, 'Melty Blood Act Cadenza Version B (Japan) (GDL-0039) [MeltyBloodActCadenzaVerB_v3]', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
     ('BCV0/20010301', 'Mobile Suit Gundam - Federation Vs. Zeon', 'usa', 'nb', 'works', '', ''),
     ('BDU0/20010930', 'Mobile Suit Gundam - Federation Vs. Zeon DX (USA, Japan) (GDL-0006)', 'usa', 'nb', 'works', '', ''),
     ('BEU /20020411', 'Moeru Casinyo (Japan) (GDL-0013)', 'usa', 'nb', 'works', 'clipped sound', ''),
@@ -157,51 +157,51 @@ KNOWN_ROWS = [
     ('BBJ0/19990215', 'Power Stone 2', 'usa', 'nb', 'works', '', ''),
     (0x02807a0f, 'Project Justice - Moero! Justice Gakuen (Rev A)', 'usa', 'nb', 'works', '', ''),
     (0xd2b21bf2, 'Project Justice - Moero! Justice Gakuen (Rev A) [ProjectJustice_unlocked]', 'usa', 'nb', 'works', '', ''),
-    ('BHB0/20031010', 'Psyvariar 2 - The Will To Fabricate (Japan) (GDL-0024)', 'usa', 'nb', 'problem', 'black screen after the NAOMI logo', ''),
+    ('BHB0/20031010', 'Psyvariar 2 - The Will To Fabricate (Japan) (GDL-0024)', 'usa', 'nb', 'works', '', ''),
     (0xb7c27dbc, 'Puyo Pop Fever (World) (GDS-0034) [PuyoPuyoFever_v6]', 'usa', 'nb', 'works', '', ''),
     ('BBB0/19991208', 'Puyo Puyo Da! (Japan)', 'usa', 'nb', 'works', '', ''),
     ('BFP1/20021028', 'Quiz Keitai Q mode (GDL-0017)', 'usa', 'nb', 'works', '', ''),
     ('BKW /20050711', 'Radirgy', 'usa', 'nb', 'works', '', ''),
     ('BSE0/20090611', 'Radirgy Noa (Japan)', 'usa', 'nb', 'works', '', ''),
-    (0x512ca0a9, 'Rhythm Tengoku (Japan)', 'japan', 'nb', 'problem', 'black screen after the NAOMI logo', ''),
-    (0x739ecf3f, 'Rhythm Tengoku (Japan) [rhytngk_fix]', 'japan', 'nb', 'problem', 'black screen after the NAOMI logo', ''),
+    (0x512ca0a9, 'Rhythm Tengoku (Japan)', 'japan', 'nb', 'works', '', ''),
+    (0x739ecf3f, 'Rhythm Tengoku (Japan) [rhytngk_fix]', 'japan', 'nb', 'works', '', ''),
     ('BBEm/19991203', 'Samba De Amigo (Rev B)', 'usa', 'nb', 'works', 'distorted or clipped sound now and then', ''),
     ('BBS0/20000306', 'Sega Marine Fishing', 'usa', 'nb', 'problem', 'stops at an I/O board error (its reel controller)', ''),
-    ('BBZ1/20000921', 'Sega Strike Fighter (Rev A)', 'usa', 'nb', 'problem', 'black screen with the credit count only', ''),
+    ('BBZ1/20000921', 'Sega Strike Fighter (Rev A)', 'usa', 'nb', 'works', '', ''),
     ('0BBC/19990916', 'Sega Tetris', 'usa', 'nb', 'works', '', ''),
     (0x6f5c6978, 'Senko no Ronde', 'usa', 'nb', 'works', '', ''),
     ('BMP0/19981208', 'Senko no Ronde Special (Export, Japan) (GDL-0038)', 'usa', 'nb', 'works', '', ''),
     (0xe165e0f3, 'Senko no Ronde [senkonewv6]', 'usa', 'nb', 'works', '', ''),
     ('BGE0/20030410', 'Shikigami no Shiro II - The Castle of Shikigami II (GDL-0021)', 'usa', 'nb', 'works', '', ''),
-    ('BBQ1/20000301', 'Shin Nihon Pro Wrestling Toukon Retsuden 4 Arcade Edition (Japan, TRF1 Ver.A)', 'japan', 'nb', 'works', 'garbled movies (MPEG), sound faults', ''),
+    ('BBQ1/20000301', 'Shin Nihon Pro Wrestling Toukon Retsuden 4 Arcade Edition (Japan, TRF1 Ver.A)', 'japan', 'nb', 'works', 'choppy movies (MPEG), sound faults', ''),
     ('BPJ0/20070801', 'Shooting Love 2007 (Japan)', 'usa', 'nb', 'works', 'garbled text now and then', ''),
     (0x7a202f13, 'Shootout Pool', 'usa', 'nb', 'problem', 'stops at an I/O board error (its cue controller)', ''),
     (0xb5f91768, 'Shootout Pool [shootout_pool_epr23844_v1]', 'usa', 'nb', 'problem', 'stops at an I/O board error (its cue controller)', ''),
     ('BCX0/20001212', 'Slashout', 'usa', 'nb', 'works', '', ''),
     ('BAV5/19991217', "Spawn - In the Demon's Hand (Rev B)", 'usa', 'nb', 'works', '', ''),
     ('BCZ0/20010301', 'Spikers Battle (GDS-0005)', 'usa', 'nb', 'works', '', ''),
-    ('BCU0/20000214', 'Sports Jam (GDS-0003)', 'usa', 'nb', 'problem', 'the picture hangs in its attract (the music plays on)', ''),
+    ('BCU0/20000214', 'Sports Jam (GDS-0003)', 'usa', 'nb', 'works', '', ''),
     (0x2df2e572, 'Street Fighter Zero 3 Upper (Japan) (GDL-0002)', 'japan', 'nb', 'works', '', ''),
     (0x365eed52, 'Street Fighter Zero 3 Upper (Japan) (GDL-0002) [StreetFighterZero3Upper]', 'usa', 'nb', 'works', '', ''),
-    ('BKL0/20050423', 'Super Shanghai 2005 (Japan) (GDL-0031)', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    ('BKL0/20050731', 'Super Shanghai 2005 (Japan, Rev A) (GDL-0031A)', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
-    ('BGC1/20040423', 'Tetris Kiwamemichi (Japan) (GDL-0020)', 'usa', 'nb', 'problem', 'black screen after the NAOMI logo', ''),
-    ('XYZ0/20030401', 'The House of the Dead 2', 'usa', 'nb', 'problem', 'black screen and a restart after the NAOMI logo', ''),
+    ('BKL0/20050423', 'Super Shanghai 2005 (Japan) (GDL-0031)', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
+    ('BKL0/20050731', 'Super Shanghai 2005 (Japan, Rev A) (GDL-0031A)', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
+    ('BGC1/20040423', 'Tetris Kiwamemichi (Japan) (GDL-0020)', 'usa', 'nb', 'works', '', ''),
+    ('XYZ0/20030401', 'The House of the Dead 2', 'usa', 'nb', 'works', '', ''),
     ('BEP0/20020501', 'The Maze of the Kings (GDS-0022)', 'usa', 'nb', 'works', '', ''),
     ('BBN1/19991213', 'The Typing of the Dead (Rev A)', 'usa', 'nb', 'works', '', ''),
     ('BCJ0/20000808', 'Tokyo Bus Guide (Japan, Rev A)', 'japan', 'nb', 'works', 'shows a motor network error (no motion hardware)', ''),
     ('BAR0/19990722', 'Toy Fighter', 'usa', 'nb', 'works', '', ''),
-    ('BMA1/20060501', 'Trigger Heart Exelica (Japan) (GDL-0036)', 'usa', 'nb', 'problem', 'black screen after its intro', ''),
-    ('BJF0/20040910', 'Trizeal (Japan) (GDL-0026)', 'usa', 'nb', 'problem', 'many graphics glitches', ''),
+    ('BMA1/20060501', 'Trigger Heart Exelica (Japan) (GDL-0036)', 'usa', 'nb', 'works', 'its play demo at about a quarter speed', ''),
+    ('BJF0/20040910', 'Trizeal (Japan) (GDL-0026)', 'usa', 'nb', 'works', '', ''),
     ('BLH0/19981208', 'Under Defeat (Japan) (GDL-0035)', 'usa', 'nb', 'works', '', ''),
     ('BGF /20030608', 'Usagi - Yamashiro Mahjong Hen (Japan) (GDL-0022)', 'usa', 'nb', 'works', 'small graphics glitches in its intro', ''),
-    ('BEH3/20011215', 'Virtua Athletics - Virtua Athlete', 'usa', 'nb', 'problem', 'black screen after the NAOMI logo', ''),
+    ('BEH3/20011215', 'Virtua Athletics - Virtua Athlete', 'usa', 'nb', 'works', '', ''),
     ('BDJ0/19990214', 'Virtua Golf - Dynamic Golf', 'usa', 'nb', 'problem', 'stops at an I/O error (its trackball)', ''),
     ('BBF0/20000121', 'Virtua NBA (USA)', 'usa', 'nb', 'works', '', ''),
     ('BAQ0/19990610', 'Virtua Striker 2 Ver. 2000 (Rev C)', 'usa', 'nb', 'works', '', ''),
     ('BDL0/19991101', 'Virtua Tennis - Power Smash', 'usa', 'nb', 'works', '', ''),
     ('BDS0/20010901', 'Virtua Tennis 2 - Power Smash 2 (Rev A)', 'usa', 'nb', 'works', '', ''),
-    ('ABC0/20000525', 'WWF Royal Rumble', 'usa', 'nb', 'works', 'garbled intro movie (MPEG)', ''),
+    ('ABC0/20000525', 'WWF Royal Rumble', 'usa', 'nb', 'works', 'choppy intro movie (MPEG), its sound most of all', ''),
     ('BDD4/20010801', 'Wave Runner GP', 'usa', 'nb', 'works', 'shows a drive board error (no motion hardware)', ''),
     ('BDH0/19981208', 'World Series Baseball - Super Major League (GDS-0010)', 'usa', 'nb', 'works', '', ''),
     ('BDC0/20010401', 'Zero Gunner 2', 'usa', 'nb', 'works', '', ''),
@@ -269,7 +269,7 @@ KNOWN_ROWS = [
     (0x2b80328b, 'Samurai Shodown VI', 'usa', 'aw', 'works', '', 'Light Slash,Medium Slash,Heavy Slash,Kick,Special/Y,X,A,B,R'),
     (0x47715536, 'Sega Bass Fishing Challenge', 'usa', 'aw', 'works', '', 'Rotate Left,Rotate Right/Y,A'),
     (0xd5527e31, 'Sega Clay Challenge', 'usa', 'aw', 'works', '', 'Pump/A'),
-    (0x465bb28e, 'Sega Clay Challenge', 'usa', 'aw', 'problem', 'two error screens as it starts', 'Pump/A'),
+    (0x465bb28e, 'Sega Clay Challenge', 'usa', 'aw', 'problem', 'COIN ERROR, then texture file open error (ga_15.pvr), over and over', 'Pump/A'),
     (0xbc969793, 'Sega Clay Challenge', 'usa', 'aw', 'works', '', 'Pump/A'),
     (0x0c302177, 'Sports Shooting USA', 'usa', 'aw', 'works', '', 'Pump/A'),
     (0xd4568eb4, 'Sports Shooting USA', 'usa', 'aw', 'works', '', 'Pump/A'),
@@ -372,7 +372,8 @@ BUTTON_ROWS = {
     'puyoda': 'Star/A',
     'puyofev puyofevj puyofevp': 'Rotate Left,Rotate Right/B,A',
     'radirgy radirgyo radirgyn': 'Shot,Sword,Shield/Y,B,A',
-    'rhytngk': 'Button A,Button B/B,A',
+    # Rhythm Tengoku: its panel's own labels, A and B (its four direction buttons are the stick's directions)
+    'rhytngk': 'A Button,B Button/B,A',
     'samba sambaa sambap': 'Maracas Right,Maracas Left/A,Y',
     'senko senkoo': 'Action,Main,Sub/A,Y,B',
     'senkosp': 'Main,Sub,Main + Sub,Action,Over Drive/Y,B,X,A,R',
@@ -385,7 +386,9 @@ BUTTON_ROWS = {
     'smarinef': '-/-',
     'spawn': 'Attack,Jump,Weapon Change,View/Y,B,X,A',
     'spkrbtl': 'Beat,Charge,Jump,Shift/Y,X,B,A',
-    'sprtjam': 'Button A,Button B/B,A',
+    # Sports Jam (its manual): SW1 is every event's one button (shoot, swing, dash, OK, kick, receive, accelerate, ice
+    # hockey's lower save), SW2 only ice hockey's upper save
+    'sprtjam': 'Shoot/Swing/Kick,Upper Save/B,A',
     'sstrkfgt sstrkfgta': 'Gun,Missile,Air Brake,View Change/B,A,X,Y',
     'tokyobus': 'Horn,Reverse,Forward,-,Left Signal,Right Signal/A,Y,X,-,L,R',
     'totd totdo': '-/-',
@@ -1187,13 +1190,36 @@ def buttons_line(spec):
                                                               ','.join(default), len([n for n in names if n != '-']))
 
 
+# Games that run slower with the elastic vblank (the core's OSD Elastic vblank, Auto): they draw a picture every two
+# vblanks, and holding the interrupt for the scene stretches them (the Atomiswave core's board counts, 2026-12-16: Metal
+# Slug 6 40.5 / 21-27, Dirty Pigskin Football 34.4 / 28.0 game frames a second without / with it; NeoGeo Battle
+# Coliseum's intro stutters with it there, the owner's test of 2026-12-18). Gun Survivor 2 (2026-12-21, the MMS2 at
+# 115.7 MHz, its attract): with it the game gets about 24 vblank interrupts a second, not 60, and its frames come 12 a
+# second; without it 27-30 of its 30. The rest of the share's games measured the same way, both settings (work/
+# elastic_all.sh, 2026-12-21; a game whose own counter or attract runs faster without it): Alien Front (its frames
+# 47.4 / 56.7 a second with / without, the attract about 20 s ahead in 2 min without), Cleopatra Fortune Plus (54.9 /
+# 59.0), Death Crimson OX (43.9 / 47.2, the attract 10-20 s ahead) and Kurukuru Chameleon (40.0 / 59.5: held, it
+# draws two pictures in three fields), Radirgy Noa (35.1 / 48.7, its play demo over about 30 s sooner), Super Shanghai
+# 2005 (38.4 / 52.7, the slowest 10 s 12 / 30; its play demo over in about half the time) and the Atomiswave
+# conversion Sega Bass Fishing Challenge (35.0 / 59.9). Psyvariar 2 (2026-12-22, fd14, out of _preliminary that day):
+# its frame counter 33-52 / 59 a second, its attract loop (title, play demo, ranking, intro) about 100 s without it,
+# over 120 s with it. By the name's start, so that every hack of a game is in.
+NO_ELASTIC = ('Metal Slug 6', 'Dirty Pigskin Football', 'NeoGeo Battle Coliseum', 'Gun Survivor 2', 'Alien Front',
+              'Cleopatra Fortune Plus', 'Death Crimson OX', 'Kurukuru Chameleon', 'Radirgy Noa',
+              'Super Shanghai 2005', 'Sega Bass Fishing Challenge', 'Psyvariar 2')
+
+
 def mra_text(g):
     """g: setname, name, bios, status, note, buttons, zip, member, crc, size, header, rbf"""
     h, n, crc = g['header'], g['size'], g['crc']
     size = (n + 0xFFFFF) & ~0xFFFFF
-    # flags bit 0: a netboot image, so the DIMM board, which has no M2 4 MB mode (the Ikaruga port needs that; older
-    # cores ignore the bit)
-    page = struct.pack('<4I', 0x314F414E, 1, size, 0) + g['setname'].encode()[:16].ljust(16, b'\0')
+    # flags bit 0: a netboot image, so the DIMM board, which has no M2 4 MB mode (the Ikaruga port needs that); bit 1:
+    # the elastic vblank off in the OSD's Auto (NO_ELASTIC); bits 4:2: the OSD's Audio level in Auto (0 the core's
+    # default, 1 0 dB, 2 -6 dB, 3 -12 dB, 4 -18 dB): the Atomiswave conversions at the Atomiswave core's level, 18 dB
+    # lower. Older cores ignore the bits they do not know.
+    flags = 1 | (2 if g.get('base', g['name']).startswith(NO_ELASTIC) else 0)
+    flags |= (4 << 2) if g['setname'].startswith(PREFIX['aw']) else 0
+    page = struct.pack('<4I', 0x314F414E, flags, size, 0) + g['setname'].encode()[:16].ljust(16, b'\0')
     page += bytes(0x100 - len(page))
     bn, bc = BIOSES[g['bios']]
     xn, xc = MAIN_X76F100

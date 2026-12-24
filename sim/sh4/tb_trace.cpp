@@ -551,6 +551,21 @@ static void busWrite(u32 addr, u32 data, u32 strb)
 static u32 gpr[24];			// the core's registers by its physical number: 0-7 bank 0, 8-15 bank 1, 16-23 R8-R15
 static u32 rare[45];		// the trace's other registers, as they stand
 static u64 fvecChecked, fvecResync, nanResync;	// FIPRs and FTRVs checked against the chip; results where Flycast's differed
+// -fnear: an FPU result one unit in the last place from the trace's, or a zero of the other sign, taken as equal and
+// the trace's put in (Flycast reads a denormal source as a number where the SH-4 with FPSCR.DN reads zero; FMAC of
+// zeros signs its zero otherwise): for clock counts past such a difference; counted, the first few listed
+static bool fNear;
+static u64 nearResync;
+static bool nearOk(u32 a, u32 b)
+{
+	if (!fNear || a == b) return false;
+	if (!((a | b) & 0x7FFFFFFF)) return true;
+	return !((a ^ b) & 0x80000000) && (a > b ? a - b : b - a) == 1;
+}
+static void nearNote(u32 k, u32 got, u32 want)
+{
+	if (nearResync++ < 8) printf("  -fnear: instruction %u, core %08X, trace %08X put in\n", k, got, want);
+}
 // FPU arithmetic the core finishes in the background (int_pipe.sv): FADD FSUB FMUL FDIV FMAC FLOAT FSQRT FSRRA FIPR
 // FTRV
 static bool isBgArith(u32 op)
@@ -562,7 +577,7 @@ static bool isBgArith(u32 op)
 static bool isNaN32(u32 v) { return (v & 0x7F800000) == 0x7F800000 && (v & 0x007FFFFF); }
 // an operation in the background, one a unit: its physical registers (bank << 4 | n; FTRV four), the trace's values after the
 // instruction, and for FIPR / FTRV the chip's (vec), the instruction
-static struct { bool on; int n; int reg[4]; u32 want[4]; bool vec; u32 chip[4]; u32 k; u32 dst; bool patched; } bgPendU[2];	// the main unit, the divider
+static struct { bool on; int n; int reg[4]; u32 want[4]; bool vec; u32 chip[4]; u32 k; u32 dst; bool patched; } bgPendU[3];	// the main unit, the divider, FIPR's slot (bgv_*)
 static u64 bgDeferred;			// results checked when written rather than at their instruction
 static size_t rareCur, dmaCur;
 static u64 dmaReads, dmaReadBytes, dmaReadDiff;	// the trace's 'E' records checked
@@ -588,6 +603,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-n") && i + 1 < argc) maxIns = strtoull(argv[++i], nullptr, 0);
 		else if (!strcmp(argv[i], "-v")) verbose = true;
 		else if (!strcmp(argv[i], "-quiet")) quiet = true;
+		else if (!strcmp(argv[i], "-fnear")) fNear = true;
 		else if (!strcmp(argv[i], "-nocache")) noCache = true;
 		else if (!strcmp(argv[i], "-memlat") && i + 1 < argc) memLat = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-dacc") && i + 1 < argc) daccOut = fopen(argv[++i], "wb");
@@ -766,12 +782,13 @@ int main(int argc, char **argv)
 		// (int_pipe.sv), so the next arithmetic reads again at its start
 		// (one for each unit: the main one, the divider)
 		bool bgBad = false;
-		for (int u = 0; u < 2 && !bgBad; u++)
+		for (int u = 0; u < 3 && !bgBad; u++)
 		{
 			auto &bgPend = bgPendU[u];
 			// (the main unit's: busy no more, or its result written a clock ago: the next may have started in that clock)
 			const auto *ipq = top->rootp;
-			const bool uBusy = u ? ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgd_busy
+			const bool uBusy = u == 2 ? ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgv_busy
+			                 : u ? ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgd_busy
 			                     : ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgf_busy &&
 			                       !(ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgf_wr_q &&
 			                         ipq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgf_wq_dst == bgPendU[0].dst);
@@ -783,7 +800,8 @@ int main(int argc, char **argv)
 				const int r = bgPend.reg[j];
 				const u32 got = top->fpr[r], want = bgPend.vec ? bgPend.chip[j] : bgPend.want[j];
 				// (already the trace's: put in the unit's result register before its write, the core's having been right)
-				if (got == want || (isNaN32(got) && isNaN32(want)) || (bgPend.patched && got == bgPend.want[j]))
+				if (!bgPend.vec && nearOk(got, want)) { nearNote(bgPend.k, got, want); setFpr(r, want); top->eval(); }
+				else if (got == want || (isNaN32(got) && isNaN32(want)) || (bgPend.patched && got == bgPend.want[j]))
 				{
 					if (got != bgPend.want[j])
 					{
@@ -821,6 +839,7 @@ int main(int argc, char **argv)
 			           : rq->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__u_fpu__DOT__res;
 			const u32 want = bp.want[0], chip = bp.vec ? bp.chip[0] : want;
 			if (r != want && (r == chip || (isNaN32(r) && isNaN32(want)))) { r = want; bp.patched = true; if (bp.vec) fvecResync++; else nanResync++; top->eval(); }
+			else if (!bp.vec && nearOk(r, want)) { nearNote(bp.k, r, want); r = want; bp.patched = true; top->eval(); }
 		}
 
 		// what the core did this clock
@@ -958,17 +977,21 @@ int main(int argc, char **argv)
 				const u32 bgdDst = ip->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgd_dst;
 				const bool bgfBusy = ip->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgf_busy;
 				const u32 bgfDst = ip->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgf_dst;
+				const bool bgvBusy = ip->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgv_busy;
+				const u32 bgvDst = ip->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__bgv_dst;
 				const bool divOp = (op & 0xF00F) == 0xF003 || (op & 0xF0EF) == 0xF06D;
-				auto &bgPend = bgPendU[divOp ? 1 : 0];
-				const bool bgBusy = divOp ? bgdBusy : bgfBusy;
-				const u32 bgDst = divOp ? bgdDst : bgfDst;
+				const bool fiprOp = (op & 0xF0FF) == 0xF0ED;
+				auto &bgPend = bgPendU[divOp ? 1 : fiprOp ? 2 : 0];
+				const bool bgBusy = divOp ? bgdBusy : fiprOp ? bgvBusy : bgfBusy;
+				const u32 bgDst = divOp ? bgdDst : fiprOp ? bgvDst : bgfDst;
 				// (bgf_dst: bit 5 FTRV's group of four, bit 4 the physical bank, bits 3:0 the register; bgd_dst no bit 5)
 				const u32 bgFb = (e.fpscr >> 21) & 1, bgBank = (bgDst >> 4) & 1, bgGrp = (bgDst >> 5) & 1;
 				auto inBg = [&](u32 r) {
 					const bool f = bgfBusy && (r >> 4) == ((bgfDst >> 4) & 1) &&
 								   (((bgfDst >> 5) & 1) ? (r & 12) == (bgfDst & 12) : (r & 15) == (bgfDst & 15));
 					const bool d = bgdBusy && (r >> 4) == ((bgdDst >> 4) & 1) && (r & 15) == (bgdDst & 15);
-					return f || d;
+					const bool v = bgvBusy && (r >> 4) == ((bgvDst >> 4) & 1) && (r & 15) == (bgvDst & 15);
+					return f || d || v;
 				};
 				const bool fipr = (op & 0xF0FF) == 0xF0ED, ftrvOp = (op & 0xF3FF) == 0xF1FD;
 				if (bgBusy && !bgPend.on && isBgArith(op))
@@ -1023,6 +1046,7 @@ int main(int argc, char **argv)
 					auto isNaN = [](u32 v) { return (v & 0x7F800000) == 0x7F800000 && (v & 0x007FFFFF); };
 					auto chkf = [&](const char *name, u32 r, u32 want) {
 						if (top->fpr[r] != want && isNaN(top->fpr[r]) && isNaN(want)) { setFpr(r, want); nanResync++; top->eval(); }
+						else if (nearOk(top->fpr[r], want)) { nearNote(k, top->fpr[r], want); setFpr(r, want); top->eval(); }
 						else chk(name, top->fpr[r], want);
 					};
 					const u32 fb = (e.fpscr >> 21) & 1;
@@ -1154,6 +1178,7 @@ int main(int argc, char **argv)
 	printf("  FIPR and FTRV checked against the chip %llu, results where Flycast's differs (put in) %llu; NaNs in another encoding (put in) %llu\n",
 		   (unsigned long long)fvecChecked, (unsigned long long)fvecResync, (unsigned long long)nanResync);
 	printf("  FPU results from the background, checked when written: %llu\n", (unsigned long long)bgDeferred);
+	if (fNear) printf("  -fnear: FPU results one unit or a zero's sign from the trace's (the trace's put in) %llu\n", (unsigned long long)nearResync);
 	printf("  interrupts taken %llu, register-pair FMOVs and FSCAs %llu, FSCA table reads %llu\n",
 		   (unsigned long long)irqTaken, (unsigned long long)pairHalves, (unsigned long long)fscaReads);
 	printf("  I/O reads %llu, writes %llu (%llu differ), unmatched %llu, trace's not made %llu; BIOS-area writes %llu\n",

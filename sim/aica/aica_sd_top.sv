@@ -21,7 +21,7 @@ module aica_sd_top
 	output logic signed [15:0] audio_l,
 	output logic signed [15:0] audio_r,
 	output logic        audio_tick,
-	input  logic [1:0]  out_att,
+	input  logic [2:0]  out_att,
 	// another master's beats (the CPU's bus, the G2 DMA)
 	input  logic        p_rd,
 	input  logic        p_we,

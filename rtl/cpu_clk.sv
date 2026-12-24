@@ -11,7 +11,8 @@
 // (the machine's reset is kept until it is down). The constraints (Naomi.sdc) make the four clocks exclusive and
 // analyse only 73.64 MHz's paths, as before. `pclk_num`: the timers' Pphi tick is pclk_num / 405 of the CPU's clocks
 // (25 x the divider: 50 MHz of 810 / divider). (The Atomiswave port's fifth, a 125 MHz test clock from a PLL of its own,
-// was taken out at the owner's word, 2026-12-04: it ran no board reliably.)
+// was taken out at the owner's word, 2026-12-04: it ran no board reliably; back 2026-12-16 as Clock's fifth choice, out
+// again 2026-12-19: it hung games on the owner's MiSTercade too, on two builds, he14 and lf14.)
 `default_nettype none
 module cpu_clk (
 	input  logic       clk_50,

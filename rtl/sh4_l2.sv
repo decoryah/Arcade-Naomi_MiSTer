@@ -1,6 +1,6 @@
 // sh4_l2.sv: the second-level cache, on the CPU's clock between the SH-4 (sh4_cache.sv's bus) and cpu_bridge.sv. Main
 // RAM's lines (32 bytes) in block RAM: 128 KB, two ways of 2048 sets (the set is the address's bits 15:5, the tag its
-// bits 23:16; the way least recently used is replaced). It was in aw_bus.sv, behind the bridge and direct-mapped: a
+// bits 23:16, 24:16 on the NAOMI; the way least recently used is replaced). It was in aw_bus.sv, behind the bridge and direct-mapped: a
 // line found cost the CPU nine clocks to its first longword, most of them the two crossings, and the games' code and
 // data pushed each other out (KOF XI in a fight: 10,000 DDR3 reads a frame, 7,300 with two ways). Here the first
 // longword is there the clock after the request (straight from the block RAM's output: the lookup's clock) and the
@@ -45,6 +45,8 @@ module sh4_l2 #(
 	input  logic        rst,            // the system's reset on this clock (cpu_bridge's rst_c)
 	input  logic        cpu_rst_n,      // the CPU's own reset: its transaction is dropped
 	input  logic        dis,            // off (any clock: taken through two flip-flops)
+	input  logic        lo16,           // (NAOMI) main RAM's first 16 MB only. Set while the CPU is held: the lines of the
+	                                    // upper 16 MB that a fill across the middle leaves are never looked up with it on
 	IBus_1.slave        C,              // the CPU
 	IBus_1.master       B,              // cpu_bridge
 	input  logic        b_pair,         // its answer is two longwords (a line read ahead: taken together)
@@ -53,8 +55,18 @@ module sh4_l2 #(
 	input  logic        tok_all,
 	input  logic [11:0] tok_idx,        // the line's address bits 16:5
 	output logic        tok_take,
-	output logic [4:0]  dbg_ev          // pulses for a debug build's counters: a token, a line found, not found, a single read found, not
+	output logic [4:0]  dbg_ev,         // pulses for a debug build's counters: a token, a line found, not found, a single read found, not
+	output logic        dbg_bk          // (a debug build's counter) a miss's lines read ahead are arriving behind the CPU's back
 );
+	// a line of main RAM by its number (the address's bits LB+4:5) and its tag (bits LB+4:16)
+`ifdef NAOMI
+	localparam int LB = 20;             // all of the NAOMI's 32 MB of main RAM (2026-12-20; its first 16 MB until then, and
+	                                    // still with lo16, a game's header flag: docs/naomi.md)
+`else
+	localparam int LB = 19;
+`endif
+	localparam int TB = LB - 11;        // a tag's bits
+	localparam int TW = 2 * TB + 3;     // a set's tags' word
 	typedef enum logic [3:0] { S_IDLE, S_LOOK, S_HIT, S_RSP, S_WAITB, S_RELOOK, S_DTAG, S_DGO, S_ORD } st_t;
 	st_t st;
 	// the request held: on its way to the bridge (f_valid), or being looked up
@@ -75,9 +87,9 @@ module sh4_l2 #(
 	logic [5:0]  fk;                    // the answers taken
 	logic        ahead;                 // eight lines' answers come: the first line's for the CPU, the rest for here
 	logic        bk_act;                // ... and the CPU has its line: the rest arrive behind its back
-	logic [18:0] b_base;                // the fill's first line
+	logic [LB-1:0] b_base;              // the fill's first line
 	logic [2:0]  b_word;                // ... and the longword it began with
-	logic [18:0] nt;                    // the next line's set's tags, read when the tags' read port was free
+	logic [TW-1:0] nt;                  // the next line's set's tags, read when the tags' read port was free
 	logic        nt_ok, rd_n;
 	logic [2:0]  rd_fk;
 	logic        tconf;                 // the request's set's tags were written as they were read
@@ -88,10 +100,10 @@ module sh4_l2 #(
 	logic        lw_full;               // the line write's bytes so far were all written
 	logic        kill;                  // a token emptied this set as the request was taken
 	logic        way;                   // the way of the line in hand (a fill's, a line write's)
-	logic [18:0] tw;                    // its set's tags, as they will be written back
+	logic [TW-1:0] tw;                  // its set's tags, as they will be written back
 	logic        nkill;                 // a token emptied the next line's set while its tags were read ahead
 	logic [28:0] f_addr;                // the bridge's request address (a fill reading down starts below the CPU's line)
-	logic [18:0] lb0, lb1;              // the first lines of the last two fills read ahead (0: none)
+	logic [LB-1:0] lb0, lb1;            // the first lines of the last two fills read ahead (0: none)
 	logic        dkill;                 // reading down: a token emptied the first line's set while its tags were read
 
 	logic        sw_on;
@@ -101,8 +113,10 @@ module sh4_l2 #(
 	wire         off = sw_on || dis_s[1] || dis_q;
 
 `ifdef NAOMI
-	// NAOMI: main RAM is 32 MB; this cache holds lines of its first 16 MB, the rest goes past it (as video memory does)
-	wire         c_main = C.req_addr[28:26] == 3'd3 && !C.req_addr[24];
+	// with lo16 the upper 16 MB goes past the cache, as video memory does
+	logic [1:0]  lo_s;
+	always_ff @(posedge clk) lo_s <= {lo_s[0], lo16};
+	wire         c_main = C.req_addr[28:26] == 3'd3 && !(C.req_addr[24] && lo_s[1]);
 `else
 	wire         c_main = C.req_addr[28:26] == 3'd3;
 `endif
@@ -164,8 +178,8 @@ module sh4_l2 #(
 	wire         rx = (st == S_RSP) || bk_act;                  // answers are being taken
 	wire         rxf = rx && filling;
 	wire         to_cpu = (st == S_RSP) && (sfill ? (fk == 6'd0) : (fk[5:3] == 3'd0));
-	wire  [18:0] f_line = b_base + 19'(fk[5:3]);                // the line an answer of a fill belongs to
-	wire  [18:0] n_line = f_line + 19'd1;                       // the line after it (its tags are read ahead)
+	wire  [LB-1:0] f_line = b_base + LB'(fk[5:3]);              // the line an answer of a fill belongs to
+	wire  [LB-1:0] n_line = f_line + LB'(1);                    // the line after it (its tags are read ahead)
 	wire  [1:0]  bstep = b_pair ? 2'd2 : 2'd1;                  // the longwords of the answer at hand
 	wire         line_last = fk[2:0] == (b_pair ? 3'd6 : 3'd7); // ... are its line's last
 	wire         fill_last = n == 7'(bstep);                    // ... and the fill's
@@ -176,44 +190,45 @@ module sh4_l2 #(
 	wire         b_rsp = B.rsp_valid && B.rsp_ready;
 
 	// ---------------------------------------------------------------- the tags' words
-	function automatic logic [18:0] t_put(input logic [18:0] w, input logic wy, input logic v, input logic [7:0] tg);
-		return wy ? {1'b0, v, tg, w[8:0]} : {1'b1, w[17:9], v, tg};
+	// {the way to replace next, way 1's valid and tag, way 0's valid and tag}: TW = 2 * TB + 3 bits
+	function automatic logic [TW-1:0] t_put(input logic [TW-1:0] w, input logic wy, input logic v, input logic [TB-1:0] tg);
+		return wy ? {1'b0, v, tg, w[TB:0]} : {1'b1, w[2*TB+1:TB+1], v, tg};
 	endfunction
-	function automatic logic [18:0] t_drop(input logic [18:0] w, input logic wy);
-		return wy ? {w[18], 1'b0, w[16:0]} : {w[18:9], 1'b0, w[7:0]};
+	function automatic logic [TW-1:0] t_drop(input logic [TW-1:0] w, input logic wy);
+		return wy ? {w[TW-1], 1'b0, w[2*TB:0]} : {w[TW-1:TB+1], 1'b0, w[TB-1:0]};
 	endfunction
-	function automatic logic [1:0] t_hit(input logic [18:0] w, input logic [7:0] tg);     // {found, its way}
+	function automatic logic [1:0] t_hit(input logic [TW-1:0] w, input logic [TB-1:0] tg);     // {found, its way}
 		logic h0, h1;
-		h0 = w[8] && (w[7:0] == tg);
-		h1 = w[17] && (w[16:9] == tg);
+		h0 = w[TB] && (w[TB-1:0] == tg);
+		h1 = w[2*TB+1] && (w[2*TB:TB+1] == tg);
 		return {h0 || h1, h1 && !h0};
 	endfunction
-	function automatic logic t_vic(input logic [18:0] w);        // the way a new line takes
-		return !w[8] ? 1'b0 : !w[17] ? 1'b1 : w[18];
+	function automatic logic t_vic(input logic [TW-1:0] w);      // the way a new line takes
+		return !w[TB] ? 1'b0 : !w[2*TB+1] ? 1'b1 : w[TW-1];
 	endfunction
 
 	// ---------------------------------------------------------------- the memories
 	wire  [10:0] r_set = r_addr[15:5];
-	wire  [7:0]  r_tag = r_addr[23:16];
+	wire  [TB-1:0] r_tag = r_addr[LB+4:16];
 	wire  [2:0]  f_word = (fk[5:3] == 3'd0) ? b_word + fk[2:0] : fk[2:0];
-	wire         go_ahead = r_burst && !off && (r_addr[23:5] <= 19'(19'h80000 - AL));
-	wire  [18:0] r_line = r_addr[23:5];
-	wire         go_down = r_burst && !off && (r_line >= 19'(AL - 1)) &&
-	                       ((lb0 != 19'd0 && r_line == lb0 - 19'd1) || (lb1 != 19'd0 && r_line == lb1 - 19'd1));
+	wire  [LB-1:0] r_line = r_addr[LB+4:5];
+	wire         go_ahead = r_burst && !off && (r_line <= LB'((32'd1 << LB) - 32'(AL)));   // (not past main RAM's end)
+	wire         go_down = r_burst && !off && (r_line >= LB'(AL - 1)) &&
+	                       ((lb0 != '0 && r_line == lb0 - LB'(1)) || (lb1 != '0 && r_line == lb1 - LB'(1)));
 	wire  [10:0] tok_set = tok_idx[10:0];
-	logic [18:0] t_q;
+	logic [TW-1:0] t_q;
 	logic [31:0] d0e_q, d0o_q, d1e_q, d1o_q;
 	logic        d_pair, d_sel;
 	logic [31:0] d_wd2;
 	logic        t_we;
 	logic [1:0]  d_we;
 	logic [10:0] t_wa, t_ra;
-	logic [18:0] t_wd;
+	logic [TW-1:0] t_wd;
 	logic [13:0] d_wa, d_ra;
 	logic [3:0]  d_be;
 	logic [31:0] d_wd;
 	logic        fsm_tw;                // the transaction writes a tag this clock
-	wire  [18:0] tqe = kill ? 19'd0 : t_q;
+	wire  [TW-1:0] tqe = kill ? '0 : t_q;
 	wire  [1:0]  th = t_hit(tqe, r_tag);
 	wire         hit = th[1] && !off;
 	wire         hway = th[0];
@@ -228,7 +243,7 @@ module sh4_l2 #(
 	always_comb
 	begin
 		// tags: the sweep, the transaction, a token
-		fsm_tw = 1'b0; t_wa = r_set; t_wd = 19'd0;
+		fsm_tw = 1'b0; t_wa = r_set; t_wd = '0;
 		d_we = 2'b00; d_wa = {r_set, r_addr[4:2]}; d_be = 4'hF; d_wd = r_wdata; d_pair = 1'b0; d_wd2 = b_data2;
 		if (u_pend)
 		begin
@@ -247,20 +262,20 @@ module sh4_l2 #(
 			if (st == S_LOOK && !look_wait)
 			begin
 				// found: the other way is the one to replace next; a fill starts: the line it replaces is out
-				if (hit) begin if (!bk_act && tqe[18] != !hway) begin fsm_tw = 1'b1; t_wd = {!hway, tqe[17:0]}; end end
+				if (hit) begin if (!bk_act && tqe[TW-1] != !hway) begin fsm_tw = 1'b1; t_wd = {!hway, tqe[TW-2:0]}; end end
 				else if (fill_go && !go_down) begin fsm_tw = 1'b1; t_wd = t_drop(tqe, vway); end
 			end
 			if (rxf)
 			begin
 				d_wa = {f_line[10:0], f_word}; d_wd = B.rsp_rdata; d_pair = b_pair;
 				if (b_rsp) d_we[way] = 1'b1;
-				if (f_end) begin fsm_tw = 1'b1; t_wa = f_line[10:0]; t_wd = t_put(tw, way, !taint && !off, f_line[18:11]); end
+				if (f_end) begin fsm_tw = 1'b1; t_wa = f_line[10:0]; t_wd = t_put(tw, way, !taint && !off, f_line[LB-1:11]); end
 			end
 		end
 		t_we = fsm_tw;
 		tok_take = 1'b0;
-		if (sw_on) begin t_we = 1'b1; t_wa = sw_i; t_wd = 19'd0; tok_take = tok_valid; end
-		else if (!fsm_tw && tok_valid) begin tok_take = 1'b1; t_we = !tok_all; t_wa = tok_set; t_wd = 19'd0; end
+		if (sw_on) begin t_we = 1'b1; t_wa = sw_i; t_wd = '0; tok_take = tok_valid; end
+		else if (!fsm_tw && tok_valid) begin tok_take = 1'b1; t_we = !tok_all; t_wa = tok_set; t_wd = '0; end
 		// the tags read: the request's set as it is taken (or looked up again); else, during a fill of eight lines,
 		// the next line's set
 		if (rd_front) t_ra = C.req_addr[15:5];
@@ -274,7 +289,7 @@ module sh4_l2 #(
 		else if (st == S_LOOK) d_ra = {r_set, r_addr[4:2] + (r_pairs ? {1'b0, h_took, 1'b0} : 3'(h_took))};
 		else d_ra = {r_set, r_addr[4:2] + (r_pairs ? {hn[1:0] + 2'(h_took), 1'b0} : hn[2:0] + 3'(h_took))};
 	end
-	(* ramstyle = "M10K, no_rw_check" *) logic [18:0] tags [0:2047];
+	(* ramstyle = "M10K, no_rw_check" *) logic [TW-1:0] tags [0:2047];
 	always_ff @(posedge clk)
 	begin
 		if (t_we) tags[t_wa] <= t_wd;
@@ -309,11 +324,11 @@ module sh4_l2 #(
 		if ((dis_q && !dis_s[1]) || (tok_take && tok_all))
 		begin
 			sw_on <= 1'b1; sw_i <= 11'd0;
-			taint <= 1'b1; tw <= 19'd0; nkill <= 1'b1;
+			taint <= 1'b1; tw <= '0; nkill <= 1'b1;
 		end
 		// a token for the line (one of the eight lines) a fill or a line write has under way
 		if (tok_one && (tok_set == r_set || (ahead && (tok_set - b_base[10:0]) < 11'(AL)))) taint <= 1'b1;
-		if (tok_one && tok_set == cur_set) tw <= 19'd0;
+		if (tok_one && tok_set == cur_set) tw <= '0;
 		if (tok_next) nkill <= 1'b1;
 
 		if (o_valid && C.rsp_ready) o_valid <= 1'b0;
@@ -383,7 +398,7 @@ module sh4_l2 #(
 				begin
 					// reading down: the first line's set's tags first
 					st <= S_DTAG;
-					b_base <= r_line - 19'(AL - 1); b_word <= 3'd0;
+					b_base <= r_line - LB'(AL - 1); b_word <= 3'd0;
 					dkill <= 1'b0;
 				end
 				else
@@ -395,7 +410,7 @@ module sh4_l2 #(
 					st <= S_RSP; n <= go_ahead ? 7'(8 * AL) : (r_burst || !off) ? 7'd8 : 7'd1;
 					filling <= !off; sfill <= !r_burst; fk <= 6'd0; taint <= 1'b0; nkill <= 1'b0;
 					ahead <= go_ahead;
-					b_base <= r_addr[23:5]; b_word <= r_addr[4:2]; nt_ok <= 1'b0;
+					b_base <= r_line; b_word <= r_addr[4:2]; nt_ok <= 1'b0;
 					way <= vway; tw <= t_drop(tqe, vway);
 					if (!r_burst) r_size <= 2'd2;
 					if (go_ahead) r_size <= 2'd3;
@@ -415,13 +430,13 @@ module sh4_l2 #(
 			S_DGO:
 			begin
 				// the eight lines ending at the CPU's, all behind its back; it waits (S_WAITB) and looks its line up again
-				logic [18:0] dx;
+				logic [TW-1:0] dx;
 				logic [1:0]  dh;
-				dx = (dkill || (tok_one && tok_set == b_base[10:0])) ? 19'd0 : t_q;
-				dh = t_hit(dx, b_base[18:11]);
+				dx = (dkill || (tok_one && tok_set == b_base[10:0])) ? '0 : t_q;
+				dh = t_hit(dx, b_base[LB-1:11]);
 				way <= dh[1] ? dh[0] : t_vic(dx);
 				tw <= dh[1] ? dx : t_drop(dx, t_vic(dx));
-				f_valid <= 1'b1; f_burst <= 1'b1; f_addr <= {r_addr[28:24], b_base, 5'd0}; r_size <= 2'd3;
+				f_valid <= 1'b1; f_burst <= 1'b1; f_addr <= {r_addr[28:LB+5], b_base, 5'd0}; r_size <= 2'd3;
 				n <= 7'(8 * AL); filling <= 1'b1; sfill <= 1'b0; fk <= 6'd0; taint <= 1'b0; nkill <= 1'b0; nt_ok <= 1'b0;
 				ahead <= 1'b1; bk_act <= 1'b1;
 				lb0 <= b_base; lb1 <= lb0;
@@ -454,10 +469,10 @@ module sh4_l2 #(
 			// the next of eight lines: its set's tags (read ahead; emptied by a token meanwhile), its way
 			if (f_end && ahead && !fill_last)
 			begin
-				logic [18:0] nx;
+				logic [TW-1:0] nx;
 				logic [1:0] nh;
-				nx = (nkill || tok_next) ? 19'd0 : nt;
-				nh = t_hit(nx, n_line[18:11]);
+				nx = (nkill || tok_next) ? '0 : nt;
+				nh = t_hit(nx, n_line[LB-1:11]);
 				way <= nh[1] ? nh[0] : t_vic(nx);
 				tw <= nh[1] ? nx : t_drop(nx, t_vic(nx));
 				nkill <= 1'b0;
@@ -475,10 +490,11 @@ module sh4_l2 #(
 		begin
 			st <= S_IDLE; f_valid <= 1'b0; o_valid <= 1'b0; wb <= 3'd0; u_pend <= 1'b0; filling <= 1'b0; ahead <= 1'b0;
 			sw_on <= 1'b1; sw_i <= 11'd0; taint <= 1'b0; kill <= 1'b0; dis_q <= 1'b0; sfill <= 1'b0;
-			bk_act <= 1'b0; nt_ok <= 1'b0; tconf <= 1'b0; lb0 <= 19'd0; lb1 <= 19'd0;
+			bk_act <= 1'b0; nt_ok <= 1'b0; tconf <= 1'b0; lb0 <= '0; lb1 <= '0;
 		end
 	end
 
+	assign dbg_bk = bk_act;
 	always_ff @(posedge clk)
 		dbg_ev <= {(st == S_LOOK && !look_wait && !r_burst && !hit), (st == S_LOOK && !look_wait && !r_burst && hit),
 			(st == S_LOOK && !look_wait && r_burst && !hit), (st == S_LOOK && !look_wait && r_burst && hit), tok_take && !sw_on};

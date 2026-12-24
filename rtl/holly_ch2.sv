@@ -16,6 +16,16 @@
 // path, of the destination) into a 32-beat FIFO. The FIFO path reads ahead while the stream drains; the texture path
 // reads a chunk, then writes it as one burst (twice its beats on the 32-bit path, each beat one longword in its bank's
 // half), then goes on.
+//
+// The PVR DMA (Holly's SB_PDST, as Flycast's do_pvr_dma, pvr_sb_regs.cpp) runs on the same texture path: SB_PDLEN bytes
+// between main RAM at SB_PDSTAR and video memory at SB_PDSTAP (0x04/0x06...: the 64-bit path, 0x05/0x07...: the 32-bit
+// path), into video memory when SB_PDDIR is 0 and back into main RAM when it is 1: then a chunk is read from video
+// memory (on the 32-bit path one longword a beat, from its bank's half, two of them packed into each beat of main RAM)
+// and written to main RAM as one burst. As Flycast: DMAOR must read 0x8201 (else nothing at all, SB_PDST stays 1),
+// SB_PDEN is not looked at, and the done is SB_PDST 0 and ISTNRM bit 11 (pd_done); the DMAC's channel 0 is not
+// touched here (Flycast sets its SAR0, TE and DMATCR0; Trigger Heart Exelica, the one game known to use it, never
+// reads them). A start that comes while the other kind runs waits for it. Trigger Heart Exelica copies its last
+// picture back into main RAM this way at the end of its demo (2026-12-22: it waited there for the done forever).
 `default_nettype none
 module holly_ch2
 	import aw_pkg::*;
@@ -37,6 +47,14 @@ module holly_ch2
 	output logic [31:0] stat_end,       // SB_C2DSTAT after the transfer (with done)
 	output logic [31:0] moved,          // bytes (with done)
 	output logic        busy,
+
+	// the PVR DMA: holly_sb's SB_PDST start and SB_PDSTAP, SB_PDSTAR, SB_PDLEN, SB_PDDIR; its done (one clock)
+	input  logic        pd_start,
+	input  logic [24:5] pdstap,
+	input  logic [24:5] pdstar,
+	input  logic [23:5] pdlen,
+	input  logic        pddir,
+	output logic        pd_done,
 
 	// the YUV converter's registers (holly_pvr: TA_YUV_TEX_BASE, TA_YUV_TEX_CTRL's sizes, a start over) and its count
 	// and done (TA_YUV_TEX_CNT; ISTNRM bit 6, one clock): the NAOMI only
@@ -87,7 +105,12 @@ module holly_ch2
 	wire  [5:0]  fn = fwp - frp;        // beats in the FIFO
 	logic        half;                 // FIFO path: the high longword of the head beat is next; T32: the same, written
 	logic [5:0]  wleft;                 // texture path: beats of the write burst still to give
-	logic [5:0]  cbeats;                // texture path: source beats of the chunk
+	logic [5:0]  cbeats;                // texture path: source beats of the chunk (back into main RAM: its beats)
+	logic        c2_go, pd_go;          // a start not yet taken
+	logic        pv;                    // this transfer is the PVR DMA
+	logic        rev;                   //   from video memory back into main RAM (SB_PDDIR 1)
+	logic        rhalf;                 // rev on the 32-bit path: a beat's longword is waiting for its pair in rlo
+	logic [31:0] rlo;
 
 	// the burst that may be asked for next: up to 16 beats, within the source's 128-byte line (and the destination's)
 	logic [4:0] n_src, n_dst, n_go;
@@ -107,6 +130,11 @@ module holly_ch2
 
 	wire rd_take = m_rd && !m_busy;
 	wire wr_take = m_we && !m_busy;
+	// the beats pending next: less the one coming, and plus a burst if it is taken. Both sums are made and the take
+	// (the arbiter's busy, from every master's request) only chooses between them: with the take before the sum's carry
+	// chain this was the system clock's slowest path in fits such as ky14 (cart DMA's state -> pend, -0.294 ns)
+	wire [5:0] pend_rv = pend - {5'd0, m_rvalid};
+	wire [5:0] pend_tk = pend_rv + {1'b0, n_q};
 	wire pop_ta = (st == S_FIFO) && ta_valid && ta_ready;
 	wire [63:0] head = fm[frp[4:0]];
 
@@ -162,6 +190,21 @@ module holly_ch2
 
 	assign busy = (st != S_IDLE);
 
+	// the texture path's place in video memory: the 64-bit path's word, or the 32-bit path's longword's word (its
+	// bank's half: dst_w[20])
+	logic [25:0] v_addr;
+	always_comb
+		if (path == P_T64)
+			v_addr = VRAM_BASE + 26'(dst_w[VRAM_W-1:0]);
+		else
+`ifdef NAOMI
+			v_addr = VRAM_BASE + {5'd0, dst_w[21], dst_w[19:0]};    // o[23] the upper 8 MB, o[22] the bank
+`else
+			v_addr = VRAM_BASE + {6'd0, dst_w[19:0]};
+`endif
+	wire [31:0] r_lw = dst_w[20] ? m_rdata[63:32] : m_rdata[31:0];   // rev, 32-bit path: the longword a beat brings
+	wire        r32 = rev && (path == P_T32);
+
 	always_comb
 	begin
 		m_rd = 1'b0; m_we = 1'b0;
@@ -170,20 +213,23 @@ module holly_ch2
 		m_wdata = head;
 		m_be = 8'hFF;
 		case (st)
-			S_FIFO, S_TRD: m_rd = rq;
+			S_FIFO: m_rd = rq;
+			S_TRD:
+			begin
+				m_rd = rq;
+				if (rev) m_addr = v_addr;
+			end
 			S_TWR:
 			begin
 				m_we = 1'b1;
-				m_burst = (path == P_T32) ? {2'd0, cbeats} << 1 : {2'd0, cbeats};
-				if (path == P_T64)
-					m_addr = VRAM_BASE + 26'(dst_w[VRAM_W-1:0]);
+				m_burst = (path == P_T32 && !rev) ? {2'd0, cbeats} << 1 : {2'd0, cbeats};
+				if (rev)
+					;                                                   // main RAM, the head beat whole
+				else if (path == P_T64)
+					m_addr = v_addr;
 				else
 				begin
-`ifdef NAOMI
-					m_addr = VRAM_BASE + {5'd0, dst_w[21], dst_w[19:0]};    // o[23] the upper 8 MB, o[22] the bank
-`else
-					m_addr = VRAM_BASE + {6'd0, dst_w[19:0]};
-`endif
+					m_addr = v_addr;
 					m_wdata = half ? {head[63:32], head[63:32]} : {head[31:0], head[31:0]};
 					m_be = dst_w[20] ? 8'hF0 : 8'h0F;
 				end
@@ -200,12 +246,15 @@ module holly_ch2
 `endif
 			default: ;
 		endcase
-		if (st == S_FIFO || st == S_TRD) m_burst = {3'd0, n_q};
+		if (st == S_FIFO || st == S_TRD) m_burst = r32 ? {2'd0, n_q, 1'b0} : {3'd0, n_q};
 	end
 
 	always_ff @(posedge clk)
 	begin
 		done <= 1'b0;
+		pd_done <= 1'b0;
+		if (start) c2_go <= 1'b1;
+		if (pd_start) pd_go <= 1'b1;
 		n_q <= n_go;
 		settle <= rd_take || (st == S_IDLE) || (st == S_TWR);
 		// the request, a register (it went into the arbiter's choice of master, which decides every master's busy)
@@ -214,8 +263,21 @@ module holly_ch2
 			rq <= (rd_left != 22'd0) && ((st == S_FIFO) ? ({1'b0, fn} + {1'b0, pend} + {2'd0, n_q} <= 7'd32) : (pend == 6'd0));
 		if (m_rvalid)
 		begin
-			fm[fwp[4:0]] <= m_rdata;
-			fwp <= fwp + 6'd1;
+			if (!r32)
+			begin
+				fm[fwp[4:0]] <= m_rdata;
+				fwp <= fwp + 6'd1;
+			end
+			else
+			begin
+				rhalf <= !rhalf;
+				if (!rhalf) rlo <= r_lw;
+				else
+				begin
+					fm[fwp[4:0]] <= {r_lw, rlo};
+					fwp <= fwp + 6'd1;
+				end
+			end
 		end
 `ifdef NAOMI
 		yuv_done <= 1'b0;
@@ -240,8 +302,10 @@ module holly_ch2
 `endif
 		case (st)
 			S_IDLE:
-				if (start)
+				if (c2_go || start)
 				begin
+					c2_go <= 1'b0;
+					pv <= 1'b0; rev <= 1'b0;
 					len <= {8'd0, c2dlen[23:5], 5'd0};
 					stat0 <= c2dstat;
 					src_w <= {sar2[SRCW+2:5], 2'b00};
@@ -277,6 +341,30 @@ module holly_ch2
 						st <= (c2dlen[23:5] == 19'd0) ? S_END : S_TRD;
 					end
 				end
+				else if (pd_go)
+				begin
+					pd_go <= 1'b0;
+					pv <= 1'b1; rev <= pddir;
+					len <= {8'd0, pdlen, 5'd0};
+					src_w <= {pdstar[SRCW+2:5], 2'b00};
+					rd_left <= {1'b0, pdlen, 2'd0};
+					half <= 1'b0; rhalf <= 1'b0;
+					fwp <= 6'd0; frp <= 6'd0; pend <= 6'd0;
+					if (!pdstap[24])
+					begin
+						path <= P_T64;
+						dst_w <= {1'b0, pdstap[DSTW+1:5], 2'd0};
+					end
+					else
+					begin
+						path <= P_T32;
+						dst_w <= {pdstap[DSTW+1:5], 3'd0};
+					end
+					if ((dmaor & 32'hFFFF8201) != 32'h0000_8201)
+						;                                           // as Flycast: nothing at all
+					else
+						st <= (pdlen == 19'd0) ? S_END : S_TRD;
+				end
 			S_FIFO:
 			begin
 				if (rd_take)
@@ -284,7 +372,7 @@ module holly_ch2
 					src_w <= src_w + SRCW'(n_q);
 					rd_left <= rd_left - {17'd0, n_q};
 				end
-				pend <= pend + (rd_take ? {1'b0, n_q} : 6'd0) - {5'd0, m_rvalid};
+				pend <= rd_take ? pend_tk : pend_rv;
 				if (step)
 				begin
 					half <= !half;
@@ -303,7 +391,7 @@ module holly_ch2
 `ifdef NAOMI
 			S_YOUT:
 			begin
-				pend <= pend - {5'd0, m_rvalid};
+				pend <= pend_rv;
 				case (yph)
 					2'd0:
 						if (pend == 6'd0 && !m_rvalid)
@@ -357,18 +445,18 @@ module holly_ch2
 			S_TRD:
 				if (rd_take)
 				begin
-					src_w <= src_w + SRCW'(n_q);
+					if (!rev) src_w <= src_w + SRCW'(n_q);
 					rd_left <= rd_left - {17'd0, n_q};
-					pend <= {1'b0, n_q};
+					pend <= r32 ? {n_q, 1'b0} : {1'b0, n_q};
 					cbeats <= {1'b0, n_q};
 					st <= S_TWAIT;
 				end
 			S_TWAIT:
 			begin
-				pend <= pend - {5'd0, m_rvalid};
+				pend <= pend_rv;
 				if (pend == 6'd1 && m_rvalid)
 				begin
-					wleft <= (path == P_T32) ? cbeats << 1 : cbeats;
+					wleft <= (path == P_T32 && !rev) ? cbeats << 1 : cbeats;
 					half <= 1'b0;
 					st <= S_TWR;
 				end
@@ -376,7 +464,7 @@ module holly_ch2
 			S_TWR:
 				if (wr_take)
 				begin
-					if (path == P_T64)
+					if (path == P_T64 || rev)
 						frp <= frp + 6'd1;
 					else
 					begin
@@ -387,12 +475,14 @@ module holly_ch2
 					if (wleft == 6'd1)
 					begin
 						dst_w <= dst_w + ((path == P_T32) ? DSTW'(cbeats) << 1 : DSTW'(cbeats));
+						if (rev) src_w <= src_w + SRCW'(cbeats);
 						st <= (rd_left == 22'd0) ? S_END : S_TRD;
 					end
 				end
 			S_END:
 			begin
-				done <= 1'b1;
+				done <= !pv;
+				pd_done <= pv;
 				moved <= len;
 				case (path)
 					P_T64: stat_end <= 32'hA400_0000 + {8'd0, stat0[23:5], 5'd0} + len;
@@ -406,6 +496,7 @@ module holly_ch2
 		if (rst)
 		begin
 			st <= S_IDLE;
+			c2_go <= 1'b0; pd_go <= 1'b0; pv <= 1'b0; rev <= 1'b0; rhalf <= 1'b0;
 			fwp <= 6'd0; frp <= 6'd0; pend <= 6'd0;
 `ifdef NAOMI
 			yi <= '0; ycnt <= '0; yblocks <= '0; yph <= 2'd0;

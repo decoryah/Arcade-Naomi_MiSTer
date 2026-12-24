@@ -29,6 +29,10 @@ module aica_vregs (
     output logic signed [12:0] q,
     output logic [31:0] feg_rate [0:3],  // attack, decay 1, decay 2, release
     output logic [12:0] flv [0:4],
+    // the rates of the envelopes' states now (2026-12-19, room: one table and one key scaling each, the rate's 5 bits
+    // picked first; the voice engine used the four of each by state)
+    input  logic [1:0]  aeg_st, feg_st,
+    output logic [31:0] aeg_r, feg_r,
     output logic [9:0]  att_l, att_r, att_d,
     output logic [3:0]  isel
 );
@@ -98,6 +102,13 @@ module aica_vregs (
         feg_rate[2] = aeg_dsr(eff(r[17][12:8]));    // FD2R
         feg_rate[3] = aeg_dsr(eff(r[17][4:0]));     // FRR
         begin
+            logic [4:0] ac, fc;
+            ac = (aeg_st == 2'd0) ? r[4][4:0] : (aeg_st == 2'd1) ? r[4][10:6] : (aeg_st == 2'd2) ? r[4][15:11] : r[5][4:0];
+            aeg_r = (aeg_st == 2'd0) ? aeg_att(eff(ac)) : aeg_dsr(eff(ac));
+            fc = (feg_st == 2'd0) ? r[16][12:8] : (feg_st == 2'd1) ? r[16][4:0] : (feg_st == 2'd2) ? r[17][12:8] : r[17][4:0];
+            feg_r = aeg_dsr(eff(fc));
+        end
+        begin
             logic [9:0] full, pan;
             full = (voff ? 10'd0 : {2'd0, tl}) + {2'd0, send(r[9][11:8])};
             pan  = full + {2'd0, send(~r[9][3:0])};
@@ -119,13 +130,15 @@ module aica_vregs (
             start = 10'(({2'd0, g} - 10'd1) << 2) + 10'(g) * 10'({1'b0, m} + 3'd1);
         end
     end
+    // the noise wave: the low byte of s * 0x41C64E6D + 0x3039, which is the low byte of s * 0x6D + 0x39 (a low byte
+    // depends on the low bytes only), as 8-bit shifts and adds (2026-12-18, timing: the 32-bit multiply sat in a DSP
+    // block, ~7 ns of the pitch LFO's path from the voice's registers to plfo_scale's table)
     function automatic [7:0] wave(input logic [1:0] ws, input logic [7:0] s);
-        logic [31:0] t;
         case (ws)
             2'd0: wave = s;
             2'd1: wave = s[7] ? 8'd255 : 8'd0;
             2'd2: wave = {(s[6:0] ^ (s[7] ? 7'h7f : 7'h00)), 1'b0};
-            default: begin t = {24'd0, s} * 32'h41C64E6D + 32'h3039; wave = t[7:0]; end
+            default: wave = 8'({s[1:0], 6'd0} + {s[2:0], 5'd0} + {s[4:0], 3'd0} + {s[5:0], 2'd0} + s + 8'h39);
         endcase
     endfunction
     always_comb begin

@@ -25,6 +25,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/int_pipe_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fpu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_fvec.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4_dpu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cpu_bus_if.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/agu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sh4/cache.sv
@@ -52,6 +53,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/ta_fifo.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/holly_pvr.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vram_snap.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/dbg_log.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pic_log.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_lb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_wcomb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw2d_tex.sv

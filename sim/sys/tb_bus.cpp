@@ -5,6 +5,8 @@
 // mirrors, the BIOS read only, a register stub, FSCA's sine within 2^-20, nothing elsewhere), what reaches the TA FIFO
 // and in what order, what the register devices are given, and what ends up in DDR3.
 // Build and run: run_bus.sh [transactions] [cpu period ps] [system period ps]
+// NAOMI (VDEFS=+define+NAOMI, 2026-12-16): the NAOMI build of the cache and the bus, main RAM's 32 MB (and its mirrors over
+// area 3) alone, with the other masters' writes there; the BIOS for the reads that order the rest.
 #include "Vtb_bus_top.h"
 #include "verilated.h"
 #include "ddr3port.h"
@@ -32,7 +34,16 @@ static uint32_t rng = 4242;
 static uint32_t rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 
 static const u64 W0 = 0x20000000;
+#ifdef NAOMI
+#ifdef AW_MAIN_SDRAM
+#error "the NAOMI mode has main RAM in DDR3"
+#endif
+static const u64 MAIN = 0x38000000, VRAM = 0x3A000000, SND = 0x3B000000, BIOS = 0x3B800000, SRAM = 0x3BA00000;
+static const u32 MMASK = 0x1ffffff;     // main RAM: 32 MB
+#else
 static const u64 MAIN = 0x38000000, VRAM = 0x39000000, SND = 0x39800000, BIOS = 0x39A00000, SRAM = 0x39A20000;
+static const u32 MMASK = 0xffffff;
+#endif
 
 static void fail(const char *fmt, u32 a, u32 b, u32 c)
 {
@@ -49,6 +60,11 @@ static Kind where(u32 a, u64 &ba, int &dev)
 	a &= 0x1fffffff;
 	dev = -1;
 	const u32 area = a >> 26;
+#ifdef NAOMI
+	if (area == 3) { ba = MAIN + (a & MMASK); return K_DDR; }
+	if (area == 0 && (a & 0x1ffffff) < 0x200000) { ba = BIOS + (a & 0x1fffff); return K_ROM; }
+	return K_NONE;
+#endif
 	if (area == 0)
 	{
 		const u32 o = a & 0x1ffffff;
@@ -211,12 +227,16 @@ static u32 pickAddr()
 	static int wdir = -32;              // the walk's direction: down (reading down) or up (reading on)
 	if (l2mode && (int)(rnd() % 3) < (l2mode == 2 ? 2 : 1))   // (mode 2: two thirds walk)
 	{
-		if (rnd() % 200 == 0) { walk = 0x8C000000 | (rnd() & 0xffffe0); wdir = (rnd() & 1) ? 32 : -32; }
-		walk = ((walk + wdir) & 0x00ffffe0) | 0x8C000000;
+		if (rnd() % 200 == 0) { walk = 0x8C000000 | (rnd() & MMASK & ~31u); wdir = (rnd() & 1) ? 32 : -32; }
+		walk = ((walk + wdir) & MMASK & ~31u) | 0x8C000000;
 		return walk | (rnd() & 0x1c);
 	}
 	// l2mode: half of the rest in a few lines of main RAM, under four tags and the mirrors
 	if (l2mode && (rnd() & 1)) return ((rnd() & 1) ? 0x8C000000 : 0xAC000000) | ((rnd() & 3) << 24) | ((rnd() % 3 == 0) << 17) | (rnd() & 0x1ff) | ((rnd() % 9 == 0) << 23);
+#ifdef NAOMI
+	if (rnd() & 1) return 0x8C000000 | (rnd() & MMASK);                    // main RAM, cached
+	return 0xAC000000 | (rnd() & 0x3ffffff);                               // main RAM and mirrors
+#endif
 	switch (rnd() % 12)
 	{
 	case 0: return 0x8C000000 | (rnd() & 0xffffff);                       // main RAM, cached

@@ -5,8 +5,8 @@
 # model's lists) the pictures are compared byte for byte. Both benches must be built (run.sh, run_lb.sh).
 set -u
 OUT=$1; REF=${2:-}
-B=~/build_naomi/aw2d/Vaw2d_core
-L=~/build_naomi/aw2d_lb/Vaw2d_lb
+B=${CORE:-~/build_naomi/aw2d/Vaw2d_core}
+L=${LBB:-~/build_naomi/aw2d_lb/Vaw2d_lb}
 mkdir -p "$OUT"
 n=0; ok=0; same=0
 for d in ${DUMPS:-~/awprof/dumps}/*.dump*.bin; do

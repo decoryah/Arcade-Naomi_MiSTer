@@ -148,9 +148,11 @@ module aw2d_ddrarb #(
 		ddr_burst = o_burst;
 		ddr_din = o_din;
 		ddr_be = o_be;
-		m_busy = '1;
-		if (do_rd || do_wr || do_wb)
-			m_busy[sel] = 1'b0;
+		// busy low for the master taken. A read's and a write's apart, the read's with its own request (which rsel implies):
+		// a master that only writes has then no path from the choice of reader (the vblank copy's state and the CPU bus's
+		// address through it into the list builder's queue missed by 0.076 ns, build cb14, 2026-12-20)
+		for (int i = 0; i < N; i++)
+			m_busy[i] = !((do_rd && m_rd[i] && rsel == MW'(i)) || ((do_wr || do_wb) && wown == MW'(i)));
 		w_take = do_wr || do_wb;
 		w_own = N'(1) << wown;
 

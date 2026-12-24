@@ -1215,3 +1215,91 @@ routing: the FCMP is gone from the worst paths. **`s30c`** (seed 9, the fitter o
 and the system clock by 0.15 ns) **meets every clock**: CPU +0.020 ns, system +0.192 ns, every hold positive, 39,487
 ALMs. On the MMS2 all 33 games ran at 115.7 MHz through the whole check (main RAM changing in each, no freeze, no black
 screen; `work/board/s30c_log_nb.txt`): the first release, with `Naomi.qsf` / `Naomi.sdc` set to rebuild it.
+
+## Speed work: FDIV with multipliers, FIPR beside the main unit; FMAC's zero sign (2026-12-15)
+
+Measured on four recordings of 4 million instructions each, from 3D scenes (Power Stone 2 and Giga Wing 2 in play,
+Capcom vs. SNK's title, Toy Fighter's fight; the recorder's `work/fx/mktrace.sh` picks the state with the most
+geometry), `tb_trace -stall -fnear`, memory at a clock. Every recording passes at every step.
+
+- **FDIV in 8 clocks (2cb5dcd, the Atomiswave core's b2168f5).** The divider's quotient from a reciprocal table and two
+  Goldschmidt steps on multipliers, the restoring division's quotient and remainder bit for bit: FDIV 8 clocks by `go`
+  (17 before), FSRRA 39 (47). `tb_fpu` 0 differences in both rounding modes. Clocks: Power Stone 2 -2.04%, Giga Wing 2
+  -2.17%, CvS -2.5%, Toy Fighter -0.76%. Its cost by yosys (the divider alone): 6 multipliers (1 before), one M10K for
+  the table, +95 LUTs, +157 registers.
+- **FIPR beside the main unit (0f38c4f).** FIPR ran in the main unit (`sh4_fpu.sv` took it to `sh4_fvec.sv` and
+  waited in its `S_VEC`), so the scalar arithmetic behind it waited in MA for its 9 clocks. The plan was to let a
+  FIPR start while the one before it runs; but the recordings almost never have two FIPRs close together (Toy
+  Fighter 92 times one instruction apart, none dependent): the next arithmetic is a scalar one 2-9 instructions on,
+  and the FIPR's result is first read 4-12 on. So what was held up was the scalar work. Now `vstart` starts the FIPR
+  in `sh4_fvec` without the state machine, into a background slot of its own (`bgv_*`, as the divider's `bgd_*`),
+  its result waiting in `sh4_fvec`'s result register; the main unit runs on beside it. A FIPR waits for an older
+  background result only where that is one of its FVn / FVm registers, either bank (`fv_hit`), or an FTRV's (whose
+  rows would land nowhere behind its start), and for its own slot; every other operation waits only while it names
+  the FIPR's register (`vec_cf`, as `div_cf`), FTRV for the slot. The register is written in a clock the odd half is
+  free (FR n+3 is odd; after WB, the main unit's and the divider's results); its readers in ID and MA wait for that
+  (no forward). Clocks against FDIV: Power Stone 2 -0.79%, Giga Wing 2 -2.29%, CvS -0.16%, Toy Fighter -0.42% (with
+  the FIPR waiting for any older result, as before: -0.45, -1.80, -0.01, -0.35%). What a FIPR still waits for, in
+  clocks: the slot (another FIPR) 0, 0, 0 and 736; its own operands 1,009, 60,171, 12,058 and 13,085; another
+  operation for the FIPR's result 2,415, 23,336, 0 and 16,518 (Power Stone 2, Giga Wing 2, CvS, Toy Fighter): a
+  second slot, two FIPRs in `sh4_fvec` at once, would gain nothing. `tb_fpu` runs FIPR through `vstart`
+  (`fpu_pair.sv`): 0 differences. The trace bench must know the slot (`bgv_busy`, `bgv_dst`): without it, it checks a
+  FIPR's register at its retirement, before the result is there, and stops at the first FIPR.
+- **FMAC's zero sign (a94f42c).** A zero product plus a zero FRn gave IEEE's sum of zeros (+0 unless both are -0).
+  Flycast gives -0 for `FMAC FR0,FR5,FR3` with FR5 = +0 and FR3 = 0x80000001 (a denormal: zero, FPSCR.DN = 1): CvS
+  0C123AE4, Toy Fighter 0C08F3D4, Power Stone 2 0C17E454. The programming manual's pseudocode gives every zero sum
+  sign(FR0) ^ sign(FRm) ^ sign(FRn), which is -0 there; but its own table of FMAC's special cases gives IEEE's sum.
+  Of the 17 zero sums on the CvS and Toy Fighter recordings, Flycast gives IEEE's in all 11 with an exact zero FRn
+  (the XOR rule would put those 11 wrong to set the 6 denormal ones right). The one rule that fits all 17: FRn a
+  denormal keeps its own sign, else IEEE's. That is the core's now (`sh4_fpu.sv`; `tb_fpu`'s reference the same:
+  168 of 200,000 FMACs differ against the rule before). Of the differences from Flycast that `-fnear` takes as equal,
+  CvS's recording has none left (2 before), Toy Fighter's 19 of 23 (all one unit in the last bit).
+
+## Room and the running T: FDIV back to two bits a clock, one adder (2026-12-15/16)
+
+The 2026-12-15 work's builds all missed timing at 97-99% (`docs/naomi.md`, builds `fx1`-`fz9`). The owner
+(2026-12-16): "try without FDIV", 125 MHz back (as Clock's fifth choice, `docs/naomi.md`), and room first, for all of
+it to meet timing.
+
+- **The T base without the FCMP's (f12be1a, the Atomiswave core's b3bb348).** `fx1` (a94f42c) missed the CPU clock by
+  0.683 ns, 123 of its 168 failing paths from `fpscr_r[21]` (the FPU register file's read address) through the FCMP's
+  operand and compare (`fcmp_t`) and two gates more into `t_pre`. `t_base` took a byte RMW's T from
+  `ma_result.t_data`, which holds an FCMP's T too, so `fcmp_t` reached `r_t` that way as well; it takes `rmw_t` now,
+  the same value without the FCMP's (a byte RMW is never an FCMP).
+- **FDIV back to two quotient bits a clock (96fdb9b, reverting 2cb5dcd).** Against `t49` the 8-clock divider was
+  313 ALMs, 460 LUTs and 6 DSP blocks of `u_fdiv` (1 DSP block -> 7) in `fy5`, for 0.25-2.1% fewer clocks. The four
+  recordings at c92dbe2 (FDIV in -> out): Power Stone 2 6,438,862 -> 6,537,211 clocks (+1.53%), Giga Wing 2
+  6,282,648 -> 6,298,241 (+0.25%), CvS 6,166,329 -> 6,298,032 (+2.14%), Toy Fighter 5,975,601 -> 6,006,571
+  (+0.52%). `tb_fpu` on the FPU without it: all 13 operations, 200,000 cases each in both rounding modes, 0 differ;
+  FDIV at most 18 clocks (17 by `go`), FSRRA 48, FIPR 9, FTRV 13; 324,947 cancelled operations, 0 wrong. FIPR's slot
+  and FMAC's zero sign stay.
+- **The running T's late values at `r_t`'s input (7e92e0f).** f12be1a's builds still missed on paths into `r_t` and
+  `r_t_agu`: an FCMP's operands through `fcmp_t`, or a forwarded operand through an EX compare (`t_mag`, `t_ex_rest`),
+  then the rail's `t_pre_r`, the rail choice (`t_pre`) and `r_t_d`. Each advance rail now makes only a two-bit choice
+  from its early terms (`t_sel`: EX's magnitude compare, EX's other T, an FCMP's, the rest) and carries the rest's own
+  value (`t_base`); the three late values are chosen once, at the register's input. Equal case by case to the old
+  `t_mag_we ? t_mag : t_pre`. DT's T is Rn == 1 in place of (Rn - 1) == 0, off the adder's carry chain (`fx2`'s worst
+  CPU path: a forwarded operand through the adder into `r_t`).
+- **One adder for the ALU, one for DIV1 (34b61f4).** HS3 made each carry instruction's sum twice, for T 0 and 1, when
+  T came late through a forward (it is a register, `r_t`, now), and ADD, SUB, NEG and DT apart: ten 32- and 33-bit
+  adders and a multiplexer after them, four for DIV1. Now x + y + c, the addends chosen per bit inside the adder's
+  LUTs (x Rn, or ~Rm for NEG and NEGC; y Rm, ~Rm, 0 or all ones; c 0, 1, T or !T); DIV1 is (Rn << 1 | T) + (Rm or ~Rm)
+  + (0 or 1). yosys on the block alone (`synth_intel_alm`): 299 adder cells and 228 LUTs before, 68 and 146 after.
+  Its SAT miter proves the two blocks equal for every input (and fails on a planted NEGC carry error).
+
+Checks, at 7e92e0f and again at 34b61f4: the four 3D recordings pass with the same clocks as c92dbe2; the 32
+Atomiswave recordings (`~/awprof/sh4t`, `tb_trace`) give c92dbe2's results line for line, clocks too (27 run to their
+end, the other 5 stop where they have stopped since before this work: two at instruction 14, one at an exception, two
+on the store queue's transfers); HS3's `cpu_core_tb` passes, 122 tests.
+
+## FDIV in 8 clocks again (2026-12-19)
+
+The owner (2026-12-19), once the room changes of 12-17 had brought `lf14` to 93% of the ALMs: the 8-clock FDIV back in
+(reverting 96fdb9b). `sh4_fpu.sv` differs from the Atomiswave core's now only by FIPR's slot and round toward zero; the
+smaller shifters of fa8438f stay (they are beside this divider in the Atomiswave core too). Expected cost, from `fy5`:
+313 ALMs, 6 DSP blocks and an M10K for the table. `tb_fpu`: all 13 operations, 200,000 cases each in both rounding
+modes, and FDIV and FSRRA 2,000,000 each, FSQRT and FTRC 1,000,000 each with other seeds: 0 differ, FDIV at most 9
+clocks (8 by `go`), FSRRA 40. HS3's `cpu_core_tb`: 122 tests pass. The 40 Atomiswave recordings (`~/awprof/sh4t`,
+`sh4h`), 7802505 against this: the same results, 0.25% fewer clocks together and at most 1.7% (Dolphin Blue, Knights of
+Valour; they divide little), none slower; the five that stop do so at the same instructions as before. The four 3D
+recordings of 2026-12-15 are deleted: their gain with FDIV alone was 0.8-2.5%.

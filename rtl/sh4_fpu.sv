@@ -14,7 +14,7 @@
 // for a pipeline that throws the instruction away (an exception or interrupt ahead of it). The unit latches its
 // operands and op in every idle clock and works from the latch: after start it begins a clock later, after go (the
 // operands and op of this operation presented in the clock before as well, the unit idle in both) at once. Clocks from
-// go to done: compares and FTRC 1; mul and float 2; add and sub 4; fmac 4, or 5 when the exponents leave the order open; div 17 (two bits a clock); sqrt 30; from
+// go to done: compares and FTRC 1; mul and float 2; add and sub 4; fmac 4, or 5 when the exponents leave the order open; div 8 (multipliers: below); sqrt 30; from
 // start one more. go is for the scalar operations (FIPR and FTRV take start) and may come with a cancel. The steps after the
 // arithmetic: the leading zeros counted and shifted out in one clock, the rounding in the next (the first two were a
 // clock each, and a clock before them did nothing but for the square root, when this was to close at 90 MHz alone).
@@ -28,8 +28,17 @@
 // FIPR FVm,FVn (fvn . fvm) and FTRV XMTRX,FVn (xmtrx x fvn; xmtrx the other bank, column-major, XF0-3 the first column)
 // go to sh4_fvec.sv, which computes them as the chip does, bit for bit (2026-11-29; they followed Flycast's double
 // precision sums before, 26 and 89 clocks): FIPR's result is res, FTRV's four res4 (FR n+0 in bits 31:0), kept until the
-// next FTRV. Clocks, at most: fsrra 47, fipr 10, ftrv 13; division takes two quotient bits a clock (sim/sh4/tb_fpu.cpp
-// checks them all).
+// next FTRV. Clocks, at most: fsrra 39, fipr 10, ftrv 13 (sim/sh4/tb_fpu.cpp checks them all).
+// FIPR beside the scalar operations (2026-12-15): vstart starts a FIPR in sh4_fvec without the unit's state machine
+// (int_pipe.sv's bgv_*), so that a scalar operation may run while the FIPR does; its result comes as vdone and vres,
+// vres held until the next FIPR or FTRV. vcancel drops it, and cancel leaves it alone while vbusy says one is there
+// (no FTRV runs then: int_pipe.sv starts neither FIPR nor FTRV while one is).
+// Division (2026-12-12 on the Atomiswave core, 2026-12-15 here; it took two quotient bits a clock, 17 clocks): the 28
+// quotient bits q = (mb << 27) / ma and the remainder are the same as the restoring division's, found with multipliers:
+// a reciprocal of ma from a table (10 bits), two Goldschmidt steps on the quotient (n * x, then twice n += n * d, d the
+// divisor's distance from one, squared for the second), which leaves q within one of the true quotient; then the
+// remainder mb << 27 - q * ma (its low 27 bits) says which way to move it, and whether anything is left (the sticky
+// bit). The Atomiswave repository's work/fdiv/fdivm.c is this arithmetic in C against integer division.
 // Round toward zero (2026-12-05): rz (FPSCR.RM = 1, Toukon Retsuden 4 keeps FPSCR at 0x00040001) truncates every
 // rounded result, and an overflow gives the largest finite number of its sign instead of infinity (as the PC's SSE
 // arithmetic in that mode, which Flycast uses, and sh4_fvec.sv). It is taken with the operands (rz_l, in every
@@ -48,6 +57,11 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 	input  logic        byp_a, byp_b, byp_c,  // take that operand from res (the last result) instead of the latch
 	input  logic [127:0] fvn, fvm,      // FIPR / FTRV: FVn (FR n+0 in bits 31:0) and FVm
 	input  logic [511:0] xmtrx,         // FTRV: XF0-XF15 (XF0 in bits 31:0)
+	input  logic        vstart,         // a FIPR beside the scalar operations (op FIPR, fvn and fvm with it)
+	input  logic        vcancel,        // drops that FIPR (or one starting in the same clock)
+	input  logic        vbusy,          // that FIPR is running or its result waits: cancel is not for it
+	output logic        vdone,
+	output logic [31:0] vres,
 	output logic        busy,
 	output logic        done /*verilator public_flat_rd*/,
 	output logic [31:0] res /*verilator public_flat_rw*/,   // the float result, or FTRC's integer (the trace bench
@@ -73,7 +87,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 	endfunction
 
 	// ---------------------------------------------------------------- state
-	typedef enum logic [4:0] { S_IDLE, S_START, S_ALIGN, S_ADD, S_SUM, S_NORM, S_LZ, S_SHIFT, S_ROUND, S_DIV, S_SQRT, S_DONE,
+	typedef enum logic [4:0] { S_IDLE, S_START, S_ALIGN, S_ADD, S_SUM, S_NORM, S_LZ, S_SHIFT, S_ROUND, S_DIV, S_DIV2, S_DIV3, S_DIV4, S_DIV5, S_DIV0, S_SQRT, S_DONE,
 	                           S_VEC } st_t;
 	st_t         st;
 	logic [3:0]  o;
@@ -100,9 +114,15 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 	logic [50:0] xm, ym, ya;            // ya: ym aligned to xm
 	// division and square root
 	logic [5:0]  it;
-	logic [53:0] dq;                    // remainder / radicand window
+	logic [23:0] dq;                    // the dividend's significand mb
 	logic [27:0] q;
-	logic [24:0] dd;                    // divisor
+	logic [24:0] dd;                    // divisor (ma)
+	logic [9:0]  dx;                    // its reciprocal from the table, 2^9 / (ma / 2^24) (a memory's output)
+	logic [33:0] dpn;                   // mb * x: the quotient's first value, scaled 2^33
+	logic signed [25:0] ddl;            // 2^33 - ma * x: how far the divisor times x is from one
+	logic [34:0] dn2;                   // the quotient after the first step
+	logic [17:0] de2;                   // ddl squared, scaled 2^34
+	logic signed [26:0] drr;            // mb << 27 - q * ma, before q is moved
 	logic [53:0] sr;                    // square root: the radicand, two bits a step
 	logic [26:0] sq;                    // the root so far
 	logic [28:0] srem;                  // its remainder
@@ -113,15 +133,96 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 	logic [31:0] vec_res;
 	generate if (!DIVU) begin : g_vec
 	sh4_fvec u_vec (
-		.clk(clk), .rst(rst), .start(start && st == S_IDLE && (op == FIPR || op == FTRV)), .cancel(cancel),
+		.clk(clk), .rst(rst), .start((start && st == S_IDLE && (op == FIPR || op == FTRV)) || vstart),
+		.cancel(vcancel || (cancel && !vbusy)),
 		.ftrv(op == FTRV), .rz(rz), .fvn(fvn), .fvm(fvm), .xmtrx(xmtrx),
 		.busy(), .done(vec_done), .res(vec_res), .res4(res4)
 	);
 	end else begin : g_novec
 	assign vec_done = 1'b0; assign vec_res = 32'd0; assign res4 = 128'd0;
 	end endgenerate
+	assign vdone = vec_done && st != S_VEC;    // (an FTRV's done is the state machine's)
+	assign vres  = vec_res;
 
 	assign busy = st != S_IDLE;
+
+	// division's reciprocal table: addressed in every clock by the divisor an operation starting now has (FSRRA's
+	// second half: by its root, a clock after the rounding), read in the next
+	// round(2^18 / (256 + i + 0.5)), i = the divisor's eight significand bits under the leading one; generated
+	// (work/fdiv/ed1.py; work/fdiv/fdivm.c makes the same)
+	function automatic logic [9:0] fdiv_recip(input logic [7:0] i);
+		case (i)
+			8'd0: return 10'd1022; 8'd1: return 10'd1018; 8'd2: return 10'd1014; 8'd3: return 10'd1010;
+			8'd4: return 10'd1006; 8'd5: return 10'd1002; 8'd6: return 10'd999; 8'd7: return 10'd995;
+			8'd8: return 10'd991; 8'd9: return 10'd987; 8'd10: return 10'd984; 8'd11: return 10'd980;
+			8'd12: return 10'd976; 8'd13: return 10'd973; 8'd14: return 10'd969; 8'd15: return 10'd966;
+			8'd16: return 10'd962; 8'd17: return 10'd958; 8'd18: return 10'd955; 8'd19: return 10'd952;
+			8'd20: return 10'd948; 8'd21: return 10'd945; 8'd22: return 10'd941; 8'd23: return 10'd938;
+			8'd24: return 10'd935; 8'd25: return 10'd931; 8'd26: return 10'd928; 8'd27: return 10'd925;
+			8'd28: return 10'd921; 8'd29: return 10'd918; 8'd30: return 10'd915; 8'd31: return 10'd912;
+			8'd32: return 10'd909; 8'd33: return 10'd906; 8'd34: return 10'd902; 8'd35: return 10'd899;
+			8'd36: return 10'd896; 8'd37: return 10'd893; 8'd38: return 10'd890; 8'd39: return 10'd887;
+			8'd40: return 10'd884; 8'd41: return 10'd881; 8'd42: return 10'd878; 8'd43: return 10'd875;
+			8'd44: return 10'd872; 8'd45: return 10'd869; 8'd46: return 10'd867; 8'd47: return 10'd864;
+			8'd48: return 10'd861; 8'd49: return 10'd858; 8'd50: return 10'd855; 8'd51: return 10'd853;
+			8'd52: return 10'd850; 8'd53: return 10'd847; 8'd54: return 10'd844; 8'd55: return 10'd842;
+			8'd56: return 10'd839; 8'd57: return 10'd836; 8'd58: return 10'd834; 8'd59: return 10'd831;
+			8'd60: return 10'd828; 8'd61: return 10'd826; 8'd62: return 10'd823; 8'd63: return 10'd820;
+			8'd64: return 10'd818; 8'd65: return 10'd815; 8'd66: return 10'd813; 8'd67: return 10'd810;
+			8'd68: return 10'd808; 8'd69: return 10'd805; 8'd70: return 10'd803; 8'd71: return 10'd800;
+			8'd72: return 10'd798; 8'd73: return 10'd796; 8'd74: return 10'd793; 8'd75: return 10'd791;
+			8'd76: return 10'd788; 8'd77: return 10'd786; 8'd78: return 10'd784; 8'd79: return 10'd781;
+			8'd80: return 10'd779; 8'd81: return 10'd777; 8'd82: return 10'd774; 8'd83: return 10'd772;
+			8'd84: return 10'd770; 8'd85: return 10'd768; 8'd86: return 10'd765; 8'd87: return 10'd763;
+			8'd88: return 10'd761; 8'd89: return 10'd759; 8'd90: return 10'd757; 8'd91: return 10'd754;
+			8'd92: return 10'd752; 8'd93: return 10'd750; 8'd94: return 10'd748; 8'd95: return 10'd746;
+			8'd96: return 10'd744; 8'd97: return 10'd742; 8'd98: return 10'd739; 8'd99: return 10'd737;
+			8'd100: return 10'd735; 8'd101: return 10'd733; 8'd102: return 10'd731; 8'd103: return 10'd729;
+			8'd104: return 10'd727; 8'd105: return 10'd725; 8'd106: return 10'd723; 8'd107: return 10'd721;
+			8'd108: return 10'd719; 8'd109: return 10'd717; 8'd110: return 10'd715; 8'd111: return 10'd713;
+			8'd112: return 10'd711; 8'd113: return 10'd709; 8'd114: return 10'd708; 8'd115: return 10'd706;
+			8'd116: return 10'd704; 8'd117: return 10'd702; 8'd118: return 10'd700; 8'd119: return 10'd698;
+			8'd120: return 10'd696; 8'd121: return 10'd694; 8'd122: return 10'd693; 8'd123: return 10'd691;
+			8'd124: return 10'd689; 8'd125: return 10'd687; 8'd126: return 10'd685; 8'd127: return 10'd684;
+			8'd128: return 10'd682; 8'd129: return 10'd680; 8'd130: return 10'd678; 8'd131: return 10'd677;
+			8'd132: return 10'd675; 8'd133: return 10'd673; 8'd134: return 10'd671; 8'd135: return 10'd670;
+			8'd136: return 10'd668; 8'd137: return 10'd666; 8'd138: return 10'd664; 8'd139: return 10'd663;
+			8'd140: return 10'd661; 8'd141: return 10'd659; 8'd142: return 10'd658; 8'd143: return 10'd656;
+			8'd144: return 10'd655; 8'd145: return 10'd653; 8'd146: return 10'd651; 8'd147: return 10'd650;
+			8'd148: return 10'd648; 8'd149: return 10'd646; 8'd150: return 10'd645; 8'd151: return 10'd643;
+			8'd152: return 10'd642; 8'd153: return 10'd640; 8'd154: return 10'd639; 8'd155: return 10'd637;
+			8'd156: return 10'd636; 8'd157: return 10'd634; 8'd158: return 10'd632; 8'd159: return 10'd631;
+			8'd160: return 10'd629; 8'd161: return 10'd628; 8'd162: return 10'd626; 8'd163: return 10'd625;
+			8'd164: return 10'd623; 8'd165: return 10'd622; 8'd166: return 10'd620; 8'd167: return 10'd619;
+			8'd168: return 10'd618; 8'd169: return 10'd616; 8'd170: return 10'd615; 8'd171: return 10'd613;
+			8'd172: return 10'd612; 8'd173: return 10'd610; 8'd174: return 10'd609; 8'd175: return 10'd608;
+			8'd176: return 10'd606; 8'd177: return 10'd605; 8'd178: return 10'd603; 8'd179: return 10'd602;
+			8'd180: return 10'd601; 8'd181: return 10'd599; 8'd182: return 10'd598; 8'd183: return 10'd596;
+			8'd184: return 10'd595; 8'd185: return 10'd594; 8'd186: return 10'd592; 8'd187: return 10'd591;
+			8'd188: return 10'd590; 8'd189: return 10'd588; 8'd190: return 10'd587; 8'd191: return 10'd586;
+			8'd192: return 10'd584; 8'd193: return 10'd583; 8'd194: return 10'd582; 8'd195: return 10'd581;
+			8'd196: return 10'd579; 8'd197: return 10'd578; 8'd198: return 10'd577; 8'd199: return 10'd576;
+			8'd200: return 10'd574; 8'd201: return 10'd573; 8'd202: return 10'd572; 8'd203: return 10'd570;
+			8'd204: return 10'd569; 8'd205: return 10'd568; 8'd206: return 10'd567; 8'd207: return 10'd566;
+			8'd208: return 10'd564; 8'd209: return 10'd563; 8'd210: return 10'd562; 8'd211: return 10'd561;
+			8'd212: return 10'd560; 8'd213: return 10'd558; 8'd214: return 10'd557; 8'd215: return 10'd556;
+			8'd216: return 10'd555; 8'd217: return 10'd554; 8'd218: return 10'd552; 8'd219: return 10'd551;
+			8'd220: return 10'd550; 8'd221: return 10'd549; 8'd222: return 10'd548; 8'd223: return 10'd547;
+			8'd224: return 10'd546; 8'd225: return 10'd544; 8'd226: return 10'd543; 8'd227: return 10'd542;
+			8'd228: return 10'd541; 8'd229: return 10'd540; 8'd230: return 10'd539; 8'd231: return 10'd538;
+			8'd232: return 10'd537; 8'd233: return 10'd536; 8'd234: return 10'd534; 8'd235: return 10'd533;
+			8'd236: return 10'd532; 8'd237: return 10'd531; 8'd238: return 10'd530; 8'd239: return 10'd529;
+			8'd240: return 10'd528; 8'd241: return 10'd527; 8'd242: return 10'd526; 8'd243: return 10'd525;
+			8'd244: return 10'd524; 8'd245: return 10'd523; 8'd246: return 10'd522; 8'd247: return 10'd521;
+			8'd248: return 10'd520; 8'd249: return 10'd519; 8'd250: return 10'd518; 8'd251: return 10'd517;
+			8'd252: return 10'd516; 8'd253: return 10'd515; 8'd254: return 10'd514; 8'd255: return 10'd513;
+		endcase
+	endfunction
+	generate if (DIVU) begin : g_dtab
+		always_ff @(posedge clk) dx <= fdiv_recip(st == S_DIV0 ? dd[22:15] : a_x[22:15]);
+	end else begin : g_nodtab
+		assign dx = 10'd0;
+	end endgenerate
 
 
 	// ---------------------------------------------------------------- normalise: leading one to bit 50
@@ -169,7 +270,9 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 					o <= op_l; rzo <= rz_l;
 					sp <= 1'b0; rst_k <= 1'b0; t <= 1'b0;
 					case (op_k)
-						FADD, FSUB: begin
+						// (each operation only in the unit that does it: op_k is never the others' there, but synthesis cannot
+						// see that, and built both units with every operation, 2026-12-19, room)
+						FADD, FSUB: if (!DIVU) begin
 							logic as_;
 							as_ = A.s ^ (op_l == FSUB);
 							if (A.nan || B.nan || (A.inf && B.inf && as_ != B.s)) begin sp <= 1'b1; spec <= QNAN; end
@@ -188,7 +291,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							end
 							nx = S_ALIGN;
 						end
-						FMUL, FMAC: begin
+						FMUL, FMAC: if (!DIVU) begin
 							logic ps;
 							logic [47:0] pr;
 							ps = C.s ^ A.s;
@@ -208,7 +311,14 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 								    ((A.inf || C.inf) && B.inf && ps != B.s)) begin sp <= 1'b1; spec <= QNAN; end
 								else if (A.inf || C.inf) begin sp <= 1'b1; spec <= {ps, 8'hff, 23'd0}; end
 								else if (B.inf) begin sp <= 1'b1; spec <= {B.s, 8'hff, 23'd0}; end
-								else if ((A.zero || C.zero) && B.zero) begin sp <= 1'b1; spec <= {ps & B.s, 31'd0}; end
+								// a zero product and a zero b: the IEEE sum of zeros (+0 unless both are -0), as the manual's
+								// table of special cases has it (its pseudocode's sign(FR0)^sign(FRm)^sign(FRn) differs from that
+								// table, and from Flycast); but b a denormal (FPSCR.DN = 1: zero) keeps its own sign, as Flycast
+								// gives it (2026-12-15: CvS 0C123AE4 and Toy Fighter 0C08F3D4 on the traces, Power Stone 2
+								// 0C17E454: FR0 * +0 plus 0x80000001 is -0; every zero sum in CvS's and Toy Fighter's traces fits)
+								else if ((A.zero || C.zero) && B.zero) begin
+									sp <= 1'b1; spec <= {(b_x[22:0] != 23'd0) ? B.s : (ps & B.s), 31'd0};
+								end
 								else if (A.zero || C.zero) begin sp <= 1'b1; spec <= {B.s, b_x[30:0]}; end
 								// the product with its leading one at bit 49, as b's: the two then compare by exponent
 								// and magnitude, and the sum's carry fits
@@ -229,20 +339,20 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 								end
 							end
 						end
-						FDIV: begin
+						FDIV: if (DIVU) begin
 							rs <= B.s ^ A.s;
 							if (A.nan || B.nan || (A.zero && B.zero) || (A.inf && B.inf)) begin sp <= 1'b1; spec <= QNAN; end
 							else if (B.inf || A.zero) begin sp <= 1'b1; spec <= {B.s ^ A.s, 8'hff, 23'd0}; end
 							else if (A.inf || B.zero) begin sp <= 1'b1; spec <= {B.s ^ A.s, 31'd0}; end
 							re <= 11'(B.e) - 11'(A.e) + 11'sd127;
-							dq <= {30'd0, B.m};                     // mb, then shifted: 28 quotient bits, 2 a clock
+							dq <= B.m;
 							dd <= {1'b0, A.m};
 							q <= 28'd0;
 							it <= 6'd0;
 							nx = S_DIV;
 						end
-						FIPR, FTRV: nx = S_VEC;        // sh4_fvec started in this clock
-						FSQRT, FSRRA: begin      // FSRRA: the root first (ph 0), then 1 / it
+						FIPR, FTRV: if (!DIVU) nx = S_VEC;        // sh4_fvec started in this clock
+						FSQRT, FSRRA: if (DIVU) begin      // FSRRA: the root first (ph 0), then 1 / it
 							logic signed [10:0] E;
 							logic odd;
 							ph <= 1'b0;
@@ -258,7 +368,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							it <= 6'd0;
 							nx = S_SQRT;
 						end
-						FLOAT: begin
+						FLOAT: if (!DIVU) begin
 							logic [31:0] mag;
 							mag = i_l[31] ? 32'(-i_l) : i_l;
 							rs <= i_l[31];
@@ -267,20 +377,21 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							if (i_l == 32'd0) begin sp <= 1'b1; spec <= 32'd0; end
 							nx = S_LZ;
 						end
-						FTRC: begin
+						FTRC: if (!DIVU) begin
 							logic [31:0] v;
 							v = 32'd0;
 							if (A.nan) v = 32'h8000_0000;
 							else if (A.zero || A.e < 8'd127) v = 32'd0;
 							else if (A.e >= 8'd158) v = A.s ? 32'h8000_0000 : 32'h7fff_ffff;
 							else begin
-								v = (A.e >= 8'd150) ? {8'd0, A.m} << (A.e - 8'd150) : {8'd0, A.m} >> (8'd150 - A.e);
+								// (one shifter, 2026-12-17, room: A.m at bits 30..7 moved down 157 - e, 0 to 30 places)
+								v = {1'b0, A.m, 7'd0} >> 5'(8'd157 - A.e);
 								if (A.s) v = -v;
 							end
 							sp <= 1'b1; spec <= v;
 							nx = S_DONE;
 						end
-						FCMPEQ, FCMPGT: begin
+						FCMPEQ, FCMPGT: if (!DIVU) begin
 							logic eq, gt;
 							eq = !A.nan && !B.nan && ((A.zero && B.zero) || (a_x == b_x));
 							// b > a, with zeros equal and denormals as zero
@@ -322,30 +433,61 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 				rs <= xs; re <= xe;
 				st <= S_LZ;
 			end
+			// division (the header): the table's word is here in S_DIV (its address went in the clock before)
+			S_DIV0: if (DIVU) st <= S_DIV;      // FSRRA's second half: the table's address is its root, in dd
 			S_DIV: if (DIVU) begin
-				// restoring division, two quotient bits a clock (two steps in a row): 28 bits of (mb << 27) / ma
-				logic [25:0] tr1, d2, tr2;
-				logic        ge1, ge2;
-				ge1 = dq[25:0] >= {1'b0, dd};
-				tr1 = ge1 ? dq[25:0] - {1'b0, dd} : dq[25:0];
-				d2  = {tr1[24:0], 1'b0};
-				ge2 = d2 >= {1'b0, dd};
-				tr2 = ge2 ? d2 - {1'b0, dd} : d2;
-				q <= {q[25:0], ge1, ge2};
-				dq <= {28'd0, tr2[24:0], 1'b0};
-				it <= it + 6'd2;
-				if (it == 6'd26) begin
-					rm <= {1'b0, q[25:0], ge1, ge2, 22'd0};
-					rst_k <= tr2 != 26'd0;
-					st <= S_LZ;
-				end
+				logic [33:0] pd;
+				dpn <= 34'(dq) * 34'(dx);
+				pd = 34'(dd[23:0]) * 34'(dx);
+				ddl <= 26'(34'h2_0000_0000 - pd);
+				st <= S_DIV2;
+			end
+			S_DIV2: if (DIVU) begin
+				logic signed [50:0] pr;
+				logic signed [51:0] sq2;
+				pr = $signed({1'b0, dpn[33:10]}) * ddl;
+				dn2 <= 35'($signed({2'b00, dpn}) + 36'(pr >>> 23));
+				sq2 = ddl * ddl;
+				de2 <= sq2[49:32];
+				st <= S_DIV3;
+			end
+			S_DIV3: if (DIVU) begin
+				logic [44:0] pr;
+				logic [34:0] n3;
+				pr = 45'(dn2[34:8]) * 45'(de2);
+				n3 = dn2 + 35'(pr[44:26]);
+				q <= n3[33:6];
+				st <= S_DIV4;
+			end
+			S_DIV4: if (DIVU) begin
+				logic [50:0] pr;
+				pr = 51'(q[26:0]) * 51'(dd[23:0]);
+				drr <= -$signed(pr[26:0]);
+				st <= S_DIV5;
+			end
+			S_DIV5: if (DIVU) begin
+				// q is the quotient, or one off: the remainder is then below zero or not below the divisor
+				// (not below the divisor: the sign of drr - dd, which cannot overflow while drr is not below zero;
+				// 2026-12-19, room: there was a compare beside it)
+				logic [27:0] qa;
+				logic signed [26:0] ra, rs;
+				qa = q; ra = drr;
+				rs = drr - $signed({2'b00, dd});
+				if (drr[26]) begin qa = q - 28'd1; ra = drr + $signed({2'b00, dd}); end
+				else if (!rs[26]) begin qa = q + 28'd1; ra = rs; end
+				rm <= {1'b0, qa, 22'd0};
+				rst_k <= ra != 27'sd0;
+				st <= S_LZ;
 			end
 			S_SQRT: if (DIVU) begin
 				// restoring square root, a root bit a clock: 27 bits of sqrt(N)
+				// (rr >= tt from the borrow of rr - tt, 2026-12-19, room: there was a compare beside it)
 				logic [28:0] rr, tt;
+				logic [29:0] rd;
 				rr = {srem[26:0], sr[53:52]};
 				tt = {sq, 2'b01};
-				if (rr >= tt) begin srem <= rr - tt; sq <= {sq[25:0], 1'b1}; end
+				rd = {1'b0, rr} - {1'b0, tt};
+				if (!rd[29]) begin srem <= rd[28:0]; sq <= {sq[25:0], 1'b1}; end
 				else begin srem <= rr; sq <= {sq[25:0], 1'b0}; end
 				sr <= {sr[51:0], 2'b00};
 				it <= it + 6'd1;
@@ -361,9 +503,12 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 			// FIPR / FTRV: their unit's result
 			S_VEC: if (!DIVU && vec_done) begin res <= vec_res; done <= 1'b1; st <= S_IDLE; end
 			// the leading one to bit 50: counted and shifted in one clock (there is room at the CPU's 73.6 MHz)
+			// (the divider's quotient or root has its leading one at bit 49 or 48: a quotient of two normal mantissas
+			// is above 0.5 and below 2, a root's is at 49; everything else is a special value, sp. Two places to
+			// shift by instead of 51, 2026-12-17, room; checked below in simulation)
 			S_LZ: begin
-				nm <= rm << lz;
-				ne <= re + 11'sd1 - 11'(lz);
+				nm <= DIVU ? (rm[49] ? rm << 1 : rm << 2) : rm << lz;
+				ne <= re + 11'sd1 - (DIVU ? (rm[49] ? 11'sd1 : 11'sd2) : 11'(lz));
 				nst <= rst_k;
 				st <= S_ROUND;
 			end
@@ -384,11 +529,11 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 					else if (B.inf || A.zero) begin sp <= 1'b1; spec <= {B.s ^ A.s, 8'hff, 23'd0}; end
 					else if (A.inf || B.zero) begin sp <= 1'b1; spec <= {B.s ^ A.s, 31'd0}; end
 					re <= 11'(B.e) - 11'(A.e) + 11'sd127;
-					dq <= {30'd0, B.m};
+					dq <= B.m;
 					dd <= {1'b0, A.m};
 					q <= 28'd0;
 					it <= 6'd0;
-					st <= S_DIV;
+					st <= S_DIV0;
 				end
 				else begin
 					res <= r32;
@@ -417,6 +562,10 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 		                                  (op == FLOAT && i_l != i) || op_l != op))
 			$fatal(1, "sh4_fpu: go with operands that changed (op %0d: a %08x/%08x b %08x/%08x c %08x/%08x i %08x/%08x)",
 			       op, a_x, a, b_x, b, c_x, c, i_l, i);
+	// the divider's normalising (S_LZ): its leading one is at bit 49 or 48 unless the result is a special value
+	always_ff @(posedge clk)
+		if (DIVU && !rst && !cancel && st == S_LZ && !sp && !rm[49] && !rm[48])
+			$fatal(1, "sh4_fpu: the divider's result has its leading one below bit 48 (op %0d, rm %013x)", o, rm);
 `endif
 
 endmodule

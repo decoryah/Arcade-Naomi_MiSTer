@@ -326,6 +326,16 @@ Virtua Striker 2 Ver. 2000, Mars TV, Nittere Shiki. Four do not, main RAM changi
   writes the answers to main RAM, clears SB_MDST and raises the end interrupt only after the bus's time (2 Mbit/s
   out, 740 kbit/s back). The core now does the same (e1e4083, `naomi_maple.sv`; `sim/holly/run_maple.sh`). Not yet
   on the board.
+  **2026-12-15: the bus's time an OSD option** (94c9527: `Maple bus (speed-up)`, Bus time Real, 1/4 or 1/16;
+  `naomi_maple.sv`'s `fast`, the wait counted down 1, 4 or 16 a clock). Many games wait for the bus after every
+  picture: the NAOMI library polls SB_MDST (ZG2 0C03F5FE) about 120,000 times, 1.5 ms a picture. In Flycast with
+  the bus's time divided (`AWPROF_MAPLEDIV`) Toukon passes its I/O board check divided by 1 and 4 with the SH-4 at
+  74, 116 and 200 MHz (8 too at 200), and stops at I/O BOARD ERROR from 8 at 116 and 74 MHz (16 at 200). So Real
+  (the default) or 1/4 for it. `run_maple.sh` (`FAST=0..2`) gave the same answers at all three; the DMA ended at
+  clock 49,228, 12,508 and 3,328. **Removed** (the owner, 2026-12-16): the board's pass over ten games showed 0 to
+  about 4% in heavy scenes. The bus's time is Real again, as before 94c9527 (`fast`, its 1/4/16 step and `FAST`
+  gone); OSD bits 18:17 are unused, so a game's saved 1/4 or 1/16 is ignored (a later option on those bits would
+  find the old values in the CFGs).
   MAME runs the real MIE and I/O board firmware: `work/mame/maple/maplelog.lua` logs every Maple frame and answer
   (Toukon, Capcom vs. SNK, MvC2, Guilty Gear X, Puyo Puyo Da!, Power Stone 2, Gundam), `replay.c` puts the
   requests through `mie.c`, `jvsdec.py` decodes them. Where the real ones answer otherwise than Flycast's (and so
@@ -337,6 +347,19 @@ Virtua Striker 2 Ver. 2000, Mars TV, Nittere Shiki. Four do not, main RAM changi
   05) and its ID "SEGA ENTERPRISES,LTD.;I/O BD JVS;837-13551" (ours adds " ;Ver1.00;98/10"). Puyo Puyo Da! uses the
   same JVS code and passes on the core by luck of leftovers. The fix: answer as the real ones, byte for byte (mie.c,
   then naomi_mie.sv and its templates, checked by tb_mie; the replays against MAME then show no difference). Open.
+  **2026-12-22, two of the preliminary netboot games:** House of the Dead 2 uploads its own MIE program
+  (0C144898-0C145887 to 8010, 170 frames), the one Flycast's list calls "HOTD2" (XXH32 ae841e36): the other answer
+  layout, as Power Stone's (13 and 17 swapped, no node byte, sense 8E). The core now knows it by its byte sum 06F5BB
+  (57a8d4e). Sega Strike Fighter (and Sports Jam, the same early library) keeps a receive answer's bytes 1-16 and
+  reads its cabinet number from byte 6 ((~b & 15) >> 1): the real MIE's DIP byte F9 there (MAME) made it 3, and the
+  game sat on a black screen with its credit count only. Flycast puts FF there (0), so does the core now (a2f9b65);
+  86 31's answer keeps F9. Sega Strike Fighter's own uploaded program (8 KB, sum 0AA7C3) stays in the normal layout,
+  as in Flycast.
+  Trigger Heart Exelica stopped for good at the end of its play demo (~212 s at 115.7 MHz): it copies its last
+  picture back into main RAM with the PVR DMA (SB_PDSTAP 0576A000, SB_PDSTAR 0DA6E060, 614,400 bytes, SB_PDDIR 1)
+  and waits in its DMA request queue for the PVR DMA's end (ISTNRM bit 11). The core kept the PVR DMA's registers
+  and started nothing. `holly_ch2.sv` now runs it both ways over the texture path, as Flycast's do_pvr_dma
+  (e9a26fd); the DMAC's channel 0 is left alone (the game never reads it).
 - **WWF Royal Rumble**: runs: its attract is MPEG Sofdec video, and the frames go through the PowerVR2's YUV converter
   (TA_YUV_TEX_BASE 0092D800/0096D800, TA_YUV_TEX_CTRL 0E13: 20 x 15 macroblocks of YUV 4:2:0, by CH2 DMA to
   10800000) and are drawn as YUV textures, neither of which the core has (`holly_ch2.sv` drops the converter's data;
@@ -355,6 +378,31 @@ Virtua Striker 2 Ver. 2000, Mars TV, Nittere Shiki. Four do not, main RAM changi
   TA_YUV_TEX_CNT and the bit 6 pulses as Flycast; the Atomiswave build of the bench as before. About 300 macroblocks
   a picture (320 x 240) take some 70,000 clocks (0.9 ms). Still missing to show the movies: YUV textures and the
   stride textures their 320-pixel-wide pictures need.
+  **YUV textures are in** (2026-12-06, branch `yuv422`, for a build after `s27`; the stride textures were in already):
+  `aw2d_tex.sv` decodes YUV422 (format 3) as Flycast does, twiddled and in scan order, with and without a stride (YUV
+  with VQ not: no game seen). WWF's attract movie and Toukon Retsuden 4's intro movie, in Flycast frame dumps
+  (46 frames), now draw in the tile core's bench as MAME's renderer draws them, the RTL matching the model to the
+  pixel. About +330 ALMs and +4 DSP blocks (estimated); details, checks and cost in `renderer2d.md`, "YUV422
+  textures". On the main branch since 2026-12-19. **On the board the same day** (`mv14`, below; the
+  MMS2 at 115.7 MHz, `work/movies.sh`, a picture every 3 and 4 s through both attracts): WWF's movie and Toukon
+  Retsuden 4's, 18 and 16 pictures of them, come out right: no blocks, stripes or wrong colours.
+  **Their speed** (the owner on the MiSTercade with `ee14`, 2026-12-22: the movies play, but picture and above all
+  sound are choppy in WWF Royal Rumble, Toukon Retsuden 4 and Melty Blood; Lupin's better): the CPU is too slow for
+  the decoder, about a quarter to a third of what it needs. In Flycast (200 MHz, WWF's attract movie, states at
+  vblanks 4500 and 6000) the decoder keeps the SH-4 busy every vblank, 4.1 and 5.3 million instructions in turn, no
+  idle time; 84% of them the inverse DCT at 8C169400-8C16A0B0 (ftrv and fadd), the rest the bitstream at 8C1242F4.
+  The CPU bench on 4 million of those instructions (`run_trace.sh -sys`, the DDR3 model): 1.72 clocks an instruction,
+  so at 115.7 MHz about 1.1 million a field against the 4.7 million Flycast runs. The FPU's waits (the one background
+  slot, MA waits 14.9%, operand waits 10.4%) are a quarter of the clocks: without any of them it would be 1.33 times
+  faster, still well under half. The sound streams through the same loop, so it starves with the picture. Not
+  fixable short of a much faster CPU; the 3D scenes of the same attract (the bitstream and division code) run at
+  about 1.45 clocks an instruction and need about 3.85 million instructions a vblank, near 40% speed.
+- **Trizeal** (netboot): its warning screen, the bottom of its title screen and its other text were noise on the board
+  (the owner, 2026-12-23), the colours right. Its font is a mipmapped 4-bit palette texture, which the list builder
+  read from its smallest levels; the largest one is 4 bytes past a whole number of 8-byte units, so the record carries
+  a bit for those 4 bytes (456a200; `renderer2d.md`, "Mipmapped 4-bit palette textures"). In the bench its title
+  frame's text now comes out as MAME's renderer draws it, and on the board (build mp7 at 115.7 MHz, 2026-12-23) its
+  NOTICE screen and its title's "1ST EXTEND 900000 PTS. / 2ND EXTEND 2700000 PTS. / ©2004 TRIANGLE SERVICE" are clean.
 
 Inputs, speed and play of all 19 are the owner's to try.
 
@@ -532,6 +580,17 @@ NAOMI logo (8-12 s), "LOADING GAME NOW..." for about 20 s, the title, the region
 intro (MAME with its default, Japanese, BIOS; the MRA uses the USA one). The core's CPU is about half the original's speed, so the BIOS's phases take longer. Scores and the games'
 records (the SRAM) are kept from build `i`; the BIOS's settings (the MIE's EEPROM) not yet. The Test button, or the
 OSD's Service menu (from build `i`), opens the BIOS's test menu.
+
+### Qualification
+
+A build qualifies when its timing is met and every game runs at 115.7 MHz (Clock's sel 3) on the MMS2, the board held
+for the whole run (`work/check_t4.sh`, from 2026-12-13): each game is loaded, then main RAM's first MB is read every
+5 s; a game whose memory stays still has stopped. From 2026-12-17 (the owner: "Info only, run last", after `kz3` froze
+in Ikaruga (Port), which he14 runs) the list is `work/check_t6.sh`'s: the **32 real games pass or fail** the build (the
+seven NAOMI netboot images, then every MRA in `_DV1` and `_DV1/_preliminary`), then **Ikaruga (Port) last, as
+information only**: the Dreamcast port's freeze is reported but does not fail the build. A run is stopped at the first
+confirmed failure among the 32: a game that stands still, then one known-good game after it, which rules out a wedged
+board (the owner, 2026-12-17).
 
 ### Builds
 
@@ -720,7 +779,14 @@ sound RAM in the SDRAM module to save room. Its commits 4642540..40a9162 were me
 - the CPU: WB's FPU moves wait in MA, FMAC ordered from the exponents, FIPR/FTRV a clock shorter;
 - the DDR3 arbiter's URGW (the CPU's waiting writes stop new reads); writes over reads stays off (`ddr_wovr` 0), as
   in the Atomiswave's release builds;
-- Flip screen in the OSD (`O[16]`; status[14] is the NAOMI's Audio level); the elastic vblank always on;
+- Flip screen in the OSD (`O[16]`; status[14] is the NAOMI's Audio level, until 2026-12-19: `O[28:26]` from then, Auto / 0 / -6 / -12 /
+  -18 dB, from 2026-12-22 also +6 and +12 dB (5 and 6: the owner, some games are quiet; `aica_top`'s `out_att` signed,
+  the product shifted a place or two less before the same clamp; `tb_aicawave` with sound RAM in SDRAM at -att -2 to 3:
+  60,321 samples compared each, 0 differ), Auto the header page's flags bits 4:2, else `AUD_DEF` in `Naomi.sv`, -6 dB, the owner's choice; naomi_netboot_converter.sh gives
+  every Atomiswave conversion -18 dB, the Atomiswave core's output); the elastic vblank always on (from
+  2026-12-17 the OSD's Elastic vblank, `O[25:24]` Auto / On / Off, as the Atomiswave's 6f833fc and d062daf: Auto off
+  where the header page's flags bit 1 is set, which naomi_netboot_converter.sh's NO_ELASTIC sets for Metal Slug 6
+  and Dirty Pigskin Football);
 - the NVRAM upload's read request a clock after its compare.
 Not taken: the Atomiswave's SH-4 peripherals room change (5ed6bba): the NAOMI has its own (283362e, ee15290).
 
@@ -788,6 +854,370 @@ main RAM (`MAIN_BASE`), so its core never had the path.
 
 A failed build's worst paths: `work/sta/<tag>/paths.txt` (from `t31`). The fitter's time grows with the
 over-constraint: 50-60 minutes a seed at 0.5/0.15, 90-140 at 0.7/0.3 (here with three fits at once).
+
+### Builds `fx1`-`fz9`, room, and 125 MHz as Clock's fifth choice (2026-12-15/16)
+
+The 2026-12-15 speed work (`docs/sh4.md`: the Maple bus option, FDIV in 8 clocks, FIPR's slot, FMAC's zero sign, then
+the T base) placed at 97-99%; none met:
+
+| Build | Sources, seed, fitter over-constraint (CPU, system) | Result |
+|---|---|---|
+| `fx1` | a94f42c, 5, 0.7, 0.3 | 41,047 ALMs (98%). The CPU 0.683 ns short (123 of 168 failing paths from the FPU register file's read address through the FCMP into `r_t`), the system clock 0.232 |
+| `fx2` | a94f42c, 3, 0.5, 0.15 | 40,669 ALMs (97%). The system clock 0.462 short (`hold` -> `aw_nvram`'s read -> the arbiter's grant -> `m_busy[13]` -> the TA FIFO's `bres`), the CPU 0.098 (DT's T: a forwarded operand through the adder into `r_t`) |
+| `fy5` | f12be1a, 5, 0.7, 0.3 | 41,427 ALMs (99%). The CPU 0.209 short, the system clock 0.103, one path each |
+| `fz9` | f12be1a, 9, 0.6, 0.15 | 41,407 ALMs (99%). The CPU 0.554 short, the system clock 0.326 |
+| `fy9`, `fz3` | f12be1a, 9 and 3 | stopped in the fit for 34b61f4; its `ga5`, `gb3` stopped in synthesis for 50430f2 |
+
+Per entity (`fy5` against `t49`): the 8-clock FDIV 313 ALMs, 460 LUTs and 6 DSP blocks of `u_fdiv`; the rest of
+`int_pipe` about 99 LUTs (FIPR's slot, the T path); the renderer's +233 to +327 ALMs packing (only +98 LUTs).
+
+The owner (2026-12-16): "Yes, try without FDIV", "I want us to have that 125MHz option" (it never had a good
+build to be tried in), and room first, "to make all above work and meet timings with the upcoming build". So:
+- FDIV back to two bits a clock (96fdb9b): -313 ALMs, -6 DSP blocks.
+- 125 MHz back (c92dbe2, reverting s6's 9a92648), first as the separate Test clock of s3/s4, then, the owner the same
+  night: "Don't keep 125MHz as a test clock like before. Put it under same switch": **Clock's fifth choice** (50430f2),
+  "125 MHz: May not work". Its own PLL (`rtl/pll/pll_cpu125.v`: 810 MHz has no divider for it) into `cpu_clk.sv`'s
+  multiplexer as a fifth clock; `Naomi.sdc` keeps it asynchronous to the rest and exclusive with the other four, and
+  analyses none of its paths (only 73.64 MHz's). For the boards that may run it (made for the MiSTercade v1 and v2);
+  not running on the MMS2 is fine (the owner, 2026-12-04 and 12-16). Five choices need three bits, and bit 10 beside
+  the old 9:8 is Autosave NVRAM (grown into it, an old CFG with Autosave Off would land on 125 MHz unasked), so Clock
+  is status 21:19 now (CFG byte 2, bits 3-5), bits no core used before: every game's saved clock reads 73.6 MHz once
+  on the new core. Bits 9:8 and 13 stay unused, as old CFGs and scripts still set them. The board scripts
+  (`check_board*.sh`, `pics.sh`, `fx/rate_maple.sh`, `rate_series.sh`, `rate_probe.sh`) write both places, for old
+  cores and new: byte 1 bits 0-1 (and bit 5 for sel 4) and byte 2 bits 3-5. **Out again** (2026-12-19, the owner: it
+  hangs on the MiSTercade, on `lf14` as on `he14`): four choices, Clock back in status 9:8 where the release 20261214
+  has it, so its users keep their saved clocks; 21:19 left unused.
+- The running T's late values at `r_t`'s input and DT's T from Rn == 1 (7e92e0f), and one adder each for the ALU and
+  DIV1 (34b61f4: yosys's count 299 adder cells and 228 LUTs -> 68 and 146), `docs/sh4.md`.
+
+What else could go, looked over (2026-12-16), nothing that keeps every feature and the speed: the framework's options
+are all off already (ALSA, YC, the adaptive scanlines, the audio filter, the DC blocker, HDMI, the downscaler's
+filter); the debug logic is all under `AW_DBGLOG`; `u_fdiv` builds only its three operations; the PVR's registers
+are in an M10K; `aw_nvram` (saves), `video_calc` (the DV1 pixel repetition) and the OSD are needed; the 12 RAMs the
+map report leaves in logic are all small. What would free room at a cost (the owner's call): the background divider
+`u_fdiv` (FDIV, FSQRT, FSRRA in the main unit again) 594 ALMs; the second-level cache 498 ALMs and 140 M10K; one
+divider for the list builder's dz/dx and dz/dy in place of two, about 250; FIPR's slot about 100.
+
+Placed from 2026-12-16 01:04, 50430f2 (all of the above): `ha*` in `N2` with the fitter's over-constraint 0.7 / 0.3
+ns (seeds 5, 9, 2, 4, 7), `hb*` in `N` with 0.5 / 0.15 (seeds 3, 6, 8, 1, 11), each a seed at a time until one meets
+every clock (`work/fx/sweep2.sh`: a missed seed's paths into `work/sta/<tag>`); for the second PC
+`work/remote_pkg/naomi_50430f2.zip` (seeds 12-17).
+
+| Build | Setup slack: CPU / system (ns) | ALMs | On the board at 115.7 MHz |
+|---|---|---|---|
+| `ha5` (0.7 / 0.3, seed 5) | -0.131 / -0.231 | | (missed) |
+| `hb3` (0.5 / 0.15, seed 3) | **+0.173 / +0.012**, every hold met (+0.249) | 40,310 (96%), 542 M10K, 87 DSP | **ERROR 03** on 2 boots of 3 |
+
+`hb3` meets every clock, the first build since `pc5`, about 1,100 ALMs smaller than `fy5`/`fz9` (f12be1a). The
+qualification (`check_t4.sh`, 2026-12-16 02:19) stopped at its first two games: Ikaruga (Port) and Ikaruga (GDL-0010,
+netboot) both stopped in the BIOS at "ERROR 03 / BOARD MALFUNCTIONING", the main board's serial number read from the
+X76F100 failing (run r6 above), where `pc5` runs both at 115.7 MHz. Ikaruga (Port) alone on `hb3`: normal at 73.6 MHz
+(the attract), normal again at 115.7 (02:29). No other board run in `work/board` ever showed that screen. The clock
+switch takes the same 115.7 MHz clock at sel 3 as before 125 MHz came in (its multiplexer has a fifth input, nothing
+else changed for sel 0-3); `hb3`'s worst CPU paths at 73.6 MHz are the usual ones (the cache's read data into the
+register write-back, +0.173; the branch target into the PC, +0.180), none in the new T logic or adder. So an
+intermittent failure of this placement at the overclock, and not one the CPU's slack at 73.6 MHz foretells: `t8`
+(+0.156) and `s30c` (+0.020) ran every game at 115.7 MHz. Port A reaches the X76F100 through two flip-flops a bit
+(`cpu_bridge.sv`) and a filter that takes a value held for two system clocks (`aw_sys.sv`); between the CPU and
+system clocks (asynchronous) nothing bounds those bits' routing, so their skew is the placement's: a suspect, not
+checked (`hb3`'s database was overwritten before it could be). Not qualified. The seeds went on (`work/fx/sweep3.sh`)
+for a while with a floor of `pc5`'s +0.377 on the CPU's slack, from a candidates rule the owner never made. The
+owner (2026-12-16): "I have only said both cpu and system should be positive. More the better. And ofc every game
+should run in 115MHz at least." So any placement that meets every clock (setup and hold) is one to qualify, its rbf
+kept; of several, the one with the most CPU slack first. On 125 MHz the owner guessed timing might need to be met
+with more to spare. Scaled from `s30c` (every game at 115.7 MHz with +0.020 at 73.6: paths of 13.56 model-ns run in
+8.64 ns), 8.00 ns would want paths of about 12.56, a CPU slack near +1.0 ns at 73.6 MHz; no recent build is near.
+
+| Build | CPU / system (ns) | | Build | CPU / system (ns) |
+|---|---|---|---|---|
+| `ha9` (0.7 / 0.3) | +0.128 / +0.187, met (39,921 ALMs) | | `hc2` (0.8 / 0.15) | -0.255 / -0.237 |
+| `hb6` (0.5 / 0.15) | +0.463 / -0.687 | | `hc4` | +0.178 / -0.621 |
+| `hb8` | +0.144 / -0.069 | | `hc7` | +0.089 / -0.223 |
+| `hb1` | -0.015 / -0.710 | | | |
+| `hb11` | +0.074 / -0.371 | | | |
+
+Nine placements, two meeting every clock, both with the CPU under +0.2; the misses are mostly the system clock
+(the texture unit's and the list builder's paths into M10Ks), and in `ha9` and `hc2` the CPU's worst path is
+`bgf_dst` (the background divider's destination) into `r_t`.
+
+More placements (2026-12-16 06:50-13:40), CPU / system: at 0.6 / 0.3 `hd2` +0.295 / -0.453, `hd4` +0.188 / -0.174,
+`hd5` -0.085 / -0.365, `hd7` +0.275 / +0.248 but a system-clock hold of -0.072 (TNS -1.44), `hd9` +0.259 / -0.180,
+`hd13` +0.177 / -0.333, `he16` +0.234 / -0.306, and **`he14` +0.159 / +0.006, every clock met** (hold +0.241; 40,312
+ALMs); at 0.7 / 0.3 `ha2` -0.287 / +0.021, `ha4` -0.044 / -0.336, `ha7` +0.229 / -0.495, `ha11` -0.719 / -0.605;
+`ha9` rebuilt in `N` as `ha9r` came out the same to the picosecond (+0.128 / +0.187, 39,921 ALMs: a seed and
+its settings give the same placement in either clone). 23 placements of 50430f2, three meeting every clock.
+
+**`he14` qualified** (`work/check_t4.sh he14`, 2026-12-16 12:19-14:06): all 33 games at 115.7 MHz, main RAM
+changing on 12 samples of 12 in each, both Ikaruga games included; a contact sheet of every game's last picture
+beside `pc5`'s showed the same states. On the share since 14:16 as `NaomiDV1_20261216.rbf`, `pc5` kept in
+`work/exp/keep`; `work/candidates/Naomi_20261216he14_DV1.rbf`. **`ha9r` did not** (asked for by the owner after
+`he14`, 14:06): Ikaruga (Port) and Ikaruga (GDL-0010) both stayed on a black picture, main RAM unchanged from the
+first sample, which is earlier than `hb3`'s ERROR 03 (the BIOS's logo never drawn); the board read `ha9r`'s rbf
+whole (md5 checked on the board), and `he14` run on Ikaruga (Port) right after ran normally, so neither a stale
+read of the share nor the board (no DDR3 wedge). Three placements met every clock and passed or failed at 115.7
+MHz with no order in their slack at 73.6 MHz: `ha9r` +0.128 failed, `he14` +0.159 passed, `hb3` +0.173 failed.
+Later placements of 50430f2, all missing: `hd15` +0.118 / -0.223, `hd17` -0.009 / -1.091, `he18` +0.291 / -0.407,
+`he20` +0.128 / -0.019 (the sweeps stopped at 16:20 for the next change).
+
+**The list builder's one divider** (54a7c63, the owner's choice of room trim, 2026-12-16): an attribute's two steps
+divided in turn by one `aw2d_lb_div` instead of side by side by two. yosys (`synth_intel_alm`, the module alone):
+555 fewer LUT and adder cells, 201 fewer registers, about 300 ALMs. Same lists word for word (`tb_lb`: 116 captured
+3D frames, the 865 other captured streams, random streams with the memory busy and the stream gapped). The cost is the list
+builder's time in 3D pictures, where the division was the longest of an attribute's steps: +28 to +38% in the heavy
+frames (Demolish Fist's heaviest 1.21 -> 1.67 million clocks, Dolphin Blue's 0.94 -> 1.24, Bass Fishing's 1.20 ->
+1.59, Extreme Hunting 2's 0.23 -> 0.31), +4% in The Rumble Fish's fights and Clay Challenge. Whether a game waits
+for it on the board is what the picture timing build below shows (the TA's FIFO in DDR3 holds up to 512K words, and
+the release takes its end-of-list interrupts at the input, so the CPU waits on it only through a full FIFO, a
+picture's hand-off, or a STARTRENDER whose lists are not built yet). **Dropped** (the owner, 2026-12-16 evening,
+reverted on main): the picture timing build (`jq14`, below; `speed.md`, "What a heavy picture waits on") showed the
+list builder's tail after the CPU's last end of list at 5-14% of a heavy picture in Confidential Mission, Cannon
+Spike and CvS, 24% in Virtua Tennis, so a third longer would cost those pictures about 2 to 8%. Its two placements
+missed or were stopped: `ja14` (seed 14, 0.6 / 0.3) +0.248 / -0.192 (40,049 ALMs, 263 fewer than `he14`), `jb3`
+stopped.
+
+**The picture timing build** (`NAOMI_DBGPIC=1`, not for release; `rtl/pic_log.sv`, `tools/board/awpic.py`): where a
+heavy picture's time goes. `dbg_log.sv`'s ring (byte 0x39C00000, 2^17 records after the count word, as `awlog.py`
+reads it) without the register accesses. Each record is {field[6:0], 1, address[23:0], data[31:0]}; an event's
+data is the system clock's count when it is logged (32 bits at 81 MHz, a clock or a few after the event):
+
+| Address | Event | | Address | Event |
+|---|---|---|---|---|
+| FFFF40 | STARTRENDER | | FFFF47 | the scan-out at the vblank-in line |
+| FFFF41 | TA_LIST_INIT | | FFFF48 | vblank-in raised (after the elastic wait) |
+| FFFF42 | the lists built (the list builder's last word written) | | FFFF49 | render done raised (Flycast's delay, stretched) |
+| FFFF43, FFFF44 | a field's drawing starts (FFFF44: a render to texture's) | | FFFF4A | the waiting picture shown from this blank |
+| FFFF45, FFFF46 | that drawing done | | FFFF50+l, FFFF58+l | an end of list l at the TA's input, in the list builder (l: 0 opaque, 1 its modifiers, 2 translucent, 3 its modifiers, 4 punch-through) |
+
+After each STARTRENDER 13 counters follow, running from reset (32 bits, wrapping), the CPU's as they were at the
+STARTRENDER (crossed as held copies): FFFF60 the CPU's clocks, FFFF61 its instructions retired, FFFF62-64 the
+clocks its bus waited (a request not taken, or a read's first beat not back) for main RAM, the TA's area
+(10000000-13FFFFFF) and the rest; then in system clocks FFFF65 the TA's input waiting on a full FIFO, FFFF66 on a
+picture's hand-off, FFFF67 words waiting at the list builder's input, FFFF68 the CPU bus's DDR3 reads waiting for
+the arbiter, FFFF69 for their first beat; then the CPU's again (from a second build, `jr14`, 2026-12-16: the main
+RAM wait split): FFFF6A the clocks of FFFF62 on a write (its request not taken), FFFF6B those while a second-level
+miss's lines read ahead arrive behind the CPU's back (`sh4_l2.sv`'s `bk_act`), FFFF6C the second-level cache's misses
+(line and single reads not found). `awpic.py` makes a line a picture (STARTRENDER to STARTRENDER): its time,
+the vblank-in lines in it and the elastic wait, the next scene's sending (its TA_LIST_INIT to its last end of list
+at the input) and the list builder's lag behind that, STARTRENDER to the swap, the first field's drawing, render
+done, the CPU's clock, clocks an instruction and bus waits, and the system side's waits; then the sums. Checked by
+`sim/sys/tb_piclog.cpp` (random events, waits and bus traffic on the two clocks: each event logged once, at most
+three clocks late; each STARTRENDER's counters as counted).
+
+**The second-level cache over all 32 MB (2026-12-16).** `jr3` on the board (`speed.md`, "The main RAM wait split"):
+in Confidential Mission, Cannon Spike and Capcom vs. SNK a read miss costs a flat 90-120 CPU clocks at every load,
+and heavy pictures have about four times the misses; in Virtua Tennis it is 250-400 clocks, with its CPU's DDR3 reads
+two to three times those of the others per miss. `sh4_l2.sv` held only main RAM's first 16 MB on the NAOMI (written
+for the Atomiswave's 16 MB): every read of 0D000000-0DFFFFFF went past it to DDR3, without reading ahead and not
+counted as a miss, and VT's data lie above its code (0C020000-0C420000). Now its tags are the address's bits 24:16
+(line numbers bits 24:5, a set's tags' word 21 bits: one more M10K) and `cpu_bridge.sv` sends the other masters'
+writes as tokens for all 32 MB. `sim/sys/run_bus.sh` with `VDEFS=+define+NAOMI` (new: the NAOMI build, main RAM's 32 MB
+and its mirrors alone, the other masters' writes there): the old and the new cache pass at 72 and 115.7 MHz, read
+ahead and down (l2mode 0-2, 200,000 transactions, about 450,000 checks, 10,000 foreign writes each); the Atomiswave
+build of the bench passes as before.
+
+**Off again: the 32 MB cache behind `NAOMI_L2_32M` (2026-12-17).** `kx14` (91196c7 with `ddr_wovr` 3'b011, seed 14:
+system clock 0.000, CPU +0.122, put to the qualification on the owner's word) stood still at 115.7 MHz in Ikaruga
+(GDL-0010), Puyo Pop Fever, Puyo Puyo Da!, Guilty Gear X (netboot), Capcom vs. SNK and Cosmic Smash: main RAM's first
+MB unchanged on all 12 samples, on the BIOS's logo or a blank screen. Ikaruga (Port), both Capcom vs. SNK 2, Marvel vs.
+Capcom 2 (netboot) and Cannon Spike ran (the run was stopped there). At 73.6 MHz (sel 0, a one-off the owner allowed)
+the four netboot games ran, so it is the clock, not the logic. The games that ran keep to main RAM's first 16 MB (the
+port is a Dreamcast disc); in the others the tags' new bit, the address's bit 24, changes, and the path from the tags'
+RAM through the hit to the CPU's answer (+1.06 ns at 73.64 MHz in the model, where the core's worst is +0.12) does not
+hold at 115.7. The 32 MB form is kept behind the macro `NAOMI_L2_32M` (not in `Naomi.qsf`; the bench with
+`VDEFS="+define+NAOMI +define+NAOMI_L2_32M"`); the build holds the first 16 MB as before. It needs its hit path cut
+(the hit registered: a CPU clock more per hit) before it goes on the board again.
+
+**Writes over reads off again (2026-12-17).** `kz3` (daa1291: the 16 MB cache, `ddr_wovr` 3'b011, render done's count
+over two clocks and CH2's `pend` chosen last; seed 3: CPU +0.311, system +0.345) stood still at 115.7 MHz on its first
+game, Ikaruga (Port), which `kx14` ran and he14 (`ddr_wovr` off) runs: main RAM's first MB unchanged on all 12 samples,
+a picture of the game's demo left on the screen. Ikaruga (GDL-0010) after it ran (10 of 10 changes), so not a wedged
+board; the run was stopped there. The one release change `kx14` and `kz3` share against he14 is writes over reads,
+which had never been on the board alone (`kw3` and `kw14` missed timing). A pass at 73.6 MHz does not clear it: a write
+overtaking a read can be a race that only shows at some ratio of the CPU's clock to the memory's (the CPU and its
+write-backs 1.6 times as fast at 115.7). So `kx14`'s verdict on the 32 MB cache is open too. `ddr_wovr` is 3'b000 again
+until it is cleared. Run again on the 32 real games without the port (`kz3r`, `work/check_t5.sh`, 11:18-11:32, the
+owner asked): Ikaruga (GDL-0010) and Puyo Pop Fever ran, **Puyo Puyo Da! stood still** on its attract's ranking
+screen (main RAM still on all 12 samples; he14: 11 of 11 changes), Capcom vs. SNK 2 (USA) ran after it, and the run
+was stopped: kz3 fails. `kx14` stood still in Puyo Puyo Da! too (a grey screen there). **The diagnostic** (the
+owner's word, 12:34-12:40, `work/diag_puyoda.sh`, one board lock): `la3` (5d63a4e: kz3's timing fixes and the
+16 MB cache with `ddr_wovr` 3'b000; a diagnostic, never a candidate: its system clock 0.295 ns short at sign-off,
+the texture cache's tag writes) **ran Puyo Puyo Da!** at 115.7 MHz, 11 of 11 changes, into the attract's demo
+(stage 1); he14 right after it on the same board, 11 of 11. That points to writes over reads as what froze `kx14` and
+`kz3` there (one run of one game, on another placement: `la14`'s qualification, if it meets timing, is the test).
+`la14` missed the system clock (-0.280 ns), so no qualification. On the Atomiswave no 115.7 MHz freeze ever followed
+the switch: its one test in one placement (20261210e_sw) froze the same games either way, so two frozen placements
+with it on against two good ones with it off is what placement alone can give. **The switch build** (`wsw3`: 787da2d
+with `NAOMI_WOVRSW`, seed 3, both clocks met, system +0.096 ns, CPU +0.408 ns; `work/check_wsw.sh`, one board lock,
+2026-12-17 16:44-17:33): at 115.7 MHz, Puyo Puyo Da! with it on three times and off twice, then Ikaruga
+GDL-0010, Puyo Pop Fever, Guilty Gear X, Capcom Vs. SNK (Rev C) and Cosmic Smash each on and off, all 11 of 11; he14
+on Puyo Puyo Da! after them, 11 of 11. Nothing stood still either way in this placement, where `kz3` and `kx14`
+(with it on) stood still in Puyo Puyo Da! and `kx14` in the other five too: weak evidence that writes over reads is
+not the cause, no proof. `wsw3` also has the DDR3 port terminator's fix (94a7197), which `kz3` and `kx14` lacked: its
+old copy miscounts a burst whose last beat meets waitrequest, which writes over reads makes likelier (write bursts
+while reads are in flight), and the miscount bites at the next reset, a game's load. Writes over reads comes back
+only in a release candidate that passes the 115.7 MHz qualification on its own placement.
+**What it buys** (wsw3, 2026-12-17 20:07-22:44, `work/rate_wsw.sh`, `rate_wsw2.sh`: 480i, attract, 300 s, 115.7 MHz;
+the game's counter a second over the run, then over the slowest third of its 10 s windows, off against on): Cannon
+Spike 47.8 / 37.3 against 49.6 / 41.3 (+3.8%, heavy +10.7%), Sega Tetris 55.1 / 51.4 against 56.5 / 52.5 (+2.5%,
++2.2%), Giant Gram 2000 54.8 and 55.5 against 56.7 and 56.6 (+2.5%; bit 0 alone 55.9, bit 1 alone 55.0), Moeru
+Casinyo 49.3 / 36.8 against 51.1 / 39.8 (+3.7%, +8.2%). In the same placement Capcom Vs. SNK Pro (GDL-0004) and Heavy
+Metal: Geomatrix stood still in their intros either way, and Giant Gram stood still with it on in one run of three
+(about 130 s after the load); Puyo Puyo Da! ran right after each, and he14 runs all three (Giant Gram through 300 s).
+With it off, wsw3's logic in play is he14's but for render done a clock later (391f544): the cartridge cache's 32 MB
+form is behind a macro, CH2's and the TA FIFO's counts are the same sums, the Bus time at Real is the same count, and
+the DDR3 port's terminator acts only while the HPS holds the reset. So those two are wsw3's placement, most likely.
+The qualification (`work/check_t6.sh`) gained both games: Capcom Vs. SNK Pro second, Giant Gram third with its samples
+after 300 s (34 real games).
+
+**`mv3` and `mv14`** (2026-12-19, 7800884: `lf14`'s code with the 8-clock FDIV, YUV422 textures and the 240p render to
+texture; 0.6 / 0.3 ns): `mv3` (seed 3) meets every clock, CPU +0.345, system +0.223, hold +0.222, 39,950 ALMs (95%),
+546 M10K, 102 DSP. **Not qualified** (`work/check_t6.sh mv3`, 16:15-16:28): Ikaruga (GDL-0010) ran, then Capcom Vs. SNK
+Pro stood still in its title's logo and Giant Gram 2000 stood still, main RAM the same in 12 samples of 12 in both;
+`lf14` on Capcom Vs. SNK Pro right after on the same board, 12 of 12. `mv14` (seed 14) misses the system clock by 0.116
+ns on one register (`aw2d_tex`'s `c6[2][28]`; the next path off it meets it), so never a candidate, but the same code
+on another placement: Capcom Vs. SNK Pro, Giant Gram 2000 (300 s) and Toy Fighter ran, 12 of 12 each. So `mv3`'s
+placement froze them, not the new code; `wsw3`, which froze the same two, was seed 3 too. `mv3`'s divider is not near
+its limit (+1.29 ns to its nearest register; the CPU's worst paths go from `fpscr_r` into the decoded instruction).
+
+**Room, double precision, the cache over 32 MB** (2026-12-19/20). `fw11` and `fw14` (82706c0: `mv3`'s code with its
+late paths cut; seeds 11 and 14) missed the system clock, by 0.530 ns on 18 paths and by 0.113 ns on two; 165d8f3 cuts
+those (the texture unit's stall, its request and palette format from registers, the save flag). Then, for one build:
+- the Atomiswave's room work of 19-20 December (29ce51b to 332c839 without c1dc37f, and 351d49b), merged file by file:
+  about 2,500 ALMs by its synthesis estimates;
+- its 753e699 (a triangle's line ends where an edge leaves it: 2.92% fewer renderer clocks there);
+- its double precision for Faster Than Speed (`sh4_dpu.sv`; FSQRT and FCNVDS stay illegal with PR = 1; FDIV joined it on
+  2026-12-22 for gcc's division helpers, `__udivsi3_i4` and `__sdivsi3_i4`, which Rhythm Tengoku calls; its result
+  reached the register only after a second fix the same day, `fw_dbl_of` in `int_pipe.sv`, found by
+  `sim/sh4/tb_divfp.cpp`: the helper had given 0 for every quotient, and the game's allocator then linked a list
+  over its own code until an illegal instruction at 0C110760). The unit
+  also waits for a FIPR under way (the NAOMI's slot), and a single FCMP's T reaches the running T a clock later, from a
+  register, which the advance rails (the NAOMI's) take with the rest;
+- the second-level cache over all 32 MB of main RAM again (`sh4_l2.sv`), no macro: **header flags bit 5** (the page's
+  flags word, 0x20) keeps it to the first 16 MB. No .mra sets it. It is there so that one build can be tried both ways
+  on the board: `kx14`'s freezes (above) came with writes over reads on and without the DDR3 terminator's fix, so they
+  say nothing certain about the cache. `run_bus.sh` passes with it clear and set.
+
+**`na14`** (174f504, all of the above, seed 14, over-constraint 0.6/0.4 ns): met every clock, the CPU by 0.105 ns and the
+system by 0.333, hold 0.148; 38,579 ALMs (92%; `fw14` 39,360, 94%), 547 RAM blocks, 101 DSP blocks. In simulation the
+whole machine runs Capcom vs. SNK from reset, with a second reset under way, and Giga Wing 2 into its own code. **Not
+qualified** (`work/check_t6.sh na14`, 2026-12-20 10:06-10:12): Ikaruga (GDL-0010) and Capcom Vs. SNK Pro stood still at
+boot at 115.7 MHz, a black screen, main RAM's first MB going between two values only; the run was stopped there. `lf14`
+ran Ikaruga after a restart of the MiSTer, 12 of 12 (no DDR3 wedge). Open: this placement, or the 32 MB cache (`kx14`,
+with it, stood still in Ikaruga too). `tn11` tells them apart, then `work/diag_tn11.sh` (header flag 0x20).
+
+**Giga Wing 2's square bullets** (2026-12-20, the owner's finding: glitches on the shots). Its round bullets are in the
+punch-through list, which the core drew as opaque: the texels around the circle, alpha 0, came out pink. The tile core
+now has that list's alpha test (PT_ALPHA_REF at STARTRENDER; `renderer2d.md`). Checked on the PC: 6.8 million pixels of
+random scenes with such primitives 0 different from the model, the list builder's random sets 0 words, and the game's
+attract now with its bullets as MAME draws them. Of 186 saved frames of games only this one's hold the list. Not seen on
+the board yet.
+
+**`pt11`** (1b6f368, with the bullets, seed 11, 0.6/0.4 ns) missed: the CPU +0.447 ns, the system clock -0.084 ns, at one
+register only (everything else +0.203 and better); 37,916 ALMs (90%). The register is the texture unit's "a request
+waits" (`tx_ne`), reached from the machine's reset and, at -0.044 ns, from the cartridge's DMA state through the memory
+arbiter. The reset's path could not do harm, the other is a real one, so no exception in `Naomi.sdc`: its two next values
+now stand ready and the memory's answer only picks one (`d5698fa`, the same values in every clock). Build `tn11`, seed 11,
+has it.
+
+**`tn11`** (d5698fa, seed 11, 0.6/0.4 ns): met every clock, the widest margins so far: the CPU +0.600 ns, the system clock
++0.425, hold +0.171; 37,899 ALMs (90%), 547 RAM blocks, 101 DSP blocks. Not on the board yet. `tn14` (the same, seed
+14) missed: the CPU -0.042 ns (system +0.361).
+
+**Not the MLABs, most likely.** Two new Dreamcast builds with the same CPU stop at boot at 115.7 MHz too (one runs at
+101.25). `sh4_fpr.sv`, and since 418cd14 the store queue and the write-back buffer, are MLABs read in the clock after a
+write, a path Quartus does not analyse unless MLAB_ADD_TIMING_CONSTRAINTS_FOR_MIXED_PORT_FEED_THROUGH_MODE_SETTING_DONT_CARE
+is on at the fit (on a finished fit `quartus_sta` shows nothing new: the arc is not in the netlist). But the Dreamcast
+session's CPU self-test (integer, FPU, store queue, caches) ran some 20,000 times on both of its builds at 115.7 MHz
+without an error. Not covered by it: interrupts, DMA, Holly and the TA, the bridge under that load.
+
+**The cache's answer, from the Dreamcast core** (2026-12-20): later self-tests found two CPU faults in its builds at
+115.7 MHz. One: a bit of the last missed word in a load that hits, right after a store: the pipe's choice between the
+two words (`rsp_hit_d`) waited for the operand cache's tag compare. `sh4_cache.sv` here had the same lines. The choice is
+now the registered answer's valid bit (`5dbe3ec`); the two answers are never up together (a `$fatal` in simulation), so
+every clock is the same: 32 of 32 recorded games to the clock, HS3's 122 tests, the cache bench's 27. The other fault
+(single bits of a pushed register, while the instruction line fills) has no known path yet. Whether either is what stopped
+`na14` is not known. In `tn11`, without the change, the tag compare reaches the load's register with 1.63 ns to spare
+at 73.6 MHz; the valid bit has 2.2 ns or more to any register. Build `ca11` (seed 11, 0.6/0.4 ns) has the change.
+The Dreamcast session reports its build with the same change running at 115.7 MHz on the MMS2 (one seed, 2026-12-20:
+self-tests without an error, the BIOS, 15 games, its 5-game qualification), its CPU clock +1.118 ns against +0.331.
+Its guess for the other fault: the stored register's path into `idex.store_value` (register number, bank, bypass), a risk
+at 115.7 MHz under about +1 ns at 73.6 MHz; not proven.
+
+| Build | CPU | System | CPU endpoints under 0.8 / 1.0 ns | Tag compare to a load | To `idex.store_value` |
+|---|---|---|---|---|---|
+| `tn11` (d5698fa, seed 11, 0.6/0.4 ns) | +0.600 | +0.425 | 7 / 32 | +1.63 | +0.62 |
+| `ca11` (5dbe3ec, seed 11, 0.6/0.4 ns) | +0.112 | +0.069 | 80 / 163 | +3.21 | +1.34 |
+| `cb11` (5dbe3ec, seed 11, 1.2/0.5 ns) | +0.500 | +0.193 | 23 / 58 | +2.56 | +1.06 |
+| `cb14` (5dbe3ec, seed 14, 1.2/0.5 ns) | +0.809 | **-0.076** | 0 / 4 | +2.90 | +1.62 |
+| `dd14` (cba3622, seed 14, 1.2/0.5 ns) | +0.952 | +0.239 | 0 / 1 | +2.13 | +1.47 |
+| `ee14` (64a03f5, seed 14, 1.2/0.5 ns) | +0.496 | +0.196 | 4 / 31 | +2.72 | +1.16 |
+
+`ca11` met every clock (37,973 ALMs, 91%; hold +0.246): both suspected paths are better than in `tn11`, but its tightest
+ones, the bypass into the next fetch address, are as tight as `na14`'s worst was, and `na14` stopped. `tn11` ended exactly at
+its over-constraint, so `cb11` asked for 1.2 / 0.5 ns on the same sources. It met every clock (37,968 ALMs, 91%; 547 RAM
+blocks, 101 DSP blocks; hold +0.173): the first with the change and some margin everywhere (`lf14`, which runs at
+115.7 MHz: the CPU +0.409, the system +0.211).
+
+`cb14` (the same, seed 14) has the best CPU side of all and missed the system clock by 0.076 ns, in two groups of paths;
+everything else there had +0.30 ns or more. Both went through the DDR3 arbiter's choice of reader without needing it:
+the vblank copy's state and the CPU bus's address into the list builder's write queue, a master that never reads
+(`aw2d_ddrarb.sv`: each master's busy now takes the read's grant with its own request, so that choice is gone for a
+master without one); and into the DDR3 word of the DMA engines' writes for the second-level cache (`aw_sys.sv`: whose
+word it is now comes from the arbiter's register `w_own`, not the grant). The same values in every clock: the arbiter
+proven equal to the old one (yosys, all 607 of its outputs and registers), and the second rests on the check at the
+arbiter (`$fatal`: `w_own` is the master whose write beat is taken), which simulation has run since 2026-12-05.
+
+**`cb11` on the board: not qualified** (`work/check_t6.sh cb11`, the MMS2 at 115.7 MHz, 2026-12-20 18:55-19:22). Ikaruga
+(GDL-0010) and Capcom Vs. SNK Pro, where `na14` stood still, ran (12 of 12), as did Giant Gram 2000 through 300 s, Toy
+Fighter and Puyo Pop Fever. **Puyo Puyo Da! stood still** from the first sample on (main RAM's first MB the same 12 times,
+a black screen; `lf14` runs it). Capcom vs. SNK 2 ran after it, so the board's DDR3 was not wedged; the run was stopped
+there. Open, as with `na14`: this placement, or the 32 MB cache (`kx14`, which also had it, stood still in this game too,
+and so did `kz3` without it).
+
+**The freeze comes and goes** (`work/diag_cb11.sh`, 19:30-19:39, at 115.7 MHz): loaded again, `cb11` ran Puyo Puyo Da!,
+12 of 12; with the cache kept to the first 16 MB (header flag 0x20) it ran too, and so did `lf14`. One run each says
+nothing about the cache then, and one pass of the list says less than it seemed to: a build can be lucky. So
+`work/loop_load.sh <tag> <rbf> <pairs>` loads this game again and again, in turn with the 32 and the 16 MB cache, counts
+the stuck loads and keeps main RAM of each.
+
+**`dd14`** (cba3622, seed 14, 1.2/0.5 ns): met every clock, the CPU with the widest margin so far (+0.952 ns), the system
++0.239, hold +0.121; 38,676 ALMs (92%), 547 RAM blocks, 101 DSP blocks.
+
+**The freeze was the start-up, not the placement** (2026-12-20, 19:48-20:12, `loop_load.sh dd14`): Puyo Puyo Da! loaded
+24 times at 115.7 MHz stood still 8 times, 4 of 12 with the 32 MB cache and 4 of 12 with 16 MB, so neither the cache nor
+the CPU's margin has to do with it. A frozen load's main RAM was the previous load's, untouched, and markers put in DDR3
+(`loop_look.py`) showed that nothing at all was written from the load's beginning: not `aw_nvram.sv`'s clear, its first
+step, and not the clearing of video memory that follows the header's read; Main_MiSTer had written the image and the
+header as always. The cause: the DDR3 arbiter's and the scan-out's reset was `~pll_locked` alone. Main_MiSTer holds the
+FPGA's DDR3 ports in reset while it configures the FPGA and opens them just after. With the reset seen, the scan-out's
+first read comes 16.6 ms later and is safe; with the PLL locked before the registers start there is no reset, the
+scan-out reads at once, the read is lost at the closed port, and the arbiter waits for its data for ever and holds every
+write behind it. `tb_aw.cpp -nomemrst -portlate 500` does exactly that: the header never read, 0 beats written; with the
+reset held past the port's opening the machine starts. That the PLL locks that early on the board is inferred, not
+measured. Fixed in `64a03f5`: the reset is held with MiSTer's RESET and 1,024 clocks after it, as the Dreamcast core's
+already was. The Atomiswave core has the same line. How often it strikes differs by build (`lf14` passed its 34 games;
+`cb11` froze once in 9 loads) and is not known for the release 20261214, which has it too. Earlier freezes blamed on a
+placement after one load may have been this one: `kx14` and `kz3` stood still in this very game.
+
+| A frozen load | tells |
+|---|---|
+| main RAM as the last game left it, nothing written | the start-up (this one): load again |
+| main RAM going between a few values, or still with the game's own contents | the machine ran: a placement's or a logic fault |
+
+**`ee14`** (64a03f5, the start-up fix, seed 14, 1.2/0.5 ns): met every clock, the CPU +0.496, the system +0.196, hold
++0.251; 38,507 ALMs (92%), 547 RAM blocks, 101 DSP blocks. **The same 24 loads (2026-12-20, 22:25-22:43, at 115.7 MHz):
+none stood still**, 12 of 12 with the 32 MB cache and 12 of 12 with 16 MB; in every load `aw_nvram.sv`'s clear came
+within 0.4 s and video memory's clear at 17 s, as in a good load before. `dd14` stood still in 8 of 24, so the fix is
+the one: no stuck load in 24 where 8 were expected.
+
+**`ee14` qualifies** (`work/check_t6.sh ee14`, the MMS2 at 115.7 MHz, 2026-12-20 22:44 to 2026-12-21 00:42): all 34
+real games ran, 12 different samples of main RAM of 12 in each but Nittere Shiki! Mirai Yosou Studio, 4 of 12 with
+the picture changing, its usual few states (`lf14` 7, `he14` 6, `pc5` 5); Ikaruga (Port), for information, 12 of 12.
+Puyo Puyo Da! ran both as netboot image and cartridge. On the share as `NaomiDV1_20261220.rbf` in place of `lf14`.
+`ee11` (the same, seed 11) missed the system clock by 0.263 ns (CPU +0.614).
+
+Whole-machine simulation at 115.7 MHz (no delays in it): Ikaruga (GDL-0010) for 260 fields from the BIOS's start and
+Capcom vs. SNK Pro for 60: no stop and no check fired, but only as far as the BIOS's delay loops, before any picture.
 
 ### Build `s3` on the board (2026-12-04)
 
@@ -909,7 +1339,11 @@ still waited for the board lock, and at 13:13 it put `s3` back over `s4`; found 
   the 3D attract scenes run long on the core's slower CPU. Flycast with its SH-4 slowed shows both exactly: Heavy
   Metal's movie (45 s at full speed) takes 49 s at Flycast's 60 MHz and 58.5 s at 50 MHz; Toy Fighter's demo needs
   about 150 MHz of Flycast's for full speed (91 s at 70-100 MHz against 51 s). Key rate scaling, the DSP, the timers
-  and volume ruled out (`work/hmgeo/notes.txt`). The main goal's speed work, not a sound fix.
+  and volume ruled out (`work/hmgeo/notes.txt`). The main goal's speed work, not a sound fix. On `lf14` (NaomiDV1_20261218.rbf,
+  elastic vblank Auto, which is on for this game) Heavy Metal's sound is in step with its picture; its announcer's
+  "Round 1" and "Fight" are slightly distorted in the demo, the same with the elastic vblank off (the owner,
+  2026-12-19). Much better at Audio level -6 dB (the owner, the same day): the mix past full scale at 0 dB, as in Giga
+  Wing 2 and Capcom vs. SNK 2.
 - **Power Stone 2's intro: two blue dots** in the middle of the screen where its credits text comes now and then:
   the sea showing through the black ground plane: two slivers at the horizon whose depth steps saturated in the list
   builder (d4d85d4: the step rescaled instead; about +129 ALMs; 58 of 58 frames equal to the model's picture).
