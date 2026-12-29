@@ -213,8 +213,12 @@ module sh4_l2 #(
 	wire  [2:0]  f_word = (fk[5:3] == 3'd0) ? b_word + fk[2:0] : fk[2:0];
 	wire  [LB-1:0] r_line = r_addr[LB+4:5];
 	wire         go_ahead = r_burst && !off && (r_line <= LB'((32'd1 << LB) - 32'(AL)));   // (not past main RAM's end)
+	// (reading down: the CPU's line is just below a recent read-ahead's first line, lb0 or lb1, 0 for none. Its line
+	// plus one, a bit wider so that it is never 0, is compared with both: one adder, 2026-12-25, room: were a
+	// decrement and a zero test each)
+	wire  [LB:0] r_next = {1'b0, r_line} + 1'b1;         // (LB+1 bits: the sum's width)
 	wire         go_down = r_burst && !off && (r_line >= LB'(AL - 1)) &&
-	                       ((lb0 != '0 && r_line == lb0 - LB'(1)) || (lb1 != '0 && r_line == lb1 - LB'(1)));
+	                       (r_next == {1'b0, lb0} || r_next == {1'b0, lb1});
 	wire  [10:0] tok_set = tok_idx[10:0];
 	logic [TW-1:0] t_q;
 	logic [31:0] d0e_q, d0o_q, d1e_q, d1o_q;

@@ -251,9 +251,9 @@ always_comb begin
         default: begin
             if(s_hit)                                           //a kept register (TEND, TDFE; TDRE, TEND read 1)
                 rd = sto_q | ((s_i == 6'd20) ? 32'h0060 : (s_i == 6'd27) ? 32'h0084 : 32'd0);
-            else if(a >= 32'hFFD8_0008 && a < 32'hFFD8_002C)    //TMU channels: 12 bytes apart
-                for(int n = 0; n < 3; n++) begin
-                    if(a == 32'hFFD8_0008 + 12 * n) rd = tcor[n];
+            else                                                //TMU channels: 12 bytes apart (no range check: the
+                for(int n = 0; n < 3; n++) begin                //nine addresses are all in FFD8_0008-0028, 2026-12-25,
+                    if(a == 32'hFFD8_0008 + 12 * n) rd = tcor[n];   //room)
                     if(a == 32'hFFD8_000C + 12 * n) rd = tcnt[n];
                     if(a == 32'hFFD8_0010 + 12 * n) rd = {16'd0, tcr[n]};
                 end
@@ -309,11 +309,15 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
         if(i_PCLK_TICK) presc <= presc + 10'd1;
         for(int n = 0; n < 3; n++)
             if(i_PCLK_TICK && tstr[n] && tmu_edge(tcr[n][2:0], presc)) begin
-                if(tcnt[n] == 32'd0) begin
+                //(at 0 the count's decrement borrows: the borrow is the zero test, 2026-12-25, room: a 32-bit
+                //compare a channel)
+                logic [32:0] dec;
+                dec = {1'b0, tcnt[n]} - 33'd1;
+                if(dec[32]) begin
                     tcnt[n]   <= tcor[n];
                     tcr[n][8] <= 1'b1;                          //UNF
                 end
-                else tcnt[n] <= tcnt[n] - 32'd1;
+                else tcnt[n] <= dec[31:0];
             end
 
         //the system's channel-2 engine finished

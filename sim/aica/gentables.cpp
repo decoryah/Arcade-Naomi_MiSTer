@@ -17,9 +17,21 @@ int main()
     printf("function automatic [31:0] aeg_dsr(input logic [5:0] i);  // decay, release and filter envelope rates\n    case (i)\n");
     for (int i = 0; i < 64; i++) printf("        6'd%d: aeg_dsr = 32'd%u;\n", i, t.dsr[i]);
     printf("    endcase\nendfunction\n");
-    printf("function automatic [10:0] plfo_scale(input logic [2:0] s, input logic [7:0] i);  // pitch LFO steps\n    case ({s, i})\n");
+    // The pitch LFO's steps lie in 896..1168, and bit 8 is bit 9 in every one: the table keeps bits 10, 9 and 7..0, and
+    // plfo_scale puts bit 8 back (2026-12-25, room: synthesis makes a block RAM ROM of the table, 2048 x 10 in two
+    // blocks where 2048 x 11 took three)
     for (int s = 0; s < 8; s++)
-        for (int i = 0; i < 256; i++) printf("        11'd%d: plfo_scale = 11'd%d;\n", s * 256 + i, t.plfo[s][i]);
-    printf("    endcase\nendfunction\n");
+        for (int i = 0; i < 256; i++) {
+            const int p = t.plfo[s][i];
+            if (p < 0 || p > 2047 || ((p >> 8) & 1) != ((p >> 9) & 1)) {
+                fprintf(stderr, "gentables: the pitch LFO step %d (scale %d, index %d) does not have bit 8 equal to bit 9\n", p, s, i);
+                return 1;
+            }
+        }
+    printf("function automatic [10:0] plfo_scale(input logic [2:0] s, input logic [7:0] i);  // pitch LFO steps\n");
+    printf("    logic [9:0] p;  // bits 10, 9 and 7..0 (bit 8 is bit 9)\n    case ({s, i})\n");
+    for (int s = 0; s < 8; s++)
+        for (int i = 0; i < 256; i++) printf("        11'd%d: p = 10'd%d;\n", s * 256 + i, ((t.plfo[s][i] >> 1) & 0x300) | (t.plfo[s][i] & 0xff));
+    printf("    endcase\n    plfo_scale = {p[9:8], p[8], p[7:0]};\nendfunction\n");
     return 0;
 }

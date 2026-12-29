@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Make a finished Quartus build a release (as the Atomiswave core's tools/release.py): copy the RBF to
-releases/NaomiDV1_<YYYYMMDDx>.rbf with the fitter's and the timing analyser's summaries (.fit.summary / .sta.summary) from the
+releases/NaomiDV1_<YYYYMMDDx>.rbf (with --hdmi: releases/NaomiHDMI_<YYYYMMDDx>.rbf, the HDMI build) with the fitter's and the timing analyser's summaries (.fit.summary / .sta.summary) from the
 same build directory, and print the numbers. MiSTer finds the core by the MRAs' <rbf> name (NaomiDV1) plus the date that follows
 it in the file name, so keep both. A release is first qualified at 115.7 MHz on every game on the owner's MiSTer
 (../work/check_nb.sh: all cartridge and netboot games, sel 3).
 
-  python tools/release.py <build dir or RBF> <YYYYMMDDx>
+  python tools/release.py <build dir or RBF> <YYYYMMDDx> [--hdmi] [--sta <summaries dir>]
 
 The build directory holds Naomi.rbf (or the RBF named), Naomi.fit.summary and Naomi.sta.summary: a project's output_files/,
 or a seed build's directory (../work/exp/N_out with ../work/sta/<tag>/ for the summaries: give the RBF and --sta <dir>).
@@ -19,8 +19,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 REL = os.path.join(REPO, 'releases')
-CORE = 'NaomiDV1'       # the MRAs' <rbf> (mra/_DV1/); the file is NaomiDV1_<date>.rbf (the DV1 / CRT build, MISTER_DEBUG_NOHDMI;
-                        # a later HDMI build: NaomiHDMI_<date>.rbf, mra/_HDMI/)
+CORE = 'NaomiDV1'       # the MRAs' <rbf> (mra/_DV1/); the file is NaomiDV1_<date>.rbf (the DV1 / CRT build, MISTER_DEBUG_NOHDMI)
+HDMI = 'NaomiHDMI'      # --hdmi: the HDMI build, NaomiHDMI_<date>.rbf (its MRAs made from mra/_DV1/ by tools/package.py)
 
 
 def kv(path):
@@ -33,6 +33,10 @@ def kv(path):
 
 
 def main(argv):
+    global CORE
+    if '--hdmi' in argv:
+        argv = [a for a in argv if a != '--hdmi']
+        CORE = HDMI
     sta_dir = None
     if '--sta' in argv:
         i = argv.index('--sta')

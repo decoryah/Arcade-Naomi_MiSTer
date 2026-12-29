@@ -122,8 +122,8 @@ module holly_ch2
 	always_comb
 	begin
 		n_src = 5'd16 - {1'b0, src_w[3:0]};
-		// T32: the chunk's 2n longwords stay within 32 (so within a bank)
-		n_dst = (path == P_T64) ? 5'd16 - {1'b0, dst_w[3:0]} : (path == P_T32) ? 5'd16 - {1'b0, dst_w[4:1]} : 5'd16;
+		// T32: the chunk's 2n longwords stay within 32 (so within a bank); one subtract (2026-12-26, room)
+		n_dst = 5'd16 - ((path == P_T64) ? {1'b0, dst_w[3:0]} : (path == P_T32) ? {1'b0, dst_w[4:1]} : 5'd0);
 		n_go = (n_src < n_dst) ? n_src : n_dst;
 		if ({17'd0, n_go} > rd_left) n_go = rd_left[4:0];
 	end
@@ -135,6 +135,8 @@ module holly_ch2
 	// chain this was the system clock's slowest path in fits such as ky14 (cart DMA's state -> pend, -0.294 ns)
 	wire [5:0] pend_rv = pend - {5'd0, m_rvalid};
 	wire [5:0] pend_tk = pend_rv + {1'b0, n_q};
+	// (S_FIFO, S_TWAIT, S_YOUT: one next value; no burst is asked for in the last two, 2026-12-26, room)
+	wire [5:0] pend_n = rd_take ? pend_tk : pend_rv;
 	wire pop_ta = (st == S_FIFO) && ta_valid && ta_ready;
 	wire [63:0] head = fm[frp[4:0]];
 
@@ -189,6 +191,18 @@ module holly_ch2
 `endif
 
 	assign busy = (st != S_IDLE);
+	// the bytes moved: len itself (2026-12-26, room: a register took it at S_END). Its one reader, cpu_bridge.sv, takes
+	// it with done, and len changes only when the next transfer is taken, in S_IDLE, from the clock after done on.
+	assign moved = len;
+	// synthesis translate_off
+	logic [31:0] moved_q;               // (the register it was, to check that)
+	always_ff @(posedge clk)
+	begin
+		if (st == S_END) moved_q <= len;
+		if (done && moved != moved_q) $fatal(1, "holly_ch2: the bytes moved differ at done");
+		if (st == S_FIFO && rev) $fatal(1, "holly_ch2: the FIFO path with rev");
+	end
+	// synthesis translate_on
 
 	// the texture path's place in video memory: the 64-bit path's word, or the 32-bit path's longword's word (its
 	// bank's half: dst_w[20])
@@ -300,6 +314,13 @@ module holly_ch2
 			yblocks <= 13'(({1'b0, yuv_size[5:0]} + 7'd1) * ({1'b0, yuv_size[11:6]} + 7'd1));
 		end
 `endif
+		// a burst asked for (S_FIFO, S_TRD: m_rd only there): one adder each for the source's progress (2026-12-26, room:
+		// both states had their own). rev (video memory back into main RAM) is never set in S_FIFO (checked above).
+		if (rd_take)
+		begin
+			if (!rev) src_w <= src_w + SRCW'(n_q);
+			rd_left <= rd_left - {17'd0, n_q};
+		end
 		case (st)
 			S_IDLE:
 				if (c2_go || start)
@@ -367,12 +388,7 @@ module holly_ch2
 				end
 			S_FIFO:
 			begin
-				if (rd_take)
-				begin
-					src_w <= src_w + SRCW'(n_q);
-					rd_left <= rd_left - {17'd0, n_q};
-				end
-				pend <= rd_take ? pend_tk : pend_rv;
+				pend <= pend_n;
 				if (step)
 				begin
 					half <= !half;
@@ -391,7 +407,7 @@ module holly_ch2
 `ifdef NAOMI
 			S_YOUT:
 			begin
-				pend <= pend_rv;
+				pend <= pend_n;                         // (pend_rv: no burst is asked for here)
 				case (yph)
 					2'd0:
 						if (pend == 6'd0 && !m_rvalid)
@@ -445,15 +461,13 @@ module holly_ch2
 			S_TRD:
 				if (rd_take)
 				begin
-					if (!rev) src_w <= src_w + SRCW'(n_q);
-					rd_left <= rd_left - {17'd0, n_q};
 					pend <= r32 ? {n_q, 1'b0} : {1'b0, n_q};
 					cbeats <= {1'b0, n_q};
 					st <= S_TWAIT;
 				end
 			S_TWAIT:
 			begin
-				pend <= pend_rv;
+				pend <= pend_n;                         // (pend_rv: no burst is asked for here)
 				if (pend == 6'd1 && m_rvalid)
 				begin
 					wleft <= (path == P_T32 && !rev) ? cbeats << 1 : cbeats;
@@ -483,12 +497,8 @@ module holly_ch2
 			begin
 				done <= !pv;
 				pd_done <= pv;
-				moved <= len;
-				case (path)
-					P_T64: stat_end <= 32'hA400_0000 + {8'd0, stat0[23:5], 5'd0} + len;
-					P_T32: stat_end <= 32'hA500_0000 + {8'd0, stat0[23:5], 5'd0} + len;
-					default: stat_end <= stat0;
-				endcase
+				// the texture paths' end above 0xA4000000 (T64) or 0xA5000000 (T32): one adder (2026-12-26, room: one each)
+				stat_end <= path[1] ? {7'h52, path[0], 24'd0} + {8'd0, stat0[23:5], 5'd0} + len : stat0;
 				st <= S_IDLE;
 			end
 			default: st <= S_IDLE;

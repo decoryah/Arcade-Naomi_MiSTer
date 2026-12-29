@@ -73,7 +73,12 @@ module aica_voices (
         if (!init && wi == 5'd0) c_wd[15:14] = 2'b00;  // KYONEX and KYONB are kept apart
     end
     bram_be #(.W(288), .D(64), .LANE(32)) u_cra (.clk, .we(c_we), .wa(c_wa), .be(c_be), .wd(c_wd), .ra(raddr[12:7]), .rq(cqa));
-    bram_be #(.W(288), .D(64), .LANE(32)) u_crb (.clk, .we(c_we), .wa(c_wa), .be(c_be), .wd(c_wd), .ra(v), .rq(cqb));
+    // B: read in Q_RD only, held, through the output register: the voice's registers (rl) from Q_REGS until the next
+    // voice's Q_LOAD, as the 288 registers loaded in Q_LOAD were (2026-12-25, room: rl was those registers; word 0's
+    // bits 15:14 are 0 in the memory, and the KYONB copy rl had there fed nothing)
+    logic        crb_re;                    // (Q_RD: below, after the sequencer's states)
+    bram_be #(.W(288), .D(64), .LANE(32), .RE(1), .OREG(1)) u_crb (.clk, .we(c_we), .wa(c_wa), .be(c_be), .wd(c_wd), .ra(v),
+        .re(crb_re), .rq(cqb));
     logic [12:0] raddr_q;
     always_ff @(posedge clk) raddr_q <= raddr;
     wire  [15:0] rword = (raddr_q[6:2] < 5'd18) ? cqa[{raddr_q[6:2], 4'd0} +: 16] : 16'd0;
@@ -101,16 +106,18 @@ module aica_voices (
     logic        s_we;
     logic [5:0]  sw_a;                      // the voice the store writes (the sequencer has moved on)
     logic [63:0] s_lpd;
-    // the monitor's copies: {aegv[31:16], aegs, ca[15:0]} and {LEA, LSA}, read at mslc
+    // the monitor's copies: {aegv[31:16], aegs, ca[15:0]} and {LEA, LSA}, read at mslc (u_lra one block of four bytes:
+    // 2026-12-25, room; Quartus made a block of each byte)
     logic [33:0] mram [0:63];
     logic [33:0] mq;
     logic [31:0] lq;
-    bram_be #(.W(32), .D(64)) u_lra (.clk, .we(init || (wreg && (wi == 5'd2 || wi == 5'd3))), .wa(init ? ic : wv),
+    bram_be #(.W(32), .D(64), .LANE(32)) u_lra (.clk, .we(init || (wreg && (wi == 5'd2 || wi == 5'd3))), .wa(init ? ic : wv),
         .be(init ? 4'hF : (wi == 5'd2) ? {2'b00, wbe} : {wbe, 2'b00}), .wd(init ? 32'd0 : {wdata, wdata}), .ra(mslc), .rq(lq));
 
     // the voice being worked on
     logic [4:0]  ri;
     logic [15:0] rl [0:17];
+    always_comb for (int i = 0; i < 18; i++) rl[i] = cqb[16 * i +: 16];
     logic        en;
     logic [16:0] ca;
     logic [9:0]  frac;
@@ -148,16 +155,18 @@ module aica_voices (
     // what the registers mean, and the LFO (with this voice's pending reload)
     logic [9:0]  g_lcnt;
     logic [7:0]  g_lst, g_alfo;
-    logic [10:0] g_plfo;
+    // The pitch LFO's step without its bit 8, which is bit 9 in every step (the table's: sim/aica/gentables.cpp checks
+    // it), and bit 8 put back after the register: the table goes into a block RAM ROM 10 bits wide, each of its bits
+    // into one of these registers (2026-12-25, room: two blocks, not three)
+    logic [9:0]  g_plfo10;
+    wire  [10:0] g_plfo = {g_plfo10[9:8], g_plfo10[8], g_plfo10[7:0]};
     logic [2:0]  g_fmt;
-    logic [22:0] g_sa;
-    logic [15:0] g_lsa, g_lea;
-    logic        g_lpctl, g_lpslnk, g_kyonb, g_voff, g_fegon;
+    logic        g_sa0;                     // (SA's bit 0, masked for PCM16)
+    logic        g_kyonb, g_fegon;
     logic [17:0] g_rate;
     logic [31:0] g_aegr, g_fegr1;           // the envelopes' rates for their states (aegs, fegs)
-    logic [9:0]  g_decay2, g_attl, g_attr, g_attd;
+    logic [9:0]  g_attl, g_attr, g_attd;
     logic signed [12:0] g_q;
-    logic [12:0] g_flv [0:4];
     logic [3:0]  g_isel;
     logic        lfo_step;
     logic [9:0] r_lcnt;
@@ -191,27 +200,23 @@ module aica_voices (
         .aeg_st(aegs), .feg_st(fegs), .aeg_r(r_aegr), .feg_r(r_fegr1)
     );
     // registered: from a voice's registers and LFO state to the step and arithmetic was 6 ns too long at 81 MHz;
-    // the sequencer waits a clock after each change of the decoder's inputs (Q_REGS, Q_LFOW, Q_LSTEP2)
+    // the sequencer waits a clock after each change of the decoder's inputs (Q_REGS, Q_LFOW, Q_LSTEP2). The fields
+    // that are plain bits of rl (SA but its bit 0, LSA, LEA, LPCTL, LPSLNK, VOFF, DECAY2's bits, FLV0..4) go from rl
+    // itself: rl changes only into Q_REGS, and nothing reads them before Q_KEY, so they are the same there
+    // (2026-12-25, room: their copies, 125 registers)
     always_ff @(posedge clk) begin
         g_lcnt <= r_lcnt;
         g_lst <= r_lst;
         g_alfo <= r_alfo;
-        g_plfo <= r_plfo;
+        g_plfo10 <= {r_plfo[10:9], r_plfo[7:0]};
         g_fmt <= r_fmt;
-        g_sa <= r_sa;
-        g_lsa <= r_lsa;
-        g_lea <= r_lea;
-        g_lpctl <= r_lpctl;
-        g_lpslnk <= r_lpslnk;
+        g_sa0 <= r_sa[0];
         g_kyonb <= r_kyonb;
-        g_voff <= r_voff;
         g_rate <= r_rate;
         g_aegr <= r_aegr;
         g_fegr1 <= r_fegr1;
-        g_decay2 <= r_decay2;
         g_fegon <= r_fegon;
         g_q <= r_q;
-        g_flv <= r_flv;
         g_attl <= r_attl;
         g_attr <= r_attr;
         g_attd <= r_attd;
@@ -234,11 +239,11 @@ module aica_voices (
     // The filter envelope's target: FLV1 .. FLV4 in attack, decay 1, decay 2 and release, as voice.h's fegStep has it.
     // The index was a 2-bit sum, so in release (3 + 1) it wrapped to FLV0 and FLV4 went unused (2026-12-17, the owner
     // approved the fix)
-    wire  [12:0] feg_tgt = g_flv[3'(fegs) + 3'd1];
+    wire  [12:0] feg_tgt = r_flv[3'(fegs) + 3'd1];
     aica_vdp u_dp (
         .clk(clk), .rst(rst), .start(d_start), .s0(s0), .s1(s1), .fp(frac), .feg_on(g_fegon), .feg_val(fegv), .q(g_q),
-        .prev1(p1), .prev2(p2), .fsave(fs), .voff(g_voff), .alfo(g_alfo), .aeg_val(aegv), .att_l(g_attl), .att_r(g_attr),
-        .att_d(g_attd), .aeg_state(aegs), .aeg_rate(aeg_rate), .decay2(g_decay2), .lpslnk(g_lpslnk), .feg_state(fegs),
+        .prev1(p1), .prev2(p2), .fsave(fs), .voff(r_voff), .alfo(g_alfo), .aeg_val(aegv), .att_l(g_attl), .att_r(g_attr),
+        .att_d(g_attd), .aeg_state(aegs), .aeg_rate(aeg_rate), .decay2(r_decay2), .lpslnk(r_lpslnk), .feg_state(fegs),
         .feg_rate(g_fegr1), .feg_tgt(feg_tgt),
         .done(d_done), .o_l(d_ol), .o_r(d_or), .o_d(d_od), .n_prev1(d_p1), .n_prev2(d_p2), .n_fsave(d_fs),
         .n_aeg_val(d_aegv), .n_aeg_state(d_aegs), .n_release(d_rel), .n_disable(d_dis), .n_feg_val(d_fegv),
@@ -254,8 +259,8 @@ module aica_voices (
     logic        t_inl, t_lpd;
     logic [31:0] t_noise;
     aica_vstep u_step (
-        .clk(clk), .rst(rst), .start(t_start), .kon(t_kon), .fmt(g_fmt), .sa(g_sa), .lsa(g_lsa), .lea(g_lea),
-        .lpctl(g_lpctl), .lpslnk(g_lpslnk), .rate(g_rate), .plfo(g_plfo), .aeg_state(aegs), .ca(ca), .frac(frac),
+        .clk(clk), .rst(rst), .start(t_start), .kon(t_kon), .fmt(g_fmt), .sa({r_sa[22:1], g_sa0}), .lsa(r_lsa), .lea(r_lea),
+        .lpctl(r_lpctl), .lpslnk(r_lpslnk), .rate(g_rate), .plfo(g_plfo), .aeg_state(aegs), .ca(ca), .frac(frac),
         .s0(s0), .s1(s1), .quant(q), .ls_quant(lsq), .ls_prev(lsp), .in_loop(inl), .looped(1'b0), .noise(noise),
         .rd_req(rd_req), .rd_addr(rd_addr), .rd_byte(rd_byte), .rd_ack(rd_ack), .rd_data(rd_data),
         .done(t_done), .n_ca(t_ca), .n_frac(t_frac), .n_s0(t_s0), .n_s1(t_s1), .n_quant(t_q), .n_ls_quant(t_lsq),
@@ -283,6 +288,7 @@ module aica_voices (
     typedef enum logic [4:0] { Q_IDLE, Q_NEXT, Q_RD, Q_LOAD, Q_REGS, Q_KEY, Q_KON, Q_LFO, Q_LFOW, Q_DP, Q_DPW, Q_STEP,
                                Q_STEPW, Q_LSTEP, Q_LSTEP2, Q_STORE, Q_DONE } qst_t;
     qst_t        qs;
+    assign crb_re = qs == Q_RD;
     logic [1:0]  owed;                      // sample ticks that came while a pass ran: made up after it (three at most)
     logic [2:0]  pv;                        // this voice's pending key events, taken when it came up
     logic        off_after;
@@ -346,13 +352,13 @@ module aica_voices (
                 end
                 Q_RD: qs <= Q_LOAD;     // the voice's registers and state come out of their memories
                 Q_LOAD: begin
-                    for (int i = 0; i < 18; i++) rl[i] <= cqb[16 * i +: 16];
-                    rl[0] <= {1'b0, kyonb[v], cqb[13:0]};
                     en <= env[v]; lpd <= s_lpd[v] && !lpc_v; lpx <= lpc_v; lpe <= 1'b0;
                     {ca, frac, s0, s1, lsp, q, lsq, inl, noise, aegv, fs, aegs, fegs, fegv, p1, p2, lcnt, lst} <= sq;
                     pv <= kx ? fold(pend[v], kb[v]) : pend[v]; pend[v] <= P_NONE;    // (with this clock's KYONEX)
                     lfo_now_rel <= lfo_rel[v] || (lw && wv == v);
-                    lfo_now_res <= lfo_res[v] || (lw && wv == v && (wbe[1] ? wdata[15] : lfore[v]));
+                    // (lfore[wv], as the write's own test above has it: wv is v where it counts; 2026-12-25, room, one
+                    // 64-to-1 select fewer)
+                    lfo_now_res <= lfo_res[v] || (lw && wv == v && (wbe[1] ? wdata[15] : lfore[wv]));
                     lfo_rel[v] <= 1'b0; lfo_res[v] <= 1'b0;
                     kyonb_clr <= 1'b0;
                     qs <= Q_REGS;
@@ -365,7 +371,7 @@ module aica_voices (
                     on = ((pv == P_ON || pv == P_ONOFF) && aegs == RELEASE) || pv == P_OFFON || pv == P_OFFONOFF;
                     off_after = pv == P_OFF || pv == P_ONOFF || pv == P_OFFONOFF;
                     if (on) begin
-                        en <= 1'b1; aegs <= ATTACK; aegv <= 32'h0280_0000; fegs <= ATTACK; fegv <= {g_flv[0], 16'd0};
+                        en <= 1'b1; aegs <= ATTACK; aegv <= 32'h0280_0000; fegs <= ATTACK; fegv <= {r_flv[0], 16'd0};
                         p1 <= '0; p2 <= '0; fs <= '0; ca <= '0; frac <= '0; lpd <= 1'b0;
                         q <= 15'd127; lsq <= '0; lsp <= '0; inl <= 1'b0; s0 <= '0;
                         qs <= Q_KON;
@@ -451,6 +457,7 @@ module aica_voices (
         if (!rst && (d_start || dp_run) && (aegs != aegs_q || fegs != fegs_q))
             $fatal(1, "aica_voices: an envelope's state changed under its rate (aegs %0d/%0d fegs %0d/%0d)", aegs_q, aegs,
                    fegs_q, fegs);
+        if (r_plfo[8] !== r_plfo[9]) $fatal(1, "aica_voices: a pitch LFO step %0d with bit 8 other than bit 9", r_plfo);
     end
     // synthesis translate_on
 endmodule

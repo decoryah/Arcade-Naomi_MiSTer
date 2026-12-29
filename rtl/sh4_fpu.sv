@@ -32,7 +32,9 @@
 // FIPR beside the scalar operations (2026-12-15): vstart starts a FIPR in sh4_fvec without the unit's state machine
 // (int_pipe.sv's bgv_*), so that a scalar operation may run while the FIPR does; its result comes as vdone and vres,
 // vres held until the next FIPR or FTRV. vcancel drops it, and cancel leaves it alone while vbusy says one is there
-// (no FTRV runs then: int_pipe.sv starts neither FIPR nor FTRV while one is).
+// (no FTRV runs then: int_pipe.sv starts neither FIPR nor FTRV while one is, nor that FIPR while an FTRV's rows are
+// in sh4_fvec: one operation there at a time, which its output row count relies on, 2026-12-25, room; checked there
+// in simulation).
 // Division (2026-12-12 on the Atomiswave core, 2026-12-15 here; it took two quotient bits a clock, 17 clocks): the 28
 // quotient bits q = (mb << 27) / ma and the remainder are the same as the restoring division's, found with multipliers:
 // a reciprocal of ma from a table (10 bits), two Goldschmidt steps on the quotient (n * x, then twice n += n * d, d the
@@ -87,7 +89,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 	endfunction
 
 	// ---------------------------------------------------------------- state
-	typedef enum logic [4:0] { S_IDLE, S_START, S_ALIGN, S_ADD, S_SUM, S_NORM, S_LZ, S_SHIFT, S_ROUND, S_DIV, S_DIV2, S_DIV3, S_DIV4, S_DIV5, S_DIV0, S_SQRT, S_DONE,
+	typedef enum logic [4:0] { S_IDLE, S_START, S_ALIGN, S_ADD, S_SUM, S_NORM, S_LZ, S_SHIFT, S_ROUND, S_DIV, S_DIV2, S_DIV3, S_DIV4, S_DIV5, S_DIV0, S_SQRT,
 	                           S_VEC } st_t;
 	st_t         st;
 	logic [3:0]  o;
@@ -266,7 +268,14 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 			S_IDLE, S_START:
 				begin
 					fp_t A, B, C;
+					logic [23:0] am, bm, cm;
 					A = unpack(a_x); B = unpack(b_x); C = unpack(c_x);
+					// the significands with their leading one whatever the exponent, for the products, FADD's order and
+					// every use of a's (2026-12-25, room: they were zero for a zero or denormal operand, a gate on each bit
+					// and the zero test's levels in front of the multipliers): an operation with such an operand there
+					// always has a special result (sp; FMAC's zero sums too), and its arithmetic's values are never read (nor
+					// is rzo then). FMAC's addend b keeps B.m: it is no special value when zero.
+					am = {1'b1, a_x[22:0]}; bm = {1'b1, b_x[22:0]}; cm = {1'b1, c_x[22:0]};
 					o <= op_l; rzo <= rz_l;
 					sp <= 1'b0; rst_k <= 1'b0; t <= 1'b0;
 					case (op_k)
@@ -282,11 +291,11 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							else if (A.zero) begin sp <= 1'b1; spec <= {B.s, b_x[30:0]}; end
 							else if (B.zero) begin sp <= 1'b1; spec <= {as_, a_x[30:0]}; end
 							// the larger magnitude first
-							if ({B.e, B.m} >= {A.e, A.m}) begin
+							if (b_x[30:0] >= a_x[30:0]) begin
 								xs <= B.s; xe <= {3'd0, B.e}; xm <= {1'b0, B.m, 26'd0};
-								ys <= as_; ye <= {3'd0, A.e}; ym <= {1'b0, A.m, 26'd0};
+								ys <= as_; ye <= {3'd0, A.e}; ym <= {1'b0, am, 26'd0};
 							end else begin
-								xs <= as_; xe <= {3'd0, A.e}; xm <= {1'b0, A.m, 26'd0};
+								xs <= as_; xe <= {3'd0, A.e}; xm <= {1'b0, am, 26'd0};
 								ys <= B.s; ye <= {3'd0, B.e}; ym <= {1'b0, B.m, 26'd0};
 							end
 							nx = S_ALIGN;
@@ -301,7 +310,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 								else if (A.inf || B.inf) begin sp <= 1'b1; spec <= {ps, 8'hff, 23'd0}; end
 								else if (A.zero || B.zero) begin sp <= 1'b1; spec <= {ps, 31'd0}; end
 								rs <= ps; re <= 11'(B.e) + 11'(A.e) - 11'sd127;
-								rm <= {48'(B.m) * 48'(A.m), 3'd0};
+								rm <= {48'(bm) * 48'(am), 3'd0};
 								nx = S_LZ;
 							end else begin
 								// c * a + b: the product exact, then the sum, rounded once
@@ -322,7 +331,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 								else if (A.zero || C.zero) begin sp <= 1'b1; spec <= {B.s, b_x[30:0]}; end
 								// the product with its leading one at bit 49, as b's: the two then compare by exponent
 								// and magnitude, and the sum's carry fits
-								pr = 48'(C.m) * 48'(A.m);
+								pr = 48'(cm) * 48'(am);
 								pe = (pr[47] ? 11'(C.e) + 11'(A.e) - 11'sd126 : 11'(C.e) + 11'(A.e) - 11'sd127);
 								pm = pr[47] ? {1'b0, pr, 2'd0} : {1'b0, pr[46:0], 3'd0};
 								// where the exponents already say which term is larger, ordered here (no S_SUM: 2026-12-09, from
@@ -346,7 +355,7 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							else if (A.inf || B.zero) begin sp <= 1'b1; spec <= {B.s ^ A.s, 31'd0}; end
 							re <= 11'(B.e) - 11'(A.e) + 11'sd127;
 							dq <= B.m;
-							dd <= {1'b0, A.m};
+							dd <= {1'b0, am};
 							q <= 28'd0;
 							it <= 6'd0;
 							nx = S_DIV;
@@ -370,7 +379,9 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 						end
 						FLOAT: if (!DIVU) begin
 							logic [31:0] mag;
-							mag = i_l[31] ? 32'(-i_l) : i_l;
+							// (the magnitude as i ^ s + s, s its sign: one adder, 2026-12-25, room: there were a negation and a
+							// choice after it)
+							mag = (i_l ^ {32{i_l[31]}}) + {31'd0, i_l[31]};
 							rs <= i_l[31];
 							re <= 11'sd157;
 							rm <= {mag, 19'd0};
@@ -384,12 +395,13 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							else if (A.zero || A.e < 8'd127) v = 32'd0;
 							else if (A.e >= 8'd158) v = A.s ? 32'h8000_0000 : 32'h7fff_ffff;
 							else begin
-								// (one shifter, 2026-12-17, room: A.m at bits 30..7 moved down 157 - e, 0 to 30 places)
-								v = {1'b0, A.m, 7'd0} >> 5'(8'd157 - A.e);
-								if (A.s) v = -v;
+								// (one shifter, 2026-12-17, room: a's significand at bits 30..7 moved down 157 - e, 0 to 30 places)
+								v = {1'b0, am, 7'd0} >> 5'(8'd157 - A.e);
+								// (negative: -v as ~v + 1, one adder, 2026-12-25, room: there were a negation and a choice)
+								v = (v ^ {32{A.s}}) + {31'd0, A.s};
 							end
 							sp <= 1'b1; spec <= v;
-							nx = S_DONE;
+							nx = S_ROUND;
 						end
 						FCMPEQ, FCMPGT: if (!DIVU) begin
 							logic eq, gt;
@@ -404,32 +416,44 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 							end
 							t <= (op_l == FCMPEQ) ? eq : gt;
 							sp <= 1'b1; spec <= 32'd0;
-							nx = S_DONE;
+							nx = S_ROUND;
 						end
-						default: begin sp <= 1'b1; spec <= QNAN; nx = S_DONE; end
+						// (a result that is its special value, sp, goes out through S_ROUND, which gives spec then: 2026-12-25,
+						// room: there was a state S_DONE for it, and a third source for res)
+						default: begin sp <= 1'b1; spec <= QNAN; nx = S_ROUND; end
 					endcase
 					if (st == S_START || go_now) st <= nx;
 					else if (start) st <= (op == FIPR || op == FTRV) ? S_VEC : S_START;
 				end
 			// FMAC: put the larger term first
+			// (y is b here, its low 26 bits zero: ym > xm is its top 25 bits above xm's, 2026-12-25, room: the compare
+			// was 51 bits; checked below in simulation)
 			S_SUM: if (!DIVU) begin
-				if (ye > xe || (ye == xe && ym > xm)) begin      // exponents signed: a tiny product's is below 0
+				if (ye > xe || (ye == xe && ym[50:26] > xm[50:26])) begin  // exponents signed: a tiny product's is below 0
 					xs <= ys; xe <= ye; xm <= ym; ys <= xs; ye <= xe; ym <= xm;
 				end
 				st <= S_ALIGN;
 			end
 			// align the smaller term (bits shifted out jam into its last bit), then add or subtract
+			// (2026-12-25, room: ym shifted on its own 51 bits by 0 to 63 places, the bits shifted out found by a mask; it
+			// was {ym, 51 zeros} shifted by 0 to 127 places, the low half ORed. d is never below zero, the larger term being
+			// x, checked below in simulation, and 52 to 63 places leave the same as 51: nothing, all bits out)
 			S_ALIGN: if (!DIVU) begin
 				logic signed [10:0] d;
-				logic [101:0] w;
+				logic [5:0]  s;
 				d = xe - ye;
-				w = {ym, 51'd0} >> ((d > 11'sd51) ? 7'd51 : 7'(d));
-				ya <= w[101:51] | {50'd0, w[50:0] != 51'd0};
+				s = (d[9:6] != 4'd0) ? 6'd63 : d[5:0];
+				ya <= (ym >> s) | {50'd0, (ym & ~({51{1'b1}} << s)) != 51'd0};
 				st <= S_ADD;
 			end
+			// (one adder, 2026-12-25, room: xm - ya as xm + ~ya + 1, the one carried in below bit 0; there were an adder, a
+			// subtracter and a choice between them)
 			S_ADD: if (!DIVU) begin
-				if (ys == xs) rm <= xm + ya;
-				else rm <= xm - ya;
+				logic        sb;
+				logic [51:0] sum;
+				sb = ys != xs;
+				sum = {xm, 1'b1} + {ya ^ {51{sb}}, sb};
+				rm <= sum[51:1];
 				rs <= xs; re <= xe;
 				st <= S_LZ;
 			end
@@ -541,11 +565,6 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 					st <= S_IDLE;
 				end
 			end
-			S_DONE: begin
-				res <= spec;
-				done <= 1'b1;
-				st <= S_IDLE;
-			end
 			default: st <= S_IDLE;
 		endcase
 
@@ -562,6 +581,14 @@ module sh4_fpu #(parameter bit DIVU = 1'b0) (
 		                                  (op == FLOAT && i_l != i) || op_l != op))
 			$fatal(1, "sh4_fpu: go with operands that changed (op %0d: a %08x/%08x b %08x/%08x c %08x/%08x i %08x/%08x)",
 			       op, a_x, a, b_x, b, c_x, c, i_l, i);
+	// S_SUM compares the magnitudes' top 25 bits: y is FMAC's b there, {0, its significand, 26 zeros}
+	always_ff @(posedge clk)
+		if (!DIVU && !rst && st == S_SUM && ym[25:0] != 26'd0)
+			$fatal(1, "sh4_fpu: S_SUM with ym's low bits %07x (op %0d)", ym[25:0], o);
+	// the alignment (S_ALIGN) takes xe - ye's low ten bits: the larger term's exponent is never below the other's
+	always_ff @(posedge clk)
+		if (!DIVU && !rst && st == S_ALIGN && $signed(xe - ye) < 0)
+			$fatal(1, "sh4_fpu: S_ALIGN with xe %0d below ye %0d (op %0d)", xe, ye, o);
 	// the divider's normalising (S_LZ): its leading one is at bit 49 or 48 unless the result is a special value
 	always_ff @(posedge clk)
 		if (DIVU && !rst && !cancel && st == S_LZ && !sp && !rm[49] && !rm[48])

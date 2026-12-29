@@ -1219,6 +1219,212 @@ Puyo Puyo Da! ran both as netboot image and cartridge. On the share as `NaomiDV1
 Whole-machine simulation at 115.7 MHz (no delays in it): Ikaruga (GDL-0010) for 260 fields from the BIOS's start and
 Capcom vs. SNK Pro for 60: no stop and no check fired, but only as far as the BIOS's delay loops, before any picture.
 
+### Fixes from the Atomiswave and Dreamcast cores after the release 20261224 (2026-12-25)
+
+The owner (2026-12-25): the safe fixes first, of a list of what the two cores have that this one lacks. Each is the
+same logic as there, copied as files:
+- the store queues and the write-back buffer in registers again (0c42934: the Atomiswave's 50f1569). Not the MLABs of
+  418cd14: the timing check does not see a word read in the clock after its write. The Atomiswave's builds with them
+  froze at 115.7 MHz (Knights of Valour, about 50 s into its attract). The room of 418cd14 is given back;
+- no data request beside an older instruction that faults in EX (3f80e2f: the Dreamcast core's lock-up fix of
+  2026-12-24, found with Windows CE's lazy FPU switch). A load or store fired beside it was killed in WB after the
+  cache had taken it; a miss's answer then waited for a consumer that was gone, and the CPU stopped. A NAOMI game
+  that hits an illegal or FPU-disabled instruction could meet it;
+- the renderer's 10. to 12. in `renderer2d.md` (translucent polygons drawn as sent when the game asks, no second draw
+  of lists already drawn, a render to texture waiting for the last one's both parities) and the tile core's narrower
+  texture-coordinate stages (the Atomiswave's 5fc737e, 4e209e8, e8854d5, c9c76b0).
+
+Not taken (to be discussed): fog, the effect DSP, dual issue, the Dreamcast's early vblank, 480p, and the
+Atomiswave's 200064b (left out on purpose earlier). The Atomiswave's 9d9cc2a (ADDC/SUBC on one carry chain) is in here
+already in the NAOMI's own form (34b61f4).
+
+Benches against 0c42934's sources: the 32 CPU recordings give the same results (the same four known stops; KOF XI,
+Knights of Valour, Metal Slug 6 and Faster Than Speed to the clock), HS3's 122 tests pass; with presort off,
+`regress.sh` gives the same text and `pvr_all.sh` the same 58 lines.
+
+| Build | CPU | System | Hold | ALMs | DSP | On the MMS2 at 115.7 MHz (`work/check_t6.sh`) |
+|---|---|---|---|---|---|---|
+| `sf7` (c9a4133, seed 7) | +0.004 | +0.071 | +0.254 | 38,722 (92%) | 97 | qualifies (09:42-11:39): all 34 real games, Ikaruga (Port) too |
+| `sf14` (c9a4133, seed 14) | +0.807 | +0.051 | +0.246 | 38,819 (93%) | 97 | qualifies (11:39-13:35): the same |
+
+Both 547 RAM blocks (99%); `mp7`, the release, had 38,140 ALMs and 101 DSP blocks: the store queues in registers cost
+about 600 ALMs, the narrower tile core gives back 4 DSP blocks. `sf14` is on the share as `NaomiDV1_20261225.rbf`
+(13:36), its CPU side the widest of the two; `sf7` was there from 11:39.
+
+### Dual issue, from bonna79's fork (2026-12-25)
+
+78378cb takes the Atomiswave core's dual issue (fetch ahead and the fold, bonna79's work in their fork of the
+Atomiswave core, issue #6 there): the front end can bring two instructions a clock, and a simple second instruction
+(MOV #imm, ADD #imm, MOV Rm,Rn, NOP) issues with the one before it. `sh4.md`, "Speed work: two instructions a clock",
+has how it works. The 32 CPU recordings give the same results as c9a4133 (the same four known stops) and HS3's 122
+tests pass; the recordings' CPU clocks for the same instructions drop 0.1 to 4.5%, Block Pong-Pong's logo 14.3%.
+
+| Build | CPU | System | Hold | ALMs | DSP | On the MMS2 at 115.7 MHz (`work/check_t6.sh`) |
+|---|---|---|---|---|---|---|
+| `di7` (78378cb, seed 7) | +0.178 | +0.061 | +0.249 | 39,037 (93%) | 97 | not run |
+| `di14` (78378cb, seed 14) | +0.558 | +0.217 | +0.149 | 39,051 (93%) | 97 | qualifies (17:50-20:22): all 34 real games, Ikaruga (Port) too |
+
+Dual issue costs about 230-315 ALMs against `sf14`/`sf7`, no RAM or DSP blocks. `di14`'s main run was stopped after
+Zero Gunner 2 (32 games) on a misread: Virtua NBA and Virtua Tennis gave one picture three times, but the three are
+taken 1 s apart and both games held a screen (the title; a player's close-up), main RAM changing in all 12 samples.
+Both then ran 300 s each through their whole attracts (`rate_series.sh`), and the last two of the list, Mirai Yosou
+Studio (5 of 12, as always) and Ikaruga (Port), ran after them. `di14` is on the share as `NaomiDV1_20261225.rbf`
+since 20:22.
+
+What it buys on the board (2026-12-25, `work/rate_ab.sh`: each game's attract at 115.7 MHz in 480i, 300 s, on `sf14`
+and on `di14`; each counter group's rate a second over the run, its slowest 10 s in brackets, `lib_table.py`):
+
+| Game | `sf14` | `di14` |
+|---|---|---|
+| Capcom vs. SNK | 54.7 [45], 53.1 [42], 49.6 [36] | 55.1 [45], 53.3 [42], 50.0 [38] |
+| Toukon Retsuden 4 | 59.5 [56] | 59.7 [50], 59.6 [49], 59.5 [48] |
+| Marvel vs. Capcom 2 | 59.5 [58], 56.2 [50] | 59.5 [58], 56.5 [51] |
+| Giant Gram 2000 | 58.1 [46], 56.6 [43], 54.7 [40] | 58.0 [48], 56.5 [45], 54.7 [42] |
+| Heavy Metal: Geomatrix | 57.4 [49], 54.8 [43], 52.7 [41] | 57.5 [48], 55.0 [44], 52.9 [41] |
+| Power Stone | 59.7 [58], 52.7 [41] | 59.7 [58], 53.0 [42] |
+| Cannon Spike | 52.2 [40], 49.8 [36] | 52.6 [40], 50.1 [36] |
+| Zero Gunner 2 | 53.0 [35], 50.5 [30] | 53.4 [36], 50.8 [30] |
+| Virtua Tennis | 45.8 [31], 41.4 [26], 37.0 [27] | 46.1 [32], 41.7 [27], 37.3 [26] |
+| Virtua NBA | 49.1 [37] | 49.3 [32] |
+
+The game counters run 0.2 to 0.4 a second faster on `di14` in nine of the ten games (0.4-0.8%; Giant Gram 2000 the
+same), the slowest 10 s up or down by a few (the attract's heaviest stretch is not the same seconds in two runs).
+Much less than the trace bench's 1-4% fewer clocks; likely because a picture that misses its vblank waits for the
+next one, so only the pictures within a few % of the deadline gain, and the bench leaves out the memory, the renderer
+and the Maple bus (not measured).
+
+### 480p (31 kHz), from the Atomiswave core (2026-12-25)
+
+The Atomiswave's three commits, as files (5ea5681, 2676fb1, 9ef8fb3; nothing fixed in them since, its session said):
+
+- `aw2d_scanout.sv` (the NAOMI's was the Atomiswave's 151eeac to the byte, so taken whole): three clocks a pixel, and
+  480p, the board's own VGA timing (858 samples a line at 27 MHz, 525 lines). The sync generator's tick (`ce_spg`) is
+  13.5 MHz in every mode, so the game's timing is the same.
+- `holly_pvr.sv` (merged: the NAOMI's own changes and the series apart): in 480p a second frame buffer, a new
+  picture drawn into the one not shown, both parities of every picture (the second chained right after the first
+  when both and the copy fit before the next blank). And, in every mode, the sync generator's resync window is only
+  the lines just before the scan-out's blank (`in_step`): before, about half the starts settled with the vertical
+  blank interrupt half a 15 kHz line before the blank in every other field, and a game starting its drawing there
+  showed 60 pictures a second as 30 (the Atomiswave's Dolphin Blue).
+- `aw_pkg.sv`: `FB2_BASE` at byte 0x3D400000, 2 MB, just above the NAOMI's 16 MB video memory copy (the Atomiswave's
+  0x3CC00000 is inside it here); nothing else uses that area.
+- The menu (the owner's design on the Atomiswave): Scan rate 15 kHz / 31 kHz (status 1, never used here). 31 kHz
+  shows a warning and Switch to 31 kHz (status 29); the switch is kept only if the OSD is opened within 15 s (the
+  info box counts down), else the core goes back to 15 kHz and puts its settings back itself (`aw_scanrate.sv`,
+  `hps_io`'s `status_set`). A kept switch is status 30, saved with the settings; status 31 is the greyed Video 480p
+  line. The Atomiswave's bits 21-23 are taken here (the old clock field, the switch build's two bits). The menu text
+  grows from 903 to 1,692 bytes (DV1). In 480p the scandoubler is off (the HDMI build).
+
+Benches: `sim/aw2d/run_scan2.sh` (15 kHz: the new scan-out and e73f835's the same at every clock over six runs of
+14 fields with the modes changed at random; 480p: twelve checks and four mode switches) passes;
+`sim/scanrate/run_scanrate.sh`, with the NAOMI's bits, 20 checks pass. Against e73f835's sources (15 kHz): `tb_pvr
+-spg` the same in all three modes, and `pvr_all.sh` the same 58 lines (every frame 0 pixels off its reference).
+
+Builds of 9fe4afa (seeds 1-6 on the second PC with `work/fx/mkkit2.sh`'s kits, 38-45 min each; reports in
+`work/sta/sr<N>`):
+
+| Build | CPU | System | Hold | ALMs | DSP | On the MMS2 at 115.7 MHz (`work/check_t6.sh`) |
+|---|---|---|---|---|---|---|
+| `sr1` (seed 1) | +0.174 | +0.208 | +0.240 | 39,158 (93%) | 97 | not run |
+| `sr2` (seed 2) | +0.474 | +0.076 | +0.190 | 39,276 (94%) | 97 | not run |
+| `sr3` (seed 3) | +0.070 | +0.574 | +0.251 | 39,274 (94%) | 97 | not run |
+| `sr4` (seed 4) | +0.345 | -0.119 | +0.227 | 39,596 (94%) | 97 | missed |
+| `sr5` (seed 5) | +0.228 | +0.190 | +0.247 | 39,202 (94%) | 97 | the candidate (`work/exp/Naomi_20261225sr5_DV1.rbf`, md5 8b7f92a4); on the share as `NaomiDV1_20261226.rbf` since 2026-12-26 01:19 (`di14` in `work/exp/keep`). Qualifies in 480i (02:36-05:17, held 03:06-03:48 between games for the Dreamcast's and the owner's tests: `sr5` the first 8 games, `sr5b` the other 27): all 34 real games, Ikaruga (Port) too; Mirai Yosou Studio 3 RAM states of 12, cycling to the end (5-7 on earlier builds). Qualifies in 480p (`sr5p`, `P480=1`, 10:32-12:33): all 34 real games and Ikaruga (Port), every one 11-12 main RAM states of 12 but Mirai (5, cycling); Gundam and Virtua Tennis 1 picture in the first frame buffer but 2 and 3 in the second |
+| `sr6` (seed 6) | +0.587 | -0.094 | +0.250 | 39,268 (94%) | 97 | missed |
+| `sr7` (seed 7, here, 168 min) | +0.520 | -0.156 | +0.203 | 39,307 (94%) | 97 | missed |
+| `sr14` (seed 14, here, 155 min) | +0.053 | -0.061 | +0.240 | 39,173 (93%) | 97 | missed |
+
+480p costs about 150-550 ALMs against `di14` and one RAM block (548 of 553), no DSP.
+
+**Every build with 9fe4afa's 480p (`sr5`, `or1`, `or5`, the room-pass trees) shakes still pictures in 480p** (the Atomiswave
+session, 2026-12-26, seen by the owner on the Atomiswave in 480p: FotNS's title text, Dolphin Blue's bars): when a picture's
+second parity cannot be drawn before the next blank, the scan-out fills its rows with the mean of the rows above and
+below, and the parity drawn alternates picture to picture, so every still edge moves half a row a frame. 480i and
+240p are not affected. The Atomiswave's fix (the frame-buffer writer marks unchanged pixels; the scan-out takes a
+missing row from the other buffer where it is unchanged) is ported from its a8c0787 (2026-12-26: whole aw2d_fbw.sv,
+aw2d_scanout.sv, tb_fbw, tb_scan2, holly_pvr's hunks; both benches pass here as there; +4 RAM blocks, in the HDMI build
+LUT RAM instead: om and sm under AW_HDMI_ONLY). The writer's reads are PVR master 1, the arbiter's master 3, whose
+writes pass reads (ddr_wovr bit 0, on by default): without that a 480p parity takes up to twice as long.
+
+`sr5` and the others have the Atomiswave's 480p red shadow: none of the 24 `HDMI_TX_D` pins has its bit in the pin's
+output register (the fit report's Output Pins table, column Output Register), since sys_top's DV chain is folded into
+a RAM shift register. 01eb59f turns that off for `hdmi_out_d[*]` (`Naomi.qsf`). Builds of 01eb59f:
+
+| Build | CPU | System | Hold | ALMs | DSP | Output Register | On the MMS2 |
+|---|---|---|---|---|---|---|---|
+| `or5` (seed 5, here, 225 min next to `or1`) | +0.670 | -0.033 | | 39,336 (94%) | 97 | 24 of 24 | missed |
+| `or1` (seed 1, here, 336 min, its fit waited for `or5`'s) | +0.085 | +0.228 | +0.190 | 39,355 (94%) | 97 | 24 of 24 | **fails** (`work/exp/Naomi_20261226or1_DV1.rbf`, md5 cdd0691b; reports in `work/sta/or1`; 548 of 553 RAM blocks). 480i qualification 12:33-14:17: 28 games pass (Giant Gram 2000, Cannon Spike, DOA2, Slashout caught on still screens, 1 picture, RAM 12 of 12), then Virtua NBA stands on its title (main RAM 2 states of 12, flipping; every earlier build 12 of 12), Virtua Striker 2 after it runs (12 of 12): stopped there. Virtua NBA alone twice more on `or1` (`or1v`): 3 and 1 RAM states, the title; on `sr5` right after (`sr5v`) 12 of 12, 3 pictures. So `or1`'s placement is too slow at 115.7 MHz for it (the CPU is signed off at 73.6 MHz only, Naomi.sdc; its +0.085 there is the thinnest of these builds) |
+
+### The Atomiswave's room pass of 2026-12-26
+
+Ported as files (the Atomiswave's `work/coord/room_20261226`, patches 0001-0026, and its f374a63, 948a47d, f00d8a8,
+de2decc), each part benched against its base by a helper, then the whole against 01eb59f (`work/roomcheck2.sh`):
+system glue 0007/0008/0010 (0e2ce0d), FPU 0002/0003 (4767c05), 0006/0009/0016 (3186c47), CPU and cache f374a63 and
+0011-0015/0017 (4a47bd7), sound de2decc's voices part and 0023-0025 (30813e0; the NAOMI has no sound DSP), and the
+renderer: 948a47d (holly_pvr's registers read back from its store, without the fog normalisers), f00d8a8 (the early
+depth copy as `bram_be`, -16 RAM blocks), 0004, 0018-0021, and 0022 (ISP_BACKGND_D read back from the store, `wr_bd`,
+merged into 948a47d's `wr_*` flags). The whole against 01eb59f: holly_sb 46 of 46, the bus bench 45,360 of 45,360 (its
+log the same but for warnings), the CPU's recordings and HS3 the same, the renderer's regression the same (text and 14
+pictures), all 58 frame dumps through holly_pvr with 0 pixels differ and the same clocks. Speed: no cycle changes.
+
+### The HDMI build (2026-12-26)
+
+A second rbf, HDMI only (no analogue output, no direct video, no shadow mask), as the Atomiswave's (875917b, 20afc32):
+`Naomi.qsf`'s `MISTER_DEBUG_NOHDMI` line commented out and its two `AW_` lines in (935e3c1). `work/hdmi/mkfit.sh <dir>
+[seed]` copies the working tree to `E:/naomi_sim/hdmi/<dir>` so set (and `DOWNSCALE("false")`, as the Atomiswave's
+fits); `work/hdmi/fitrun.sh <dir>` builds it in a slot. The owner's rule for its room: no game may lose speed (no
+smaller L2, caches or renderer buffers).
+
+`fit1` (the room pass without its sound and renderer parts, seed 2) needed 583 of 553 RAM blocks: the scaler 36, the
+HDMI OSD 5. Three savings in parts only the HDMI build has, none in the core:
+- the scaler's two DDR3 burst buffers (`i_dpram`, `o_dpram`, 32 x 128 bits, 4 RAM blocks each) in LUT RAM
+  (`sys/ascal.vhd`: ramstyle "MLAB, no_rw_check"): -8;
+- the scaler's output lines up to 2048 pixels (`.OHRES(2048)` in `sys/sys_top.v`; the default 2304 adds a 256-pixel
+  part to each of the four line buffers): -4. Every MiSTer video mode but 2560x1440 is at most 2048 wide, and 2304
+  cannot show 2560 either;
+- the scaler's and the HDMI OSD's short delay chains kept registers (`AUTO_SHIFT_REGISTER_RECOGNITION OFF` on
+  `ascal:ascal` and `osd:hdmi_osd`, `Naomi.qsf`): -4.
+
+| Build | RAM blocks | ALMs | DSP | CPU | System | Scaler (pll_hdmi) | Hold |
+|---|---|---|---|---|---|---|---|
+| `fit2` (the whole room pass, the three savings, seed 2, 262 min) | 549 of 553 | 40,185 (96%) | 112 of 112 | -0.031 | -0.587 | -0.676 | +0.223 |
+
+It fits. Its timing is missed: the system's worst path is one route of 11.9 ns (aw2d_core `s_cur[4][6]` to
+`row[4][6]`, one logic level, the next path +0.046), the CPU's `gpr_2r2w` to `agu_base_q[16]`, the scaler's
+`o_adrs_pre` to `o_adrs[12]`. The Atomiswave's HDMI fits miss the same clocks by seed (scaler -0.08 to -0.55, system
+-0.09 to -0.30): seeds, once the 480p fix is in. `fit2` has the 480p shake (above) and is no candidate.
+
+| `fit3` (6bbdb64: `fit2` and the 480p fix, its two new buffers in LUT RAM, seed 3, 214 min) | 549 of 553 | 41,182 (98%) | 112 of 112 | -0.106 | +0.276 | -1.065 | +0.233 |
+
+`fit3`'s scaler misses are all inside ascal (`o_v_poly_phase_a5` to its duplicate, no logic between them, 7.27 ns of
+wire; then `o_adrs_pre` to `o_adrs`, 117 paths), at 98% of the ALMs: the HDMI-only parts take 3,675 ALMs (the scaler
+1,905, `pll_hdmi_adj` 539, the HDMI OSD 516, `pll_cfg_hdmi` 199), the 480p fix's LUT RAM about 200.
+
+**The HDMI build is 480p only** (the owner, 2026-12-27, the Atomiswave's plan: "just straight 480p to HDMI output and
+nothing to change in OSD on that front"; NAOMI's layout confirmed by the owner). The core always runs its 31 kHz mode
+into the scaler: no `aw_scanrate` (p480 is 1), 240p, field swap and the flicker filter constants, ascal without
+interlace handling (`INTER("false")`, `HDMI_BOB_DEINT` 0). Its menu: Aspect ratio, Scale, Flip screen, Elastic vblank,
+the CPU clock page, -, Audio level, Autosave NVRAM, Save NVRAM, Service menu, -, Reset (no Scan rate, its warning and
+Switch lines and countdown, Video, 480i fields, 480i flicker filter or HDMI deinterlace). Every line keeps its DV1
+bit, and the `_HDMI` MRAs keep the set names, so both builds share each game's settings and NVRAM; the HDMI build
+neither reads nor writes the scan-rate bits (1-4, 6, 29-31). The DV1 build is the same as before (its preprocessed
+text differs only in three wires named for the same expressions).
+
+| `fit5` (a992b9d, the HDMI build 480p only, the same HDMI design as b803e12, seed 2, 144 min) | 548 of 553 | 40,050 (96%) | 110 of 112 | +0.553 | +0.040 | +0.010 | +0.178 |
+
+`fit5` is the first NAOMI HDMI build that meets timing on every clock, with 24 of 24 `HDMI_TX_D` pins in output
+registers: 1,132 ALMs, 1 RAM block and 2 DSP blocks fewer than `fit3`. The scaler's clock went from -1.065 to +0.010,
+the CPU's from -0.106 to +0.553. On the board (2026-12-27 07:13-09:18, at 115.7 MHz, loaded through the `_DV1` MRAs
+under the test core's file name) it ran all 34 real games and Ikaruga (Port) in its 480p.
+
+**Each build has its own core name** (the owner, 2026-12-27, as for the Atomiswave): `NaomiHDMI` and `NaomiDV1`
+(`Naomi` only for the build with both outputs), CONF_STR's first field. MiSTer.ini sections go by that name or the set
+name, so `[NaomiHDMI]` can turn `direct_video` off for the HDMI build while `[MiSTer]` has it on; `[Naomi*]` covers
+both. For MRA loads Main_MiSTer names the CFG, the button maps and the gun calibration by the set name and the NVRAM
+and `.dip` by the MRA file name (the Atomiswave session, from Main_MiSTer's source, not yet seen on a board), so the
+builds share them as long as the `_HDMI` MRAs keep the `_DV1` file names, set names and `<nvram>` lines. Builds
+before this change (up to `ps1`/`ps2`) are named `Naomi`; an old `[Naomi]` section needs `[NaomiDV1]` or `[Naomi*]`.
+
 ### Build `s3` on the board (2026-12-04)
 
 `work/check_s3.sh` (`check_q.sh`'s games, and a part c: the 125 MHz test clock, CFG byte 1 bit 5; `check_board2.sh`

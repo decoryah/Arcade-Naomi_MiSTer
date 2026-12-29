@@ -6,6 +6,7 @@ set_global_assignment -name SEARCH_PATH rtl
 # the machine
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_nvram.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_scanrate.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_sys.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu_clk.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/aw_bus.sv

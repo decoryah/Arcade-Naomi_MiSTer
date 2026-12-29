@@ -49,6 +49,7 @@ module holly_pvr
 	input  logic        rst,
 	input  logic        rst_video,      // the scan-out alone: sync and the frame buffer's picture go on while rst is held
 	input  logic        p240,
+	input  logic        p480,               // 480p: 31 kHz progressive, two frame buffers (below)
 	input  logic        swap,
 	input  logic        filt,
 	input  logic        flip,               // the picture turned 180 degrees (aw2d_scanout.sv)
@@ -119,7 +120,15 @@ module holly_pvr
 		A_TA_ITP_CURRENT = 11'h04E, A_TA_LIST_INIT = 11'h051, A_TA_NEXT_OPB = 11'h04D, A_TA_NEXT_OPB_INIT = 11'h059,
 		A_FB_R_SOF1 = 11'h014, A_FB_R_SOF2 = 11'h015, A_FB_R_SIZE = 11'h017, A_FB_W_SOF1 = 11'h018,
 		A_PT_ALPHA_REF = 11'h047, A_TA_YUV_TEX_BASE = 11'h052, A_TA_YUV_TEX_CTRL = 11'h053, A_TA_YUV_TEX_CNT = 11'h054,
-		A_FB_W_CTRL = 11'h012, A_FB_W_LINESTRIDE = 11'h013, A_FB_X_CLIP = 11'h01A, A_FB_Y_CLIP = 11'h01B;
+		A_FB_W_CTRL = 11'h012, A_FB_W_LINESTRIDE = 11'h013, A_FB_X_CLIP = 11'h01A, A_FB_Y_CLIP = 11'h01B,
+		A_REGION_BASE = 11'h00B, A_FPU_PARAM_CFG = 11'h01F, A_ISP_FEED_CFG = 11'h026;
+	// Who sorts a picture's translucent polygons (Flycast's getRegionSettings; the Atomiswave's 5fc737e): with the short
+	// region entries (FPU_PARAM_CFG bit 21 clear) ISP_FEED_CFG bit 0, else bit 29 of the region array's first entry that
+	// has a list (the first may be a dummy with none). Set: the game sends them in drawing order and the core must not
+	// sort (the Atomiswave's Dirty Pigskin Football: its guide panel is sent before its text, both nearer than
+	// everything, and sorted by depth the panel covered the text).
+	logic [VB-1:0] region_base;
+	logic        rg_type2, feed_presort;
 	logic        copy_mode, fc_reading, fc_rd, bg_req, bg_out;   // the frame-buffer copy (below)
 	logic [25:0] fc_raddr;
 	logic [7:0]  fc_rburst;
@@ -165,6 +174,11 @@ module holly_pvr
 
 	(* ramstyle = "M10K, no_rw_check" *) logic [31:0] store [0:2047];
 	logic [31:0] store_q;
+	// Room (2026-12-25, the Atomiswave's 948a47d): eight registers the CPU reads back come from store, as written, once
+	// written since the reset (wr_*), else as reset; the flops below keep only the bits the logic uses (synthesis drops
+	// the rest). A read and a write never meet: the bus asks one access at a time and waits for r_ack. ISP_BACKGND_D too
+	// (wr_bd, its reset value 0: the Atomiswave's cced4e9, 2026-12-26); its flop keeps all its bits, the background's depth.
+	logic        wr_pb, wr_bt, wr_hbi, wr_vbi, wr_sc, wr_sl, wr_sv, wr_tib, wr_bd;
 	logic        rd_pend;
 	logic [10:0] rd_i;
 	logic        startrender, list_init;
@@ -200,19 +214,22 @@ module holly_pvr
 				A_STARTRENDER: begin startrender <= 1'b1; yuv_init <= 1'b1; end
 				A_TA_YUV_TEX_BASE: begin yuv_base <= {r_wdata[23:3], 3'd0}; yuv_init <= 1'b1; end
 				A_TA_YUV_TEX_CTRL: begin yuv_size <= {r_wdata[13:8], r_wdata[5:0]}; yuv_init <= 1'b1; end
-				A_PARAM_BASE: param_base <= r_wdata;
-				A_ISP_BACKGND_D: isp_backgnd_d <= r_wdata;
-				A_ISP_BACKGND_T: isp_backgnd_t <= r_wdata;
+				A_PARAM_BASE: begin param_base <= r_wdata; wr_pb <= 1'b1; end
+				A_ISP_BACKGND_D: begin isp_backgnd_d <= r_wdata; wr_bd <= 1'b1; end
+				A_ISP_BACKGND_T: begin isp_backgnd_t <= r_wdata; wr_bt <= 1'b1; end
+				A_REGION_BASE: region_base <= {r_wdata[VB-1:2], 2'd0};
+				A_FPU_PARAM_CFG: rg_type2 <= r_wdata[21];
+				A_ISP_FEED_CFG: feed_presort <= r_wdata[0];
 				A_FPU_SHAD_SCALE: fpu_shad_scale <= r_wdata;
-				A_SPG_HBLANK_INT: spg_hblank_int <= r_wdata & 32'h03FF_33FF;
-				A_SPG_VBLANK_INT: spg_vblank_int <= r_wdata;
-				A_SPG_CONTROL: spg_control <= r_wdata;
-				A_SPG_LOAD: spg_load <= r_wdata;
-				A_SPG_VBLANK: spg_vblank <= r_wdata;
+				A_SPG_HBLANK_INT: begin spg_hblank_int <= r_wdata & 32'h03FF_33FF; wr_hbi <= 1'b1; end
+				A_SPG_VBLANK_INT: begin spg_vblank_int <= r_wdata; wr_vbi <= 1'b1; end
+				A_SPG_CONTROL: begin spg_control <= r_wdata; wr_sc <= 1'b1; end
+				A_SPG_LOAD: begin spg_load <= r_wdata; wr_sl <= 1'b1; end
+				A_SPG_VBLANK: begin spg_vblank <= r_wdata; wr_sv <= 1'b1; end
 				A_PAL_RAM_CTRL: pal_ctrl <= r_wdata[1:0];
 				A_PT_ALPHA_REF: pt_ref <= r_wdata[7:0];
 				A_TEXT_CONTROL: text_stride <= r_wdata[4:0];
-				A_TA_ISP_BASE: ta_isp_base <= r_wdata;
+				A_TA_ISP_BASE: begin ta_isp_base <= r_wdata; wr_tib <= 1'b1; end
 				A_FB_R_CTRL: fb_r_ctrl <= r_wdata;
 				A_VO_CONTROL: vo_blank <= r_wdata[3];
 				A_FB_R_SOF1: fb_r_sof1 <= r_wdata;
@@ -242,16 +259,16 @@ module holly_pvr
 				A_ID: r_rdata <= 32'h17FD_11DB;
 				A_REVISION: r_rdata <= 32'h0000_0011;
 				A_SPG_STATUS: r_rdata <= {18'd0, vflag, 1'b0, 1'b0, fieldnum, scanline};
-				A_PARAM_BASE: r_rdata <= param_base;
-				A_ISP_BACKGND_D: r_rdata <= isp_backgnd_d;
-				A_ISP_BACKGND_T: r_rdata <= isp_backgnd_t;
-				A_SPG_HBLANK_INT: r_rdata <= spg_hblank_int;
-				A_SPG_VBLANK_INT: r_rdata <= spg_vblank_int;
-				A_SPG_CONTROL: r_rdata <= spg_control;
-				A_SPG_LOAD: r_rdata <= spg_load;
-				A_SPG_VBLANK: r_rdata <= spg_vblank;
+				A_PARAM_BASE: r_rdata <= wr_pb ? store_q : 32'd0;
+				A_ISP_BACKGND_D: r_rdata <= wr_bd ? store_q : 32'd0;
+				A_ISP_BACKGND_T: r_rdata <= wr_bt ? store_q : 32'd0;
+				A_SPG_HBLANK_INT: r_rdata <= wr_hbi ? store_q & 32'h03FF_33FF : 32'h031D_0000;
+				A_SPG_VBLANK_INT: r_rdata <= wr_vbi ? store_q : 32'h0015_0104;
+				A_SPG_CONTROL: r_rdata <= wr_sc ? store_q : 32'd0;
+				A_SPG_LOAD: r_rdata <= wr_sl ? store_q : 32'h0106_0359;
+				A_SPG_VBLANK: r_rdata <= wr_sv ? store_q : 32'h0150_0104;
 				A_PAL_RAM_CTRL: r_rdata <= {30'd0, pal_ctrl};
-				A_TA_ISP_BASE: r_rdata <= ta_isp_base;
+				A_TA_ISP_BASE: r_rdata <= wr_tib ? store_q : 32'd0;
 				A_TA_ITP_CURRENT: r_rdata <= {8'd0, ta_itp};
 				A_TA_YUV_TEX_BASE: r_rdata <= {8'd0, yuv_base};
 				A_TA_YUV_TEX_CNT: r_rdata <= {16'd0, yuv_cnt};
@@ -262,23 +279,44 @@ module holly_pvr
 		begin
 			// Flycast's Regs_Reset
 			param_base <= '0; isp_backgnd_d <= '0; isp_backgnd_t <= '0; fpu_shad_scale <= '0;
+			region_base <= '0; rg_type2 <= 1'b0; feed_presort <= 1'b0;
 			spg_hblank_int <= 32'h031D_0000; spg_vblank_int <= 32'h0015_0104; spg_control <= '0;
 			spg_load <= 32'h0106_0359; spg_vblank <= 32'h0150_0104; pal_ctrl <= '0; pt_ref <= 8'hFF; text_stride <= '0; ta_isp_base <= '0; ta_itp <= '0;
 			yuv_base <= '0; yuv_size <= '0;
+			{wr_pb, wr_bt, wr_hbi, wr_vbi, wr_sc, wr_sl, wr_sv, wr_tib, wr_bd} <= '0;
 			vo_blank <= 1'b1;
 			fb_r_ctrl <= '0; fb_r_sof1 <= '0; fb_r_sof2 <= '0; fb_r_size <= '0; fb_w_tex <= 1'b0;
 			fb_w_ctrl <= '0; fb_w_stride <= '0; fb_x_max <= '0; fb_y_max <= '0;
 			r_ack <= 1'b0;
 		end
 	end
+	// synthesis translate_off
+	always_ff @(posedge clk)
+		if (rd_pend && rd_i == A_ISP_BACKGND_D && (wr_bd ? store_q : 32'd0) != isp_backgnd_d)
+			$fatal(1, "holly_pvr: ISP_BACKGND_D read back from store differs from its register");
+	// synthesis translate_on
 
 	// ---------------------------------------------------------------- the scan-out and the sync generator
-	logic        vbl_start, fld, sc_late, sc_flt, dpar, wpar;
+	logic        vbl_start, fld, sc_late, sc_flt, dpar, wpar, ce_spg;
 	logic        built_p240;
 	logic [24:0] sc_addr;
+	// 480p (2026-12-24): every frame shows all 480 rows, so a picture is drawn into the frame buffer not shown (FB_BASE
+	// and FB2_BASE in turn) and shown from the vertical blank after its first parity's drawing ends; its second parity
+	// follows into the same buffer as in 480i (between blanks if no new picture waits; with one waiting, right after the
+	// first if both fit before the next blank: chain, below; else not at all), shown from the blank after it ends. Until
+	// then the scan-out shows the parity it has with the rows between them filled (aw2d_scanout.sv), so a picture is
+	// never shown half drawn and never later than in 480i. The rows are filled from the other buffer (ob_base: the
+	// picture before, whose drawing gave it that parity) where the pixels did not change, else from the rows above and
+	// below; aw2d_fbw.sv marks the unchanged pixels as it writes them in 480p (cmp; its reads on m_rd[1]). 2026-12-26.
+	localparam logic [24:0] FB2_OFF = 25'(FB2_BASE - FB_BASE);
+	logic        r480;                  // the renderer's mode: p480, taken at a vertical blank with no drawing running
+	logic        sb, tb;                // the buffer to show (taken by the scan-out at vbl_start), the one drawn into
+	logic [1:0]  bm0, bm1;              // the parities of its last picture buffer 0 / 1 holds (bit p: rows 2n + p)
 	aw2d_scanout u_scan (
-		.clk, .rst(rst_video), .fb_base(25'd0), .p240(built_p240), .swap, .filt, .flip, .dpar, .vbl_start, .fld, .late(sc_late),
-		.flt(sc_flt), .ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb(sc_rgb),
+		.clk, .rst(rst_video), .fb_base((r480 && sb) ? FB2_OFF : 25'd0), .ob_base((r480 && !sb) ? FB2_OFF : 25'd0),
+		.p240(built_p240), .p480(r480),
+		.pmask(!r480 ? 2'b11 : sb ? bm1 : bm0), .swap, .filt, .flip, .dpar, .vbl_start, .fld, .late(sc_late),
+		.flt(sc_flt), .ce_spg, .ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb(sc_rgb),
 		.mem_rd(m_rd[0]), .mem_addr(sc_addr), .mem_burst(m_burst[0]), .mem_busy(m_busy[0]), .mem_rvalid(m_rvalid[0]),
 		.mem_rdata(m_rdata)
 	);
@@ -287,7 +325,7 @@ module holly_pvr
 
 	logic [10:0] spx;                   // pixel ticks into the scanline
 	// a line is SPG_LOAD.hcount + 1 pixel clocks, the pixel clock 13.5 MHz (FB_R_CTRL.vclk_div 0) or 27 MHz (1: the
-	// Atomiswave's own 31 kHz mode, 525 lines a field), half that interlaced: in ce_pix (13.5 MHz) ticks
+	// Atomiswave's own 31 kHz mode, 525 lines a field), half that interlaced: in ce_spg (13.5 MHz in every video mode) ticks
 	wire  [10:0] line_len = spg_fast ? 11'd2 : (spg_control[4] || fb_r_ctrl[23]) ? {1'b0, spg_load[9:1]} + 11'd1
 		: {1'b0, spg_load[9:0]} + 11'd1;
 	logic [9:0]  nxt, dvb;
@@ -312,20 +350,26 @@ module holly_pvr
 	always_comb nxt = (scanline == spg_load[25:16]) ? 10'd0 : scanline + 10'd1;
 	// how far the counter is past SPG_VBLANK.vstart (modulo the lines)
 	always_comb dvb = (scanline >= spg_vblank[9:0]) ? scanline - spg_vblank[9:0] : scanline + spg_load[25:16] + 10'd1 - spg_vblank[9:0];
-	wire in_step = (dvb <= 10'd4) || (dvb >= spg_load[25:16] - 10'd3);
+	wire in_step = (dvb >= spg_load[25:16] - 10'd3);
 	always_ff @(posedge clk)
 	begin
 		ev_spg <= 3'd0;
 		vbi_line <= 1'b0;
 		// the scan-out's vertical blank: its fields are 263 and 262 lines, the counter's 262.5, so a field may be half a
-		// line off; more than four counts off (a game's other SPG_LOAD, or after reset) it is set to the line before
-		// SPG_VBLANK.vstart, so the next step reaches it and raises what is there
+		// line off; unless the counter is one to four counts before SPG_VBLANK.vstart (a game's other SPG_LOAD, after
+		// reset, or past vstart) it is set to the line before it, so the next step reaches it and raises what is there.
+		// Until 2026-12-25 four counts past vstart passed too, and 480i locked with the vertical blank interrupt half a
+		// 15 kHz line before the scan-out's blank in every other field in about half the starts: a game that writes
+		// STARTRENDER in that interrupt had its video memory copy pass (vram_snap.sv) still running at the blank, the
+		// picture waited a field and the next one replaced it, so a game drawing 60 pictures a second showed 30
+		// (whole-machine simulation, Dolphin Blue's logo); in 480p (no half lines) a switch from that lock kept the
+		// interrupt before the blank in every frame. Now it comes after the blank (6 clocks or one counter line).
 		if (vbl_start && !in_step && !spg_fast)
 		begin
 			scanline <= (spg_vblank[9:0] == 10'd0) ? spg_load[25:16] : spg_vblank[9:0] - 10'd1;
 			spx <= line_len - 11'd1;
 		end
-		else if (ce_pix)
+		else if (ce_spg)
 		begin
 			if (spx + 11'd1 >= line_len)
 			begin
@@ -580,11 +624,21 @@ module holly_pvr
 	logic [21:0] wdel;
 	always_ff @(posedge clk) wdel <= rdelay(words);     // (bufdel takes it too: the last word came clocks before)
 	logic        ifin;                  // a TA_LIST_INIT finishes the picture still being built before it starts its own
-	typedef enum logic [3:0] { T_IDLE, T_FIN, T_FINW, T_BG0, T_BG0W, T_BGT, T_BGTW, T_BG1, T_BG1W, T_BIAS, T_SHOW } tst_t;
+	typedef enum logic [3:0] { T_IDLE, T_FIN, T_FINW, T_BG0, T_BG0W, T_BGT, T_BGTW, T_BG1, T_BG1W, T_BIAS, T_RG, T_RGW, T_SHOW } tst_t;
 	tst_t tst;
 	logic [1:0]  rb;                    // the buffer STARTRENDER asked for
 	logic        rb_ok;
 	logic [31:0] bg_isp;
+	// A STARTRENDER has drawn the buffer's lists (the Atomiswave's 4e209e8). Another one before new lists are sent draws
+	// nothing (render done is still raised), as Flycast, whose STARTRENDER takes the TA context away: on the chip it would
+	// draw the old lists again into the frame buffer the game is not showing. The Atomiswave's Dirty Pigskin Football asks
+	// for a render every frame while it loads its demo over the title's textures for 1.3 s, with no lists sent and no
+	// buffer flip: a core that shows whatever was rendered last showed the title with 47 rows of its background texture
+	// overwritten.
+	logic [3:0]  taken;
+	logic        presort_b [0:3];       // the picture's translucent polygons are drawn as sent
+	logic [2:0]  rg_k;                  // the region array's word being read: 0 to 5 of the first entry, 6 the second's first
+	logic        rg_p, rg_e;            // the first entry's pre-sort bit; its lists so far all empty
 	logic [VB-1:0] bg_a;                // video memory over the 32-bit path
 	logic [VB-1:0] bg_va;               // the colour's address, while the TSP word is read
 	logic        bg_usea;               // the TSP's "use alpha": else the colour's alpha is 1.0 (2026-12-05: Block
@@ -602,6 +656,8 @@ module holly_pvr
 	// match, the choice of its delay and the subtraction in one clock were the system clock's slowest path (2026-12-17)
 	logic [21:0] rd_d, rd_sub;
 	logic        rd_ld;
+	wire  [22:0] rd_dif = {1'b0, rd_d} - {1'b0, rd_sub};   // rd_d - rd_sub, 0 if not above (from the borrow; 2026-12-25,
+	                                                        // room, the Atomiswave's 948a47d: a compare less)
 	always_ff @(posedge clk) rd_k <= 15'(rd_pclk) * 15'd59;
 	logic        sr_pend;               // a STARTRENDER waiting for the last to be done
 	logic        fw;                    // the STARTRENDER being taken waits for its lists to be finished
@@ -681,7 +737,7 @@ module holly_pvr
 		snap_req_q <= snap_req;
 		if (rd_ld)
 		begin
-			rdcnt <= (rd_d > rd_sub) ? rd_d - rd_sub : 22'd0;
+			rdcnt <= rd_dif[22] ? 22'd0 : rd_dif[21:0];
 			rd_ld <= 1'b0;
 			rd_scl <= {1'b0, rd_k != 15'd0};
 		end
@@ -749,6 +805,7 @@ module holly_pvr
 				for (int b = 0; b < 4; b++) if (key[b] == nk) key[b] <= 4'hF;
 				key[f] <= nk;
 				ready[f] <= 1'b0;
+				taken[f] <= 1'b0;
 				building <= 1'b1;
 				built_p240 <= ahd ? li_p240 : p240;
 				lb_start <= 1'b1;
@@ -784,7 +841,7 @@ module holly_pvr
 					rb_ok <= 1'b0;
 					d = wdel;
 					for (int b = 0; b < 4; b++)
-						if (key[b] == sr_bg_v[BGW-1:BGW-4] && (ready[b] || (building && bb == 2'(b))))
+						if (key[b] == sr_bg_v[BGW-1:BGW-4] && (ready[b] || (building && bb == 2'(b))) && !taken[b])
 						begin
 							rb <= 2'(b); rb_ok <= 1'b1;
 							d = (building && bb == 2'(b)) ? wdel : bufdel[b];
@@ -800,6 +857,7 @@ module holly_pvr
 			T_FIN:
 			begin
 				snap_flip <= rb_ok;
+				if (rb_ok) taken[rb] <= 1'b1;
 				if (!rb_ok) tst <= T_IDLE;
 				else
 				begin
@@ -856,10 +914,30 @@ module holly_pvr
 					tst <= T_BIAS;
 				end
 			T_BIAS:                             // the depth, as FillBGP biases it
-				if (bias_done) begin bg_dv[rb] <= 1'b1; tst <= T_FINW; end     // (the depth into bg_dm[rb])
+				if (bias_done)
+				begin
+					bg_dv[rb] <= 1'b1;      // (the depth into bg_dm[rb])
+					if (!rg_type2) begin presort_b[rb] <= feed_presort; tst <= T_FINW; end
+					else begin bg_a <= region_base; rg_k <= 3'd0; rg_e <= 1'b1; tst <= T_RG; end
+				end
+			// the region array: the first entry's pre-sort bit and whether any of its five lists is there, else the second's
+			T_RG:
+				if (bg_req && !m_busy[5]) tst <= T_RGW;
+			T_RGW:
+				if (m_rvalid[5])
+				begin
+					if (rg_k == 3'd0) rg_p <= bg_word[29];
+					else rg_e <= rg_e && bg_word[31];
+					if (rg_k == 3'd6) begin presort_b[rb] <= bg_word[29]; tst <= T_FINW; end
+					else if (rg_k == 3'd5 && !(rg_e && bg_word[31])) begin presort_b[rb] <= rg_p; tst <= T_FINW; end
+					else begin bg_a <= (rg_k == 3'd5) ? region_base + VB'(24) : bg_a + VB'(4); rg_k <= rg_k + 3'd1; tst <= T_RG; end
+				end
 			T_SHOW:
-				// a render to texture waits while the last one is being drawn (its buffer and target are in use)
-				if (!(sr_tex && rtt_job))
+				// a render to texture waits while the last one is still to be drawn or being drawn (its buffer and target are
+				// in use; the Atomiswave's e8854d5). Until then it waited only while a drawing ran: one taken before the last
+				// one's first parity or between its two took its buffer and target, and the last one's rows were never all
+				// written.
+				if (!(sr_tex && rtt_held))
 				begin
 					if (!sr_tex) begin pend <= rb; have_pend <= 1'b1; end
 					else begin rtt_buf <= rb; rtt_cfg <= sr_cfg; rtt_new <= !sr_cfg[11]; end
@@ -874,12 +952,12 @@ module holly_pvr
 		end
 		if (rst)
 		begin
-			tst <= T_IDLE; building <= 1'b0; ready <= '0; rd_run <= 1'b0; init_wait <= 1'b0; have_pend <= 1'b0; lbf_req <= 1'b0;
+			tst <= T_IDLE; building <= 1'b0; ready <= '0; taken <= '0; rd_run <= 1'b0; init_wait <= 1'b0; have_pend <= 1'b0; lbf_req <= 1'b0;
 			fw <= 1'b0; rd_hold <= '0; pel <= '0;
 			in_pic <= 1'b0; ahd <= 1'b0; lz <= 1'b0; init2 <= 1'b0; occ <= '0; left <= '0; in_rst <= 1'b0;
 			have_shown <= 1'b0; shown <= 2'd0; sr_pend <= 1'b0; ifin <= 1'b0; rd_scl <= 2'b00; rd_ld <= 1'b0;
 			bb <= 2'd0;
-			for (int b = 0; b < 4; b++) key[b] <= 4'hF;
+			for (int b = 0; b < 4; b++) begin key[b] <= 4'hF; presort_b[b] <= 1'b0; end
 			bg_av <= '0; bg_dv <= '0;
 			built_p240 <= p240;
 		end
@@ -899,7 +977,9 @@ module holly_pvr
 	logic [8:0]  fb_y;
 	logic [23:0] fb_rgb;
 	logic        rendering;
-	assign snap_hold = rendering;
+	logic        chain;                 // 480p: the shown picture's other parity is drawn next, before the waiting picture's
+	                                    // video memory copy and palette (below)
+	assign snap_hold = rendering || chain;
 	// The palette a picture is drawn with is the one of the moment its STARTRENDER was written, as the chip reads it
 	// while it draws, within milliseconds. Here the drawing comes a field or more later, and the games do not wait:
 	// after render done they write the next frame's colours (KOF NeoWave's fighters' hit flashes and afterimages, drawn
@@ -947,7 +1027,7 @@ module holly_pvr
 			if (!pc_i[10]) pc_i <= pc_i + 11'd1;
 			else if (!pc_v) begin pc_run <= 1'b0; pal_ctrl_r <= pal_ctrl_s; tstride_r <= tstride_s; pt_ref_r <= pt_ref_s; end
 		end
-		else if (pc_owed && !rendering && !c_start && !pp_run && !pp_v)
+		else if (pc_owed && !rendering && !c_start && !chain && !pp_run && !pp_v)
 		begin
 			pc_run <= 1'b1; pc_owed <= snap_req; pc_i <= 11'd0;
 		end
@@ -981,7 +1061,7 @@ module holly_pvr
 	always_ff @(posedge clk) pt_ref_q <= built_p240 ? {1'b0, pt_ref_r[7:1]} : pt_ref_r;
 	aw2d_core #(.TB(VRAM_W + 3)) u_core (
 		.clk, .rst, .start(c_start), .field(c_field), .hdr_base(sb24), .bg_argb(bg_argb),
-		.bg_depth(bg_depth), .busy(c_busy),
+		.bg_depth(bg_depth), .presort(presort_b[dbuf]), .busy(c_busy),
 		.lm_req, .lm_addr, .lm_len, .lm_ack, .lm_valid, .lm_data(m_rdata),
 		.pal_ctrl(pal_ctrl_r), .pt_ref(pt_ref_q), .text_stride(tstride_r), .pal_we, .pal_waddr, .pal_wdata,
 		.tx_req, .tx_addr, .tx_beats, .tx_ack, .tx_valid, .tx_data(m_rdata),
@@ -989,15 +1069,16 @@ module holly_pvr
 	);
 	assign fb_ready = rtt_job ? rw_ready : fbw_ready;
 	logic [24:0] fbw_addr;
-	logic        fbw_we, rw_we;
+	logic        fbw_we, fbw_rd, rw_we;     // fbw_rd: 480p, a row's old pixels (aw2d_fbw.sv)
 	logic [7:0]  fbw_burst;
 	logic [63:0] fbw_wdata, rw_wdata;
 	logic [25:0] rw_addr;
 	logic [7:0]  rw_be;
 	aw2d_fbw u_fbw (
-		.clk, .rst, .fb_base(25'd0), .in_valid(fb_valid && !rtt_job), .in_x(fb_x),
+		.clk, .rst, .fb_base((r480 && tb) ? FB2_OFF : 25'd0), .cmp(r480), .in_valid(fb_valid && !rtt_job), .in_x(fb_x),
 		.in_row(built_p240 ? {fb_y[8:1], wpar} : {1'b0, fb_y}), .in_rgb(fb_rgb), .ready(fbw_ready), .idle(fbw_idle),
-		.mem_we(fbw_we), .mem_addr(fbw_addr), .mem_burst(fbw_burst), .mem_wdata(fbw_wdata), .mem_busy(m_busy[1])
+		.mem_we(fbw_we), .mem_rd(fbw_rd), .mem_addr(fbw_addr), .mem_burst(fbw_burst), .mem_wdata(fbw_wdata), .mem_busy(m_busy[1]),
+		.mem_rvalid(m_rvalid[1]), .mem_rdata(m_rdata)
 	);
 	aw2d_rttw #(.VRAM_BASE(VRAM_BASE), .BW(VB - 3)) u_rttw (
 		.clk, .rst, .base(rtt_cfg[CW-1:41]), .pitch(rtt_cfg[40:32]), .xmax(rtt_cfg[31:22]), .ymax(rtt_cfg[21:12]),
@@ -1011,7 +1092,7 @@ module holly_pvr
 	assign m_addr[1] = rtt_job ? rw_addr : FB_BASE + {1'b0, fbw_addr};
 	assign m_burst[1] = rtt_job ? 8'd8 : fbw_burst;
 	assign m_wdata[1] = rtt_job ? rw_wdata : fbw_wdata;
-	assign m_rd[1] = 1'b0;
+	assign m_rd[1] = !rtt_job && fbw_rd;
 	assign m_be[1] = rtt_job ? rw_be : 8'hFF;
 	// textures: a codebook (256 beats) as four bursts
 	logic [1:0] tx_sub;
@@ -1064,18 +1145,65 @@ module holly_pvr
 	wire  go_m = !vbl_start && !rendering && !c_start && !built_p240 && have_shown && !have_pend && need != 2'b00
 		&& !copy_mode && !snap_busy && !pal_busy && !go_r;                                  // between blanks: the parity left over
 	assign rtt_held = rtt_need != 2'b00 || rtt_job || rtt_new;
+	// 480p (2026-12-25): a game drawing a picture every frame has the next one waiting by the time a parity's drawing
+	// ends, and go_m drew the other parity never: every frame showed one parity with the rows between filled. The waiting
+	// picture's video memory copy pass and palette come only when no drawing runs, so the shown picture's other parity
+	// can still be drawn right after its first (chain: the copy and the palette held for the clock between), with its own
+	// textures and palette, if both drawing and copy are over before the next blank: the clocks since the blank, the
+	// parity just drawn's and the last copy pass's, each with a quarter more, and 16,384 clocks, under a frame
+	// (1,351,350). Else the frame keeps its filled rows; a picture is never shown later for it.
+	logic [20:0] svb;                   // clocks since the last vertical blank (saturating)
+	logic [20:0] pass_clk, pass_last;   // the copy pass running: its clocks so far; the last pass's
+	logic        snap_busy_d;
+	logic [25:0] est_a;
+	logic signed [26:0] bud;            // 1,351,350 less the pass's part: est_a + est_b < 1,351,350 as est_a < bud (no
+	logic        fits;                  // sum can wrap: est_a < 2^25; 2026-12-25, room, the Atomiswave's 948a47d: an
+	                                    // adder less)
+	always_ff @(posedge clk)
+	begin
+		if (vbl_start) svb <= '0; else if (!(&svb)) svb <= svb + 21'd1;
+		snap_busy_d <= snap_busy;
+		if (snap_busy && !snap_hold && !(&pass_clk)) pass_clk <= pass_clk + 21'd1;
+		if (snap_busy_d && !snap_busy) begin pass_last <= pass_clk; pass_clk <= '0; end
+		est_a <= {5'd0, svb} + {2'd0, rclk} + {4'd0, rclk[23:2]};
+		bud <= 27'sd1351350 - 27'sd16384 - $signed({6'd0, pass_last}) - $signed({8'd0, pass_last[20:2]});
+		fits <= $signed({1'b0, est_a}) < bud;
+		if (rst) begin pass_clk <= '0; pass_last <= '0; end
+	end
+	wire  go_c = chain && !vbl_start && !rendering && !c_start && rtt_need == 2'b00 && !copy_mode;
 	logic [3:0] rtts;                   // render to texture parities drawn (debug)
 	always_ff @(posedge clk)
 	begin
 		c_start <= 1'b0;
+		chain <= 1'b0;
 		if (rendering)
 		begin
 			rclk <= rclk + 24'd1;
-			if (!c_busy && !c_start && fbw_idle && rw_idle) begin rendering <= 1'b0; rtt_job <= 1'b0; if (!rtt_job) rclk_last <= rclk; end
+			if (!c_busy && !c_start && fbw_idle && rw_idle)
+			begin
+				rendering <= 1'b0; rtt_job <= 1'b0;
+				if (!rtt_job) rclk_last <= rclk;
+				// 480p: the parity drawn (a 240p-built picture's: the rows it went to) is there; its buffer is shown
+				if (!rtt_job && r480)
+				begin
+					if (tb) bm1[built_p240 ? dpar : c_field] <= 1'b1;
+					else bm0[built_p240 ? dpar : c_field] <= 1'b1;
+					sb <= tb;
+					// the other parity next (above), while the waiting picture's copy pass is still owed (none ran
+					// since this drawing began: the textures are this picture's)
+					chain <= have_pend && snap_busy && need != 2'b00 && !built_p240 && !copy_mode && rtt_need == 2'b00
+						&& !rtt_new && fits;
+				end
+			end
 		end
 		if (vbl_start && rendering && lates != 8'hFF) lates <= lates + 8'd1;
-		if (swap_now) begin need <= 2'b11; pic <= pic + 8'd1; end
-		if (go_v || go_m)
+		if (swap_now)
+		begin
+			need <= 2'b11; pic <= pic + 8'd1;
+			// 480p: the new picture goes into the buffer the scan-out does not take at this blank
+			if (r480) begin tb <= !sb; if (sb) bm0 <= 2'b00; else bm1 <= 2'b00; end
+		end
+		if (go_v || go_m || go_c)
 		begin
 			if (built_p240)
 			begin
@@ -1107,9 +1235,23 @@ module holly_pvr
 		end
 		if (rtt_new) rtt_need <= 2'b11;
 		copy_d <= copy_mode;
-		if (copy_d && !copy_mode) need <= 2'b11;    // the copy wrote over the frame buffer
+		if (copy_d && !copy_mode)                   // the copy wrote over the frame buffer
+		begin
+			need <= 2'b11;
+			if (r480) begin tb <= 1'b1; bm1 <= 2'b00; end
+		end
+		// 480p: the copy writes buffer 0 (below), shown whole meanwhile
+		if (r480 && copy_mode) begin sb <= 1'b0; bm0 <= 2'b11; end
+		// the mode, at a blank with no drawing running: buffer 0 (which 480i and 240p draw into) shown whole, the shown
+		// picture drawn again (into buffer 1 in 480p)
+		if (vbl_start && !rendering && r480 != p480)
+		begin
+			r480 <= p480; sb <= 1'b0; tb <= 1'b1; bm0 <= 2'b11; bm1 <= 2'b00;
+			need <= {2{have_shown}};
+		end
 		if (rst)
 		begin
+			r480 <= p480; sb <= 1'b0; tb <= 1'b0; bm0 <= 2'b11; bm1 <= 2'b00;   // (the scan-out runs on: the mode too)
 			rendering <= 1'b0; fields <= '0; lates <= '0; wpar <= 1'b1; dpar <= 1'b0; need <= 2'b00;
 			pic <= 8'd0; dpic[0] <= 8'd0; dpic[1] <= 8'd0;
 			rtt_job <= 1'b0; rtt_need <= 2'b00; rtts <= 4'd0;
@@ -1159,8 +1301,8 @@ module holly_pvr
 	assign fc_wr = fs == F_WR;
 	wire  [8:0]  fwb_n = fwb + 9'(fwtake);
 	assign fc_reading = (fs == F_RD || fs == F_RDW);
-	assign bg_out = (tst == T_BG0W || tst == T_BG1W);
-	assign bg_req = (tst == T_BG0 || tst == T_BGT || tst == T_BG1) && !fc_reading;
+	assign bg_out = (tst == T_BG0W || tst == T_BG1W || tst == T_RGW);
+	assign bg_req = (tst == T_BG0 || tst == T_BGT || tst == T_BG1 || tst == T_RG) && !fc_reading;
 	assign fc_rd = (fs == F_RD) && !bg_out;
 	assign fc_raddr = VRAM_BASE + v32w(fsrc);
 	assign fc_rburst = {1'b0, fn};

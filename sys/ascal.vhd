@@ -380,7 +380,7 @@ ARCHITECTURE rtl OF ascal IS
 	SIGNAL i_head : unsigned(127 DOWNTO 0);
 	SIGNAL i_acpt : natural RANGE 0 TO 15;
 	SIGNAL i_dpram : arr_dw(0 TO BLEN*2-1);
-	ATTRIBUTE ramstyle OF i_dpram : SIGNAL IS "no_rw_check";
+	ATTRIBUTE ramstyle OF i_dpram : SIGNAL IS "MLAB, no_rw_check"; -- NAOMI HDMI build (2026-12-26): 32 x 128 bits, 4 RAM blocks each as M10K
 	SIGNAL i_endframe0,i_endframe1,i_vss : std_logic;
 	SIGNAL i_wad : natural RANGE  0 TO BLEN*2-1;
 	SIGNAL i_dw : unsigned(N_DW-1 DOWNTO 0);
@@ -493,7 +493,7 @@ ARCHITECTURE rtl OF ascal IS
 	SIGNAL o_sh,o_sh1,o_sh2,o_sh3,o_sh4 : std_logic;
 	SIGNAL o_reset_na : std_logic;
 	SIGNAL o_dpram : arr_dw(0 TO BLEN*2-1);
-	ATTRIBUTE ramstyle OF o_dpram : SIGNAL IS "no_rw_check";
+	ATTRIBUTE ramstyle OF o_dpram : SIGNAL IS "MLAB, no_rw_check"; -- (the same)
 	SIGNAL o_line0,o_line1,o_line2,o_line3 : arr_pix(0 TO OHRESL-1);
 	SIGNAL o_linf0,o_linf1,o_linf2,o_linf3 : arr_pix(0 TO OHRESM-1);
 

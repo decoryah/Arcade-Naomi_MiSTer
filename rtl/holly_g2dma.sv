@@ -39,7 +39,11 @@ module holly_g2dma
 	logic [63:0] buf_m [0:15];
 	logic        s_hit, d_hit;
 	logic [25:0] s_w, d_w;
-	logic [25:0] bus_t;                 // system clocks the G2 bus still takes (52 a 32 bytes)
+	// the system clocks the G2 bus still takes (52 a 32 bytes): bus_c * 52 + bus_s, bus_s 0..51 (2026-12-26, room: one
+	// count of clocks, which its start set to 52 times the chunks with a three-input adder)
+	logic [19:0] bus_c;                 // chunks
+	logic [5:0]  bus_s;                 // and clocks
+	wire         bus_z = (bus_c == 20'd0) && (bus_s == 6'd0);
 
 	wire rd_take = m_rd && !m_busy;
 	wire wr_take = m_we && !m_busy;
@@ -57,7 +61,11 @@ module holly_g2dma
 	always_ff @(posedge clk)
 	begin
 		done <= 1'b0;
-		if (bus_t != 26'd0) bus_t <= bus_t - 26'd1;
+		if (!bus_z)
+		begin
+			if (bus_s == 6'd0) begin bus_c <= bus_c - 20'd1; bus_s <= 6'd51; end
+			else bus_s <= bus_s - 6'd1;
+		end
 		case (st)
 			S_IDLE:
 				if (start)
@@ -65,7 +73,7 @@ module holly_g2dma
 					src <= addir ? adstag[28:0] : adstar[28:0];
 					dst <= addir ? adstar[28:0] : adstag[28:0];
 					left <= {3'b0, adlen[24:5], 2'd0};
-					bus_t <= {adlen[24:5], 5'd0} + {1'b0, adlen[24:5], 4'd0} + {3'b0, adlen[24:5], 2'd0};
+					bus_c <= adlen[24:5]; bus_s <= 6'd0;
 					st <= S_GO;
 				end
 			S_GO:
@@ -107,14 +115,26 @@ module holly_g2dma
 					end
 				end
 			S_DONE:
-				if (bus_t == 26'd0)
+				if (bus_z)
 				begin
 					done <= 1'b1;
 					st <= S_IDLE;
 				end
 			default: st <= S_IDLE;
 		endcase
-		if (rst) begin st <= S_IDLE; bus_t <= '0; end
+		if (rst) begin st <= S_IDLE; bus_c <= '0; bus_s <= '0; end
 	end
+	// synthesis translate_off
+	// the count of clocks it was, to check that
+	logic [25:0] bus_t;
+	always_ff @(posedge clk)
+	begin
+		if (bus_t != 26'd0) bus_t <= bus_t - 26'd1;
+		if (st == S_IDLE && start) bus_t <= {adlen[24:5], 5'd0} + {1'b0, adlen[24:5], 4'd0} + {3'b0, adlen[24:5], 2'd0};
+		if (rst) bus_t <= '0;
+		if (!rst && (bus_s > 6'd51 || {6'd0, bus_c} * 26'd52 + {20'd0, bus_s} != bus_t))
+			$fatal(1, "holly_g2dma: the G2 bus's time differs from its count of clocks");
+	end
+	// synthesis translate_on
 endmodule
 `default_nettype wire

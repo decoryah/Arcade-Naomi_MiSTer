@@ -1,10 +1,7 @@
-# Sega NAOMI for MiSTer
+# Sega Naomi for MiSTer
 
 > **Work in progress.** This is an early release of a core that is still being developed: 24 cartridge games work and
 > one more is only preliminary.
-> **Only direct video (DV1) and the analogue output to a 15 kHz CRT are supported at this point**: the core puts out
-> 480i or 240p at 15 kHz and has no HDMI scaler. An HDMI build is planned for later, as a separate core file.
-> **An SDRAM module is needed** (any of MiSTer's sizes): the sound chip's memory is in it.
 >
 > **A working core, and partly a proof of concept.** The NAOMI has a very large library of games, and they have not all
 > been tested in full: what has been checked is that a game boots and seems to work. Many games cannot reach their full
@@ -12,8 +9,15 @@
 > heavy slowdowns. Many games need peripherals or controllers the core does not support yet, and there may still be
 > glitches and bugs. That said, loads of games work really well, especially if you explore the core's netboot image
 > support.
+>
+> **Two builds, each in a zip of its own:** the DV1 build for direct video (DV1) and the analogue output
+> (480i or 240p at 15 kHz for a CRT, or 480p at 31 kHz for VGA monitors and scalers), and, since release 20261229,
+> the HDMI build for HDMI displays only (480p through MiSTer's scaler).
+>
+> **An SDRAM module is needed** since release 20261214 (any size).
 
-**Requires an SDRAM module** (any of MiSTer's sizes): the sound chip's memory is in it, to make room on the FPGA.
+**Requires an SDRAM module** (any of MiSTer's sizes), since release 20261214: the sound chip's memory is in it, to make
+room on the FPGA. The first release (20261206) needed none.
 
 **This is an FPGA-only core.** The whole NAOMI board (CPU, graphics, sound) runs in the DE10-Nano's FPGA logic.
 Nothing is emulated in software: the DE10-Nano's ARM processor does only what it does for every MiSTer core (the menu,
@@ -75,8 +79,8 @@ call-the-staff page (it expects a touch screen and printer the core lacks).
 
 **Known limits** for all games: the PowerVR2's modifier volumes (shadows) and mip levels are not drawn; translucent
 polygons are sorted per tile, each by one depth (the chip sorts them per pixel); heavy 3D scenes take longer than a field,
-so those games slow down (a raised CPU clock helps). MPEG (Sofdec) movies play, but their picture and above all their
-sound are choppy (WWF Royal Rumble's and Toukon Retsuden 4's intros, Melty Blood).
+so those games slow down (a raised CPU clock helps). MPEG (Sofdec) movies play, but their picture and their sound 
+are choppy (WWF Royal Rumble's and Toukon Retsuden 4's intros, Melty Blood).
 
 The pictures show only the games above, the cartridges of one type (the M2 ROM board) that load from MAME's sets: not
 all the games the core runs. Many more run as netboot images (below), and those are not pictured here. They are the
@@ -111,16 +115,25 @@ core's own frame buffer on a MiSTer (480i): each game's title and a moment of it
 
 ## Status
 
-The release build ran the table's cartridge games, the preliminary one and a set of netboot games (34 in all) at
-115.7 MHz on a MiSTer without a freeze, and the owner played them on a MiSTercade v1 with the builds before it: the
-states above. The netboot games of the table's last two rows were tested on a MiSTer with the converter's earlier builds
-of the core, the ten new ones (Chaos Field to Virtua Athletics) with this release's.
+The release's DV1 build ran the table's cartridge games, the preliminary one and a set of netboot games (34 in all) at
+115.7 MHz on a MiSTer without a freeze, in 480i and in 480p, and the HDMI build the same 34 in 480p; the owner played
+them on a MiSTercade v1 with the builds before it (the states above) and the HDMI build on an HDMI monitor. The netboot
+games of the table's last two rows were tested on a MiSTer with the converter's earlier builds of the core.
 
 * The whole board is in the FPGA: the SH-4 with its caches, FPU and peripherals; Holly's system block and DMA engines; the
   M2 ROM board with the 315-5881; the MIE (its Maple bus and the Z80 program the BIOS and some games upload) and a JVS I/O
   board with two players; the PowerVR2 as a lean tile renderer (sprites, 3D with depth per pixel, perspective-correct and
   bilinear-filtered textures); the AICA's ARM7 and 64 voices (its DSP effects are not in yet), its 8 MB sound memory in
   the SDRAM module.
+
+**Speed patches in the MRAs** (since release 20261229): in 8 cartridge games (Puyo Puyo Da!, WWF Royal Rumble, Virtua
+Striker 2 Ver. 2000, Virtua Tennis, Virtua NBA, Mobile Suit Gundam: Federation vs. Zeon, Power Stone 2 and Zero Gunner
+2) and 51 netboot games, some of the games' hottest routines are rewritten to run faster on the core's CPU, with the
+same results bit for bit. Each rewrite is checked against the game's own routine in an SH-4 interpreter on the game's
+own data (many calls, with deliberately wrong versions caught), run in Flycast against the unpatched game (every
+picture the same) and run on a MiSTer at 115.7 MHz, unpatched and patched, to measure the gain; many are the Atomiswave
+core's rewrites of the library the two boards' games share. The netboot games get theirs from the converter (run it
+once after updating). The MRAs patch the game as it is loaded; the romsets and the netboot zips are not changed.
 
 ### Which games it runs
 
@@ -137,18 +150,55 @@ of the core, the ten new ones (Chaos Field to Virtua Athletics) with this releas
 
 ## Install
 
-0. An **SDRAM module** on the MiSTer (any size).
-1. Unzip `Naomi_MiSTer_<date>.zip` (from the GitHub release) over the root of the SD card: it puts the core in
-   `_Arcade/cores/NaomiDV1_<date>.rbf`, the MRAs in `_Arcade/_Naomi/_DV1/` (with `_alternatives/` and `_preliminary/`) and
-   the optional netboot converter in `Scripts/`. From the repository instead: `releases/NaomiDV1_<date>.rbf` to
-   `/media/fat/_Arcade/cores/`, the folder `mra/_DV1/` to `/media/fat/_Arcade/_Naomi/_DV1/` (any folder of `_Arcade` whose
-   name starts with `_` works). Keep the RBF's `NaomiDV1_` name and date: MiSTer finds the core by the MRA's `<rbf>` name
-   plus the date. Use the MRAs of the same release as the RBF, and delete older `NaomiDV1_*.rbf` files. (A later HDMI build
-   will be a core of its own, `NaomiHDMI`, with its MRAs in `_Arcade/_Naomi/_HDMI/`.)
-2. Your MAME 0.289 romsets in `/media/fat/games/mame/`: `naomi.zip` (the BIOS) and the games' zips (merged or split sets).
-3. Connect the MiSTer by direct video (`direct_video=1` in `MiSTer.ini`, to a 15 kHz-capable display or a scaler such as a
-   RetroTINK) or by the analogue output of an I/O board to a 15 kHz CRT.
-4. Start a game from the Arcade menu.
+**Pick the build for your display.** Each release has two zips, one for each build; take one of them.
+
+| | DV1 build | HDMI build |
+|---|---|---|
+| For | a 15 kHz CRT, a VGA monitor, a 31 kHz arcade monitor, a scaler (RetroTINK, OSSC) | an HDMI display only |
+| Connection | direct video (DV1) from the HDMI port, or an I/O board's analogue output | HDMI, through MiSTer's scaler |
+| Video | 480i or 240p at 15 kHz, or 480p at 31 kHz (the OSD's Scan rate) | 480p, scaled to the HDMI mode `MiSTer.ini` sets |
+| Zip | `Naomi_MiSTer_DV1_<date>.zip` | `Naomi_MiSTer_HDMI_<date>.zip` |
+| Core | `_Arcade/cores/NaomiDV1_<date>.rbf` | `_Arcade/cores/NaomiHDMI_<date>.rbf` |
+| Games' MRAs | `_Arcade/_Naomi/_DV1/` (with `_alternatives/` and `_preliminary/`) | `_Arcade/_Naomi/_HDMI/` (the same) |
+| Netboot games' MRAs (optional) | `_Arcade/_Naomi/_DV1/_netboot/` | `_Arcade/_Naomi/_HDMI/_netboot/` |
+| `MiSTer.ini` | `direct_video=1` for direct video, in `[MiSTer]` or in a `[NaomiDV1]` section | `direct_video=0`: in a `[NaomiHDMI]` section if `[MiSTer]` has 1 |
+
+**Don't install the HDMI build on a MiSTer that drives a CRT**, by direct video through an HDMI-to-VGA converter or by
+an I/O board. It always puts out 480p, at 31 kHz or more, which a 15 kHz-only CRT can't show and which can damage some
+older ones; its analogue output stays off. CRT, VGA, OSSC and RetroTINK users take the DV1 build, which has 480p too.
+
+### Steps
+
+1. An **SDRAM module** on the MiSTer (any size): both builds need it.
+2. Unzip your build's zip (from the GitHub release) over the root of the SD card. It holds the core, the games' MRAs and
+   the optional netboot converter in `Scripts/`. Delete older `NaomiDV1_*.rbf` or `NaomiHDMI_*.rbf` files from
+   `_Arcade/cores/`, and use the MRAs of the same release as the core. (Up to release 20261224 there was only the DV1
+   build, in `Naomi_MiSTer_<date>.zip`.)
+3. Your MAME 0.289 romsets in `/media/fat/games/mame/`: `naomi.zip` (the BIOS) and the games' zips (merged or split
+   sets). No ROMs are included.
+4. `MiSTer.ini`, as in the table. The core's name, and so its `MiSTer.ini` section, is `NaomiDV1` or `NaomiHDMI` (since
+   release 20261229; it was `Naomi` before).
+5. Start a game from the Arcade menu, in `_Naomi/_DV1/` or `_Naomi/_HDMI/`. Loading takes a while: Main_MiSTer unpacks
+   the game's ROM, then the BIOS shows its own screens. DV1 build: for 480p at 31 kHz set the OSD's **Scan rate** to
+   31 kHz (OSD, below).
+6. Netboot images (optional): see below. **After updating the core, run the converter of the same release once**, even
+   with nothing new to convert: it writes your converted games' MRAs again, with the release's speed patches and
+   per-game settings, and for the HDMI build too once it is installed.
+
+### Both builds on one SD card
+
+They can be installed side by side: each folder's games start their own build (`_DV1/` the DV1 build, `_HDMI/` the
+HDMI build), and the two share each game's settings, button maps and high scores. Give each build its own
+`direct_video` in its `MiSTer.ini` section, and start the HDMI build only with an HDMI display connected.
+
+### From the repository instead
+
+The DV1 build: `releases/NaomiDV1_<date>.rbf` to `/media/fat/_Arcade/cores/`, and the folder `mra/_DV1/` to
+`/media/fat/_Arcade/_Naomi/_DV1/` (any folder of `_Arcade` whose name starts with `_` works). The HDMI build:
+`releases/NaomiHDMI_<date>.rbf`, and the same MRAs with `<rbf>NaomiDV1</rbf>` changed to `<rbf>NaomiHDMI</rbf>` (the
+repository has only the one set; `tools/package.py` makes the HDMI zip's that way). Keep the RBF's name and date:
+MiSTer finds the core by the MRA's `<rbf>` name plus the date. The netboot converter is
+`tools/naomi_rom/naomi_netboot_converter.sh`.
 
 ### Netboot images (optional)
 
@@ -164,14 +214,15 @@ Each image is checked and stored as a zip in `games/mame/`, named `<prefix>_<set
 `nbpt` for a game ported to the NAOMI; then MAME's set name for the game (for a game MAME doesn't have, and a port, its
 name's first letters); then the image's CRC-32, so that two versions of a game get zips of their own. Its MRA goes in
 `_Arcade/_Naomi/_DV1/_netboot/` (tested on a MiSTer) or `_Arcade/_Naomi/_DV1/_netboot/_preliminary/` (not tested yet),
-next to the core's MRAs. The original image is deleted once its zip is written and checked. The report is
+next to the core's MRAs, and with the HDMI build installed (`NaomiHDMI_<date>.rbf` in `_Arcade/cores/`) in
+`_Arcade/_Naomi/_HDMI/_netboot/` too. The original image is deleted once its zip is written and checked. The report is
 `games/NAOMI/netboot/converter_report.txt`. It needs `naomi.zip` in `games/mame` too.
 Some Atomiswave conversions (the "AWNAOMI" ones, game ID `ABC0`) look for their cartridge bank where this BIOS doesn't
 keep it, and stop on a black screen after the NAOMI logo; the script patches those 4 bytes so they start. Zips it made
 before get patched (and renamed for their new CRC) the next time it runs.
 **After updating the core, run the converter of the same release once**, even with nothing new to convert: it makes the
-MRAs of the games converted before again, with the release's per-game settings (Elastic vblank, Audio level) and button
-names.
+MRAs of the games converted before again, with the release's speed patches, per-game settings (Elastic vblank, Audio
+level) and button names.
 Settings (folders, archive passwords) go in `naomi_netboot_converter.ini` next to the script: see the script's header.
 
 ## Controls
@@ -190,42 +241,84 @@ with Test, so map both in the OSD's input mapping to use it.
 
 ## OSD
 
-* **Video**: 480i (the default) or 240p; **480i fields** (normal or swapped) and **480i flicker filter** (the games' own
-  vertical filter), greyed out in 240p; **Flip screen**: the picture turned 180 degrees, for cabinets with the monitor
-  mounted the other way; **Elastic vblank**: Auto (the default) holds the vblank interrupt while a picture is still
-  being sent, so a scene a little too slow costs a little time instead of a whole frame, except in the games it slows or
-  makes stutter (Gun Survivor 2, Alien Front, Cleopatra Fortune Plus, Death Crimson OX, Kurukuru Chameleon, Radirgy Noa,
-  Super Shanghai 2005, Psyvariar 2, and the Atomiswave conversions Metal Slug 6, Dirty Pigskin Football, NeoGeo Battle Coliseum and
-  Sega Bass Fishing Challenge); On and Off force it, to try a game the other way.
+The two builds' menus differ only in their first lines, the video lines: the DV1 build's video mode, the HDMI build's
+scaler. The rest is the same in both. Each game keeps its settings in one file that both builds share, so a line that
+one build doesn't have keeps its setting for the other.
+
+| DV1 build | HDMI build |
+|---|---|
+| **Scan rate** | **Aspect ratio** |
+| **Video** | **Scale** |
+| **480i fields** | |
+| **480i flicker filter** | |
+| Flip screen | Flip screen |
+| Elastic vblank | Elastic vblank |
+| CPU clock (overclock) | CPU clock (overclock) |
+| Audio level | Audio level |
+| Autosave NVRAM, Save NVRAM | Autosave NVRAM, Save NVRAM |
+| Service menu | Service menu |
+| Reset | Reset |
+
+### Only in the DV1 build
+
+* **Scan rate**: 15 kHz (the default) or 31 kHz. Choosing 31 kHz first shows a warning: 31 kHz is for VGA monitors,
+  scalers (RetroTINK 4K, OSSC) and 31 kHz arcade monitors; a 15 kHz-only CRT shows no picture, and some older ones can
+  be damaged. **Switch to 31 kHz** then switches, and the switch is kept only if the OSD is opened within 15 seconds (a
+  countdown shows); otherwise the core goes back to 15 kHz by itself. Closing the OSD without switching leaves it at
+  15 kHz. A game whose settings were saved at 31 kHz starts at 31 kHz.
+* **Video**: at 15 kHz, 480i (the default) or 240p; at 31 kHz, 480p (greyed out: the only one).
+* **480i fields** (normal or swapped) and **480i flicker filter** (the games' own vertical filter): greyed out unless
+  480i.
+
+### Only in the HDMI build
+
+The HDMI build is always 480p, so it has none of the lines above.
+
+* **Aspect ratio**: Original (4:3), Full Screen, or MiSTer's two custom ratios (`custom_aspect_ratio_1` and `_2` in
+  `MiSTer.ini`).
+* **Scale**: Normal, V-Integer, HV-Integer, Narrower HV-Integer or HV-Integer+.
+
+### In both builds
+
+* **Flip screen**: the picture turned 180 degrees, for cabinets with the monitor mounted the other way.
+* **Elastic vblank** (Auto, On or Off, kept per game): Auto (the default) holds the vblank interrupt while a picture is
+  still being sent, so a scene a little too slow costs a little time instead of a whole frame, except in the games it
+  slows or makes stutter (Gun Survivor 2, Alien Front, Cleopatra Fortune Plus, Death Crimson OX, Kurukuru Chameleon,
+  Radirgy Noa, Super Shanghai 2005, Psyvariar 2, and the Atomiswave conversions Metal Slug 6, Dirty Pigskin Football,
+  NeoGeo Battle Coliseum and Sega Bass Fishing Challenge: their MRAs say so); On and Off force it, to try a game the
+  other way.
 * **CPU clock (overclock)**, a page of its own: **Clock** 73.6 MHz (No OC, safe: the default), 90 MHz (Min OC), 101 MHz
   (Avg OC) or 115.7 MHz (Max OC), kept per game; **Reset to apply**. Above 73.6 MHz the CPU runs faster than the FPGA
-  design is verified for: games may hang, restart or show glitches, and then
-  the clock is lowered for that game. Overclocking only raises the clock (no voltage) and should not harm the MiSTer,
-  but it is at your own risk. **If a game hangs or restarts at a raised clock, switch the MiSTer off and on** before
-  playing on: a failure at 115.7 MHz can leave the FPGA's way into memory stuck, and every core then stops at the BIOS's
-  "MAIN MEMORY ERROR" until a power cycle.
+  design is verified for: games may hang, restart or show glitches, and then the clock is lowered for that game.
+  Overclocking only raises the clock (no voltage) and should not harm the MiSTer, but it is at your own risk. **If a game
+  hangs or restarts at a raised clock, switch the MiSTer off and on** before playing on: a failure at 115.7 MHz can leave
+  the FPGA's way into memory stuck, and every core then stops at the BIOS's "MAIN MEMORY ERROR" until a power cycle.
 * **Audio level**: Auto (the default), 0, -6, -12, -18, +6 or +12 dB, kept per game. Auto is -6 dB in the NAOMI games
-  and -18 dB in the Atomiswave conversions, the Atomiswave core's own level (their .mra files say so). 0 dB is the
-  level of the Flycast emulator, where some games' loudest sounds distort (Giga Wing 2, Heavy Metal: Geomatrix's
-  announcer): the level is applied before the output's limit, so if a game still distorts, lower it. +6 and +12 dB
-  are for quiet games; their loudest sounds may reach the limit.
-* **Autosave NVRAM**, **Save NVRAM**: the backup memory and EEPROMs (settings, high scores, bookkeeping) to the SD card, as
-  `config/nvram/<game>.nvm`; with Autosave on it is saved when the OSD is opened.
-* **Service menu**, **Reset**.
+  and -18 dB in the Atomiswave conversions, the Atomiswave core's own level (their MRAs say so). 0 dB is the level of
+  the Flycast emulator, where some games' loudest sounds distort (Giga Wing 2, Heavy Metal: Geomatrix's announcer): the
+  level is applied before the output's limit, so if a game still distorts, lower it. +6 and +12 dB are for quiet games;
+  their loudest sounds may reach the limit.
+* **Autosave NVRAM**, **Save NVRAM**: the backup memory and EEPROMs (settings, high scores, bookkeeping) to the SD card,
+  as `config/nvram/<game>.nvm`; with Autosave on it is saved when the OSD is opened.
+* **Service menu**: the board's test menu (game and coin settings, input tests, bookkeeping; Service menu, above).
+* **Reset**.
 
 ## Timing
 
 The SH-4 on a clock of its own: 73.6 MHz (810 MHz / 11; what timing analysis signs off), 90, 101.25 or 115.7 MHz (810 MHz /
 9, 8 or 7), set while the machine is held in reset. The rest of the machine
 at 81 MHz. The video: 640 pixels a line at 13.5 MHz, NTSC line timing (858 samples, 15.73 kHz): 480i at 59.94 fields a
-second, or 240p at 60.05 Hz (each line the average of the game's two).
+second, or 240p at 60.05 Hz (each line the average of the game's two). At 31 kHz, and always in the HDMI build: 480p,
+27 MHz, 858 samples a line (31.47 kHz) and 525 lines a frame (59.94 Hz), CEA-861's 480p line and frame lengths; the HDMI
+build's picture goes through MiSTer's scaler.
 
 ## Build
 
 Quartus Prime Lite 17.0.2 (MiSTer's toolchain): open `Naomi.qpf` or `quartus_sh --flow compile Naomi`. The release is the
 DV1 build (`MISTER_DEBUG_NOHDMI`, set in `Naomi.qsf`), `NaomiDV1`, with the sound RAM in the SDRAM module (`AW_SND_SDRAM`,
-set there too). The core fills 91% of the FPGA's logic and 99% of its RAM blocks, so the fitter's seed matters: the
-release was placed with seed 7, the fitter told the clocks are tighter than they are (setup uncertainties it alone adds:
+set there too). The HDMI build, `NaomiHDMI`: `MISTER_DEBUG_NOHDMI` off and `AW_HDMI_ONLY` and `AW_NO_SHADOWMASK` on in
+`Naomi.qsf` (both there, commented out), and `.DOWNSCALE("false")` after `.IHRES(1024)` in `sys/sys_top.v`'s scaler. The core fills 89% of the FPGA's logic and 96% of its RAM blocks, so the fitter's seed matters: the
+release was placed with seed 3, the fitter told the clocks are tighter than they are (setup uncertainties it alone adds:
 0.7 and 1.2 ns on the CPU clock, 0.3 and 0.5 ns on the system clock; the timing analysis then signs off against the real
 clocks), and every new placement is first tried on all games at 115.7 MHz
 on a MiSTer (`tools/board/`) before it is released. Naomi.qsf and Naomi.sdc carry these settings. The cartridge MRAs (`mra/_DV1/`) are written by
@@ -241,9 +334,12 @@ core: the address map, ROM board, MIE and JVS, the builds and board tests), `sys
 ## Release
 
 `python tools/release.py <build dir or RBF> <YYYYMMDDx> [--sta <summaries dir>]` copies a finished build into `releases/`
-with its fitter and timing summaries; `python tools/package.py` writes `dist/Naomi_MiSTer_<date>.zip` (the SD card
-structure: `_Arcade/_Naomi/_DV1/`, `_Arcade/cores/NaomiDV1_<date>.rbf`, `Scripts/`; no ROMs) and its checksums. `dist/` keeps only the latest
-release and is not in the repository: attach the zip to the GitHub release.
+with its fitter and timing summaries (`--hdmi`: the HDMI build, `releases/NaomiHDMI_<date>.rbf`); `python tools/package.py`
+writes one zip per build in the SD card structure (no ROMs): `dist/Naomi_MiSTer_DV1_<date>.zip` (`_Arcade/_Naomi/_DV1/`,
+`_Arcade/cores/NaomiDV1_<date>.rbf`, `Scripts/`) and, when `releases/` has an HDMI build, `dist/Naomi_MiSTer_HDMI_<date>.zip`
+(`_Arcade/_Naomi/_HDMI/` with the same MRAs asking for `NaomiHDMI`, `_Arcade/cores/NaomiHDMI_<date>.rbf`, `Scripts/`), each
+named after its own core's date, and their checksums. Two zips, so that a CRT user never gets the HDMI build by accident.
+`dist/` keeps only the latest release and is not in the repository: attach the zips to the GitHub release.
 
 ## Credits
 

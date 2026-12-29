@@ -24,7 +24,10 @@ For the .mra, Main_MiSTer writes the BIOS and the cartridge (index 2, one <rom> 
 DDR3, then the header page (index 1), which starts the machine; the core reads the EEPROMs back from it.
 
 PATCHES changes a game's program where the core needs it (Main_MiSTer applies an .mra's <patch> to its <rom> before
-writing it to DDR3; the image gets the same bytes). Each patch checks the bytes it replaces.
+writing it to DDR3; the image gets the same bytes). Each patch checks the bytes it replaces. SPEED: the Atomiswave
+core's speed patches in the games that share Dolphin Blue's strip library (the netboot converter's table); SPEED_VTX:
+the SDK vertex routine's two-vertex path rewritten (the converter's NM_VTX_B) in three games; SPEED_VTX2: the same path
+of the routine's newer version (NM_VTX2_B) in three more.
 """
 import os
 import struct
@@ -504,6 +507,54 @@ CVS_INPUT = [
 ]
 PATCHES = {'capsnk': CVS_INPUT, 'capsnka': CVS_INPUT, 'capsnkb': CVS_INPUT}
 
+# Speed patches (2026-12-28): the cartridge games whose program holds the strip library the Atomiswave core rewrote for
+# the core's CPU (Dolphin Blue's: triangle strips, near-plane clipper, lit and blended vertices; the same results bit
+# for bit, 1.2 to 1.8 times as fast a call). The netboot converter writes the same rewrites into the .mras of these
+# games' netboot images, whose program is the cartridge's at the same offsets; so they are its, from its STRIP_RUNS,
+# STRIP_LIB and strip_lib(), read from naomi_netboot_converter.sh beside this file (one table for both). By game: the
+# netboot image's CRC in its STRIP_LIB, the CRC-32 of the cartridge bytes the rewrites replace (checked before they
+# are written). Toukon Retsuden 4 holds the library too but is left out, as from the converter: patched, 10 s after
+# boot (Flycast, 2026-12-28) it writes out what the original doesn't, a 16-pixel character every 8 fields (likely a
+# check of its program, as Jingi Storm's); the original at 180 or 220 MHz only draws its pictures earlier or later.
+SPEED = {'puyoda': (0x3A55075D, 0x4A84DD6E), 'wwfroyal': (0x62B02128, 0x0040FF59)}
+SPEED_WHAT = ("the Atomiswave core's speed patches: its strip library (triangle strips, near-plane clipper, lit and "
+              "blended vertices), rewritten for the core's CPU")
+# And (2026-12-28) the games whose program holds the SDK vertex routine with the two-vertex path the converter's NM_VTX
+# rewrites (its NM_VTX_B, the same bytes; the netboot images of these games have it too, Virtua Tennis's at another
+# offset): by game, the cartridge offset of that path's one copy. The bytes it replaces are the same in each (CRC-32
+# SPEED_VTX_OLD).
+SPEED_VTX = {'vs2_2k': 0x11B28, 'vtennis': 0x8DEE8, 'virnba': 0xA9708}
+SPEED_VTX_OLD = 0x9F4F1F59
+SPEED_VTX_WHAT = "a speed patch: the SDK vertex routine's two-vertex path, rewritten for the core's CPU"
+# And (2026-12-28) the cartridge sets whose program holds the routine's newer version (the converter's NM_VTX2_B; the
+# netboot images of these games have it at the same offsets): by game, the cartridge offset of that path's one copy
+# the load table loads. The bytes it replaces are the same in each (CRC-32 SPEED_VTX2_OLD).
+SPEED_VTX2 = {'gundmct': 0xED4F2, 'pstone2': 0x15DDD2, 'zerogu2': 0x39F22}
+SPEED_VTX2_OLD = 0xB13DA3B1
+_strip = {}
+
+
+def _converter():
+    """the converter's tables (STRIP_WHAT to speed_patches, NM_VTX_B and NM_VTX2_B), read once"""
+    if not _strip:
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'naomi_netboot_converter.sh'),
+                   encoding='utf-8').read()
+        _strip['struct'] = struct
+        exec(src[src.index('\nSTRIP_WHAT = '):src.index('\ndef speed_patches')], _strip)
+        exec(src[src.index('\nNM_VTX_B = '):src.index('\nNM_VTX = ')], _strip)
+    return _strip
+
+
+def speed(game):
+    """[(cartridge offset, bytes)]: the game's speed patches (SPEED, SPEED_VTX, SPEED_VTX2)"""
+    if game in SPEED_VTX:
+        return [(SPEED_VTX[game], _converter()['NM_VTX_B'])]
+    if game in SPEED_VTX2:
+        return [(SPEED_VTX2[game], _converter()['NM_VTX2_B'])]
+    if game not in SPEED:
+        return []
+    return _converter()['strip_lib'](SPEED[game][0])
+
 
 def apply_patches(game, cart):
     """the game's patches applied to its cartridge region (a bytearray), each checked against the bytes it replaces"""
@@ -513,6 +564,13 @@ def apply_patches(game, cart):
         if cart[off:off + len(old)] != old:
             sys.exit('%s: the program at cartridge offset %X is not what the patch expects' % (game, off))
         cart[off:off + len(new)] = new
+    ps = speed(game)
+    if ps:
+        if zlib.crc32(b''.join(bytes(cart[o:o + len(d)]) for o, d in ps)) != (
+                SPEED[game][1] if game in SPEED else SPEED_VTX_OLD if game in SPEED_VTX else SPEED_VTX2_OLD):
+            sys.exit('%s: the program is not what the speed patches expect' % game)
+        for o, d in ps:
+            cart[o:o + len(d)] = d
 
 
 def header(game):
@@ -587,6 +645,14 @@ def mra(game):
             L.append('    <!-- a patch to the game\'s program (tools/naomi_rom/mknaomi.py, PATCHES): see docs/naomi.md -->')
         for off, old, new in mine:
             L.append('    <patch offset="0x%X">%s</patch>' % (off - start, hexbytes(halfwords(new))))
+        sp = [(o, d) for o, d in speed(game) if start <= o < end]
+        if sp:
+            L.append('    <!-- %s (tools/naomi_rom/mknaomi.py, %s) -->' % (
+                (SPEED_WHAT, 'SPEED') if game in SPEED else
+                (SPEED_VTX_WHAT, 'SPEED_VTX2' if game in SPEED_VTX2 else 'SPEED_VTX')))
+        for o, d in sp:
+            assert o + len(d) <= end, (game, hex(o))
+            L.append('    <patch offset="0x%X">%s</patch>' % (o - start, hexbytes(d)))
         L.append('  </rom>')
     L += ['  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,',
           '       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->',

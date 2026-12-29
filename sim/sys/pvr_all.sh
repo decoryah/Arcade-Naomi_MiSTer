@@ -16,10 +16,11 @@ one() {
 	a=""; [ $((n % 2)) = 1 ] && a="-cpu"
 	$C -dump "$d" -ta -ppm $T/$f.ref.ppm -quiet > /dev/null 2>&1
 	r=$($P "$d" $T/$f.ppm -ref $T/$f.ref.ppm $a -busy 15 -lat 30 2>&1 | tail -1)
-	echo "$f $r" >> $OUT
+	echo "$f $r" > $T/$f.line     # one file a dump: appends from parallel jobs to one file on /mnt/e lost a line (2026-12-26)
 	rm -f $T/$f.ref.ppm $T/$f.ppm
 }
 export -f one
 export C P OUT T
 for D in $DUMPS; do ls $D/*.dump*.bin 2>/dev/null; done | xargs -P ${JOBS:-6} -I{} bash -c 'one {}'
+cat $T/*.line > $OUT 2>/dev/null; rm -f $T/*.line
 echo "frames: $(wc -l < $OUT), with 0 pixels differ: $(grep -c 'against the reference: 0 pixels differ' $OUT)"

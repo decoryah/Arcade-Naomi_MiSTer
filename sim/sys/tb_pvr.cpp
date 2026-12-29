@@ -76,6 +76,28 @@ static u32 reg(bool we, u32 off, u32 d)
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
+	if (argc >= 2 && !strcmp(argv[1], "-regs"))
+	{
+		// -regs: the registers the CPU reads back, as reset, written (random values, twice), across a second reset
+		// and written again; every value read printed, for a diff between two builds of holly_pvr.sv (2026-12-25:
+		// eight of them read back from the register memory)
+		static const u32 offs[] = { 0x020, 0x088, 0x08C, 0x0C8, 0x0CC, 0x0D0, 0x0D4, 0x0D8, 0x0DC, 0x108, 0x128, 0x044,
+			0x0E8, 0x0F0 };
+		const int n = sizeof offs / sizeof offs[0];
+		u32 x = 12345; auto rnd = [&]() { x = x * 1103515245u + 12345u; return (x >> 16) | (x << 16); };
+		t = new Vtb_pvr_top;
+		t->p240 = 0; t->swap = 0; t->filt = 0;
+		t->rst = 1; for (int i = 0; i < 10; i++) tick(); t->rst = 0; tick();
+		for (int pass = 0; pass < 5; pass++)
+		{
+			if (pass == 3) { t->rst = 1; for (int i = 0; i < 10; i++) tick(); t->rst = 0; tick(); }
+			for (int i = 0; i < n; i++) printf("pass %d read %03X = %08X\n", pass, offs[i], reg(false, offs[i], 0));
+			if (pass == 0 || pass == 1 || pass == 3)
+				for (int i = 0; i < n; i++) reg(true, offs[i], (pass == 1 && (i & 1)) ? 0xFFFFFFFFu : rnd());
+			for (int i = 0; i < 50; i++) tick();
+		}
+		return 0;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "-spg"))
 	{
 		// the sync generator against the scan-out's fields, for the three modes the games set: the Atomiswave's own
@@ -208,7 +230,7 @@ int main(int argc, char **argv)
 	for (u32 a = 0; a < head[10]; a += 8) { u64 w; memcpy(&w, &d[vramAt + a], 8); ddr.word((u32)((VRAM + a) >> 3)) = w; }
 	t->rst = 1; for (int i = 0; i < 10; i++) tick(); t->rst = 0; tick();
 	// the registers the logic uses, then the palette
-	static const u32 regs[] = { 0x020, 0x088, 0x08C, 0x074, 0x0C8, 0x0CC, 0x0D0, 0x0D8, 0x0DC, 0x108, 0x0E4 };
+	static const u32 regs[] = { 0x02C, 0x07C, 0x098, 0x020, 0x088, 0x08C, 0x074, 0x0C8, 0x0CC, 0x0D0, 0x0D8, 0x0DC, 0x108, 0x0E4 };
 	for (u32 r : regs) reg(true, r, preg(r));
 
 	for (u32 i = 0; i < 1024; i++) reg(true, 0x1000 + 4 * i, rd32(palAt + 4 * i));

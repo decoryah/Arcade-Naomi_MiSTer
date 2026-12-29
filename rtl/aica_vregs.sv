@@ -132,13 +132,17 @@ module aica_vregs (
     end
     // the noise wave: the low byte of s * 0x41C64E6D + 0x3039, which is the low byte of s * 0x6D + 0x39 (a low byte
     // depends on the low bytes only), as 8-bit shifts and adds (2026-12-18, timing: the 32-bit multiply sat in a DSP
-    // block, ~7 ns of the pitch LFO's path from the voice's registers to plfo_scale's table)
-    function automatic [7:0] wave(input logic [1:0] ws, input logic [7:0] s);
+    // block, ~7 ns of the pitch LFO's path from the voice's registers to plfo_scale's table); made once for both waves
+    // (nz, 2026-12-25, room)
+    function automatic [7:0] noise8(input logic [7:0] s);
+        noise8 = 8'({s[1:0], 6'd0} + {s[2:0], 5'd0} + {s[4:0], 3'd0} + {s[5:0], 2'd0} + s + 8'h39);
+    endfunction
+    function automatic [7:0] wave(input logic [1:0] ws, input logic [7:0] s, input logic [7:0] nz);
         case (ws)
             2'd0: wave = s;
             2'd1: wave = s[7] ? 8'd255 : 8'd0;
             2'd2: wave = {(s[6:0] ^ (s[7] ? 7'h7f : 7'h00)), 1'b0};
-            default: wave = 8'({s[1:0], 6'd0} + {s[2:0], 5'd0} + {s[4:0], 3'd0} + {s[5:0], 2'd0} + s + 8'h39);
+            default: wave = nz;
         endcase
     endfunction
     always_comb begin
@@ -150,8 +154,12 @@ module aica_vregs (
             if (lfo_cnt == 10'd1) begin n_lfo_st = lfo_st + 8'd1; n_lfo_cnt = start; end
             else n_lfo_cnt = lfo_cnt - 10'd1;
         end
-        alfo = wave(alfows, n_lfo_st) >> (4'd8 - {1'b0, alfos});
-        plfo = plfo_scale(plfos, wave(plfows, n_lfo_st));
+        begin
+            logic [7:0] nz;
+            nz = noise8(n_lfo_st);
+            alfo = wave(alfows, n_lfo_st, nz) >> (4'd8 - {1'b0, alfos});
+            plfo = plfo_scale(plfos, wave(plfows, n_lfo_st, nz));
+        end
     end
 endmodule
 `default_nettype wire

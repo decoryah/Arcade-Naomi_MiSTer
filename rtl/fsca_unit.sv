@@ -17,8 +17,11 @@ module fsca_unit (
 	initial $readmemh("fsca_quarter.hex", tq);
 
 	logic [5:0]  ph;                    // the steps: read T[k], read T[k+1], take T[k+1], interpolate, normalize, round
-	logic [4:0]  np;                    // the leading one's position
-	logic [30:0] nm;                    // the value shifted to it
+	// The leading one of a value not 0 lies in bits 30 to 16 (the least, 0x1921F, is sin(2pi / 65536); every one of
+	// the 65,536 was checked), so the shift that brings it to bit 30 is 0 to 14 (2026-12-25, room: one of 0 to 30, and the
+	// leading one looked for in all 31 bits). The exponent is then 127 - the shift (97 + the position before).
+	logic [3:0]  ns;                    // the shift (14 for 0, whose answer does not use it)
+	logic [30:0] nm;                    // the value shifted to bit 30
 	logic [14:0] x;                     // the angle folded into 0..0x4000
 	logic        neg;
 	logic [30:0] t0, t1, q;
@@ -44,22 +47,26 @@ module fsca_unit (
 		if (ph[3]) v <= t0 + 31'((({1'b0, t1} - {1'b0, t0}) * x[3:0]) >> 4);
 		if (ph[4])
 		begin
-			logic [4:0] p;
-			p = 5'd0;
-			for (int b = 0; b < 31; b++) if (v[b]) p = 5'(b);
-			np <= p;
-			nm <= v << (5'd30 - p);
+			logic [3:0] s;
+			s = 4'd14;
+			for (int b = 17; b < 31; b++) if (v[b]) s = 4'(30 - b);
+			ns <= s;
+			nm <= v << s;
 		end
 		if (ph[5])
 		begin
 			logic [23:0] mr;
 			logic [7:0]  e;
 			mr = {1'b0, nm[29:7]} + {23'd0, nm[6]};
-			e = 8'd97 + {3'd0, np} + {7'd0, mr[23]};
+			e = {4'b0111, ~ns} + {7'd0, mr[23]};                // 127 - ns (+ 1 where the rounding carries)
 			rdata <= (v == 31'd0) ? {neg, 31'd0} : {neg, e, mr[22:0]};
 			ack <= 1'b1;
 		end
 		if (rst) begin ph <= '0; ack <= 1'b0; end
 	end
+	// synthesis translate_off
+	always_ff @(posedge clk)
+		if (ph[4] && v != 31'd0 && v[30:16] == 15'd0) $fatal(1, "fsca_unit: a value below 2^16");
+	// synthesis translate_on
 endmodule
 `default_nettype wire

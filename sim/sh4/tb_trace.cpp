@@ -861,7 +861,12 @@ int main(int argc, char **argv)
 		if (top->ret_valid)
 		{
 			idle = 0;
-			const u32 pc = top->ret_pc, op = top->ret_inst;
+			// a folded retire (int_pipe.sv, "fold"): two instructions, the second at pc + 2, its register write on lane 1
+			const int nh = top->ret_fold ? 2 : 1;
+			bool stop = false;
+			for (int half = 0; half < nh; half++)
+			{
+			const u32 pc = top->ret_pc + 2 * half, op = half ? top->ret_inst2 : top->ret_inst;
 			lastRetPc = pc;
 			if (pcStat && inTrace)
 			{
@@ -889,9 +894,9 @@ int main(int argc, char **argv)
 			}
 			else
 			{
-				if (top->ret_we0) gpr[top->ret_r0 % 24] = top->ret_d0;
-				if (top->ret_we1) gpr[top->ret_r1 % 24] = top->ret_d1;
-				pairHalves += top->ret_part;
+				if (half == 0 && top->ret_we0) gpr[top->ret_r0 % 24] = top->ret_d0;
+				if (half == nh - 1 && top->ret_we1) gpr[top->ret_r1 % 24] = top->ret_d1;
+				if (half == 0) pairHalves += top->ret_part;
 			}
 			if (inTrace && !top->ret_part && !justEntered)
 			{
@@ -904,7 +909,7 @@ int main(int argc, char **argv)
 				{
 					snprintf(b, sizeof b, "instruction %u: the core retired %08X:%04X, the trace has %08X:%04X", k, pc, op,
 							 s.pc, s.op);
-					why = b; result = 1; break;
+					why = b; result = 1; stop = true; break;
 				}
 				committed++;
 				if (sqN && k >= sqFrom && k < sqFrom + sqN)
@@ -1073,11 +1078,11 @@ int main(int argc, char **argv)
 				if (!diff.empty())
 				{
 					snprintf(b, sizeof b, "after instruction %u (%08X:%04X):", k, pc, op);
-					why = std::string(b) + diff; result = 1; break;
+					why = std::string(b) + diff; result = 1; stop = true; break;
 				}
 				if (!quiet && committed % 100000 == 0)
 					printf("  %u instructions, %llu clocks\n", committed, (unsigned long long)cycle);
-				if (committed >= limit) { why = "end of the trace"; break; }
+				if (committed >= limit) { why = "end of the trace"; stop = true; break; }
 				if (entry && !irqRaised)
 				{
 					const u32 code = evts[evCur].code;
@@ -1087,9 +1092,14 @@ int main(int argc, char **argv)
 					irqRaised = true;
 				}
 			}
+			}
+			if (stop) break;
 		}
 		else if (++idle > 20000) { why = "no instruction retired in 20,000 clocks"; result = 1; break; }
 
+		// no fold at the instruction the next interrupt follows (int_pipe.sv dbg_nofold_pc), from 256 before it
+		top->rootp->trace_top__DOT__u_core__DOT__u_int_pipe__DOT__dbg_nofold_pc =
+			(inTrace && irqK != ~0u && irqK < ins.size() && committed + 256 >= irqK) ? ins[irqK].pc : 1;
 		top->rsp_valid = bus.rspValid;
 		top->rsp_rdata = bus.rdata;
 		top->rsp_two = bus.rspValid && bus.rspTwo;

@@ -120,7 +120,7 @@ module aica_arm #(parameter bit LITE = 1'b0) (
         S_ADDR, S_MEM, S_MWAIT, S_LDM0, S_LDM1, S_LDM2, S_LDM3, S_LDMWB, S_LDMEND, S_MSR
     } st_t;
     st_t         st;
-    logic [31:0] opa, opb, acc, sdata, maddr, wbval;
+    logic [31:0] opa, opb, acc, maddr, wbval;
     logic        opc;
     logic [7:0]  samt;                      // a shift amount from a register
     logic [15:0] list;
@@ -281,28 +281,44 @@ module aica_arm #(parameter bit LITE = 1'b0) (
     end
     wire  [7:0]  ld_byte = ld_word[7:0];
 
-    // the register written this clock, by state
+    // the register written this clock, by state: its number and mode picked by the state alone (the address matters
+    // only with we), then one mapping to the RAM's word (2026-12-25, room: a mapping for each of Rd, Rn, r14 and LDM's
+    // register, then a select of the words by the state and the write's conditions)
     always_comb begin
-        we = 1'b0; wa = 5'd0; wd = 32'd0;
+        logic [3:0] wn;
+        logic [4:0] wm;
+        we = 1'b0; wd = 32'd0;
         case (st)
-            S_FETCH: if (fiq_take) begin we = 1'b1; wa = 5'd22; wd = pc + 32'd4; end         // r14 of FIQ
+            S_FETCH: if (fiq_take) begin we = 1'b1; wd = pc + 32'd4; end           // r14 of FIQ
             S_D0: if (pass) case (cls)
-                C_MRS: begin we = 1'b1; wa = phys(i_rd, mode); wd = ir[22] ? cur_spsr : cpsr; end
-                C_B: if (ir[24]) begin we = 1'b1; wa = phys(4'd14, mode); wd = pc + 32'd4; end
-                C_SWI: begin we = 1'b1; wa = phys(4'd14, M_SVC); wd = pc + 32'd4; end
-                C_UND: if (!LITE) begin we = 1'b1; wa = phys(4'd14, M_UND); wd = pc + 32'd4; end
+                C_MRS: begin we = 1'b1; wd = ir[22] ? cur_spsr : cpsr; end
+                C_B: if (ir[24]) begin we = 1'b1; wd = pc + 32'd4; end
+                C_SWI: begin we = 1'b1; wd = pc + 32'd4; end
+                C_UND: if (!LITE) begin we = 1'b1; wd = pc + 32'd4; end
                 default: ;
             endcase
-            S_ALU: if (rwrite && i_rd != 4'd15) begin we = 1'b1; wa = phys(i_rd, mode); wd = res; end
-            S_MULW: begin we = 1'b1; wa = phys(i_rn, mode); wd = prod[31:0] + acc; end     // MUL's Rd: bits 19..16
-            S_ADDR: if (!ir[24] || ir[21]) begin we = 1'b1; wa = phys(i_rn, mode); wd = sum[31:0]; end
+            S_ALU: if (rwrite && i_rd != 4'd15) begin we = 1'b1; wd = res; end
+            S_MULW: begin we = 1'b1; wd = prod[31:0] + acc; end                 // MUL's Rd: bits 19..16 (Rn's)
+            S_ADDR: if (!ir[24] || ir[21]) begin we = 1'b1; wd = sum[31:0]; end
             S_MWAIT: if (mem_ack && ir[20] && i_rd != 4'd15) begin
-                we = 1'b1; wa = phys(i_rd, mode); wd = ir[22] ? {24'd0, ld_byte} : ld_word;
+                we = 1'b1; wd = ir[22] ? {24'd0, ld_byte} : ld_word;
             end
-            S_LDM3: if (mem_ack && ir[20] && ldm_r != 4'd15) begin we = 1'b1; wa = phys(ldm_r, ldm_mode); wd = mem_rdata; end
-            S_LDMWB: begin we = 1'b1; wa = phys(i_rn, mode); wd = wbval; end
+            S_LDM3: if (mem_ack && ir[20] && ldm_r != 4'd15) begin we = 1'b1; wd = mem_rdata; end
+            S_LDMWB: begin we = 1'b1; wd = wbval; end
             default: ;
         endcase
+        wn = i_rd; wm = mode;
+        case (st)
+            S_FETCH: begin wn = 4'd14; wm = M_FIQ; end
+            S_D0: if (cls != C_MRS) begin
+                wn = 4'd14;
+                if (cls == C_SWI) wm = M_SVC; else if (cls == C_UND) wm = M_UND;
+            end
+            S_MULW, S_ADDR, S_LDMWB: wn = i_rn;
+            S_LDM3: begin wn = ldm_r; wm = ldm_mode; end
+            default: ;
+        endcase
+        wa = phys(wn, wm);
     end
 
     // CPSR written by an MSR, or from SPSR: mode, I and F only in a privileged mode, flags always
@@ -414,13 +430,14 @@ module aica_arm #(parameter bit LITE = 1'b0) (
                 // load/store: the address; the base written back; then the access
                 S_ADDR: begin
                     maddr <= ir[24] ? sum[31:0] : opa;
-                    sdata <= rv;                                // Rd, read before the base is written back
+                    // Rd, read before the base is written back, straight into the store's data: nothing reads it
+                    // until the request goes out in S_MEM (2026-12-25, room: there was a register for it till then)
+                    mem_wdata <= ir[22] ? {4{rv[7:0]}} : rv;
                     st <= S_MEM;
                 end
                 S_MEM: begin
                     mem_req <= 1'b1; mem_we <= !ir[20]; mem_byte <= ir[22]; mem_fetch <= 1'b0;
                     mem_addr <= maddr[23:0];
-                    mem_wdata <= ir[22] ? {4{sdata[7:0]}} : sdata;
                     st <= S_MWAIT;
                 end
                 S_MWAIT: if (mem_ack) begin
@@ -435,7 +452,7 @@ module aica_arm #(parameter bit LITE = 1'b0) (
                 S_LDM0: begin
                     logic [31:0] n4, s4;
                     n4 = {25'd0, n_regs, 2'd0};
-                    s4 = ir[23] ? opa + n4 : opa - n4;
+                    s4 = opa + (n4 ^ {32{!ir[23]}}) + {31'd0, !ir[23]};    // (+ or - n4, one carry chain)
                     maddr     <= ir[23] ? opa : s4;
                     wbval     <= s4;
                     list      <= ir[15:0];

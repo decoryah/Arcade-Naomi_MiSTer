@@ -57,6 +57,7 @@ module aw2d_core #(
     input      [23:0] hdr_base,
     input      [31:0] bg_argb,
     input      [31:0] bg_depth,
+    input             presort,              // the game sends this picture's translucent polygons in drawing order (held)
     output reg        busy,
     output reg        lm_req,               // read lm_len words from lm_addr; held until lm_ack
     output reg [23:0] lm_addr,
@@ -114,16 +115,16 @@ module aw2d_core #(
         if (ent_we) ent[ent_wa] <= ent_wd;
         ent_q <= ent[ent_ra];
     end
-    // a second entry memory for the sort
+    // a second entry memory for the sort. The two are never written in one clock (the list's load writes ent, a
+    // merge one of them), and the records' fetch never runs beside the sort, so they share the write address and
+    // data, the read address and the output's choice (2026-12-25, room, the Atomiswave's 948a47d: ent2's own
+    // registers and muxes)
     reg  [60:0]  ent2 [0:2047];
     reg  [60:0]  ent2_q;
-    reg  [10:0]  ent2_ra;
-    reg  [10:0]  ent2_wa;
     reg          ent2_we;
-    reg  [60:0]  ent2_wd;
     always_ff @(posedge clk) begin
-        if (ent2_we) ent2[ent2_wa] <= ent2_wd;
-        ent2_q <= ent2[ent2_ra];
+        if (ent2_we) ent2[ent_wa] <= ent_wd;
+        ent2_q <= ent2[ent_ra];
     end
 
     // The translucent entries [n_op, n_all) sorted far to near by their depth, stably: a merge sort, runs of 1, 2, 4
@@ -137,7 +138,9 @@ module aw2d_core #(
     wire         tr_last_uns = e > n_op && lm_data[31:0] > lastk;
     reg   [1:0]  md;                        // S_MRD: 0 run 1's head, then run 2's; 1 run 2's; 2 run 1's next; 3 run 2's next
     reg  [60:0]  ha, hb;
-    wire [60:0]  mq    = msrc ? ent2_q : ent_q;
+    wire         eq_2;                      // (below: the records' fetch's choice, else the sort's)
+    wire [60:0]  eq    = eq_2 ? ent2_q : ent_q;
+    wire [60:0]  mq    = eq;
     wire         takeA = (ma_ < mae) && (mb_ >= mbe || !(hb[31:0] < ha[31:0]));
     wire [10:0]  m_cnt = n_all - n_op;
     wire [11:0]  mi_w  = {1'b0, mi} + {1'b0, mw};
@@ -226,7 +229,10 @@ module aw2d_core #(
     wire  [2:0]  c_dst      = ctl[11:9];
     wire         c_nozw     = ctl[12];
     wire         c_pt       = ctl[61];      // from the punch-through list: the alpha test
-    wire         c_trl      = ctl[60];      // from the translucent list: its pixels never put the depth back
+    // from the translucent list: its pixels never put the depth back. Not in a picture the game sorted itself
+    // (presort, the Atomiswave's 5fc737e): there the chip draws the translucent polygons as a plain depth buffer would,
+    // in the order sent.
+    wire         c_trl      = ctl[60] && !presort;
     wire  [2:0]  c_zmode    = ctl[15:13];
     wire  [1:0]  c_shade    = ctl[17:16];
 
@@ -372,28 +378,41 @@ module aw2d_core #(
     reg  [35:0]  q3_t;
     reg signed [44:0] q4_rd;
     reg signed [50:0] q5_uu, q5_vvv, q6_uu, q6_vvv;
-    reg signed [7:0]  q5_su, q5_sv, q6_su, q6_sv;
-    reg signed [58:0] q7_wu, q7_wv;
+    reg signed [6:0]  q5_su, q5_sv, q6_su, q6_sv;     // (p + 21 - sh lies in -42..52; 2026-12-25, room: were 8 bits)
     reg  [23:0]  q8_u, q8_vv;
+    // q7 keeps the 25 bits psat needs; a value beyond them is kept as one beyond psat's clamp, which gives the same
+    // result (the Atomiswave's c9c76b0, 2026-12-19, room: the 59-bit values, the shifter's upper outputs and psat's
+    // 60-bit compares went; the shift p + 21 - sh lies in -42..52, never above 58)
+    reg signed [24:0] q7_wu, q7_wv;
     wire signed [25:0] q3_d  = 36'sh400000000 - $signed({1'b0, q3_t});
     wire signed [18:0] q4_r1 = $signed({1'b0, q4_r0}) + $signed(q4_rd >>> 34);
-    function automatic signed [7:0] pshs(input [4:0] p, input [5:0] sh);    // the shift: p + 21 - sh
+    function automatic signed [6:0] pshs(input [4:0] p, input [5:0] sh);    // the shift: p + 21 - sh
         begin
-            pshs = $signed({3'd0, p}) + 8'sd21 - $signed({2'd0, sh});
+            pshs = $signed({2'd0, p}) + 7'sd21 - $signed({1'd0, sh});
         end
     endfunction
-    function automatic signed [58:0] pshw(input signed [50:0] x, input signed [7:0] s);
+    // The shift s + 8 of an s from -8 up is 0..60, six bits; a value that fits has its sign in bit 24 (x's bit s + 24,
+    // or above x) (2026-12-25, room, the Atomiswave's fd4f758: s was 8 bits, the shift 8, with the shifter's two stages
+    // for 64 and 128 that no value takes, and bit 24 came out of the shifter)
+    function automatic signed [24:0] pshw(input signed [50:0] x, input signed [6:0] s);
+        reg signed [58:0] w;
+        reg   [33:0] m;
+        reg    [5:0] k;
         begin
-            if (s < -8'sd8) pshw = (x == 51'sd0) ? 59'sd0 : x[50] ? -59'sd8388608 : 59'sd8388607;
-            else if (s > 8'sd58) pshw = x[50] ? -59'sd1 : 59'sd0;
-            else pshw = $signed({x, 8'd0}) >>> (s + 8'sd8);
+            k = s[5:0] + 6'd8;
+            w = $signed({x, 8'd0}) >>> k;
+            // x / 2^s fits in 25 bits when no bit of x from s + 24 up to 49 differs from its sign
+            for (int i = 0; i < 34; i++) m[i] = x[16 + i] != x[50];
+            if (s < -7'sd8) pshw = (x == 51'sd0) ? 25'sd0 : x[50] ? -25'sd8388608 : 25'sd8388607;
+            else if ((m & (34'h3ffffffff << k)) != 34'd0) pshw = x[50] ? -25'sd16777215 : 25'sd16777215;
+            else pshw = {x[50], w[23:0]};
         end
     endfunction
-    function automatic [23:0] psat(input signed [58:0] w, input half);
-        reg signed [59:0] y;
+    function automatic [23:0] psat(input signed [24:0] w, input half);
+        reg signed [25:0] y;
         begin
-            y = $signed({w[58], w}) - (half ? 60'sd128 : 60'sd0);
-            psat = (y < -60'sd8388608) ? 24'h800000 : (y > 60'sd8388607) ? 24'h7fffff : y[23:0];
+            y = $signed({w[24], w}) - (half ? 26'sd128 : 26'sd0);
+            psat = (y < -26'sd8388608) ? 24'h800000 : (y > 26'sd8388607) ? 24'h7fffff : y[23:0];
         end
     endfunction
     wire [30:0]  q1_zn = q1_zc << (5'd30 - q1_p);
@@ -408,7 +427,9 @@ module aw2d_core #(
             q4_v <= q3_v; q4_sb <= q3_sb; q4_u <= q3_u; q4_vv <= q3_vv; q4_p <= q3_p;
             q4_rd <= $signed({1'b0, q3_r0}) * q3_d; q4_r0 <= q3_r0; q4_shu <= q3_shu; q4_shv <= q3_shv;
             q5_v <= q4_v; q5_sb <= q4_sb; q5_p <= q4_p;
-            q5_uu <= q4_u * q4_r1; q5_vvv <= q4_vv * q4_r1;
+            // r1, the reciprocal, lies in 65,536..131,071 (every normalised depth, and 131,008 for 0): 17 bits unsigned
+            // (the Atomiswave's c9c76b0, room: was 19 bits signed)
+            q5_uu <= q4_u * $signed({1'b0, q4_r1[16:0]}); q5_vvv <= q4_vv * $signed({1'b0, q4_r1[16:0]});
             q5_su <= pshs(q4_p, q4_shu); q5_sv <= pshs(q4_p, q4_shv);
             q6_v <= q5_v; q6_sb <= q5_sb; q6_uu <= q5_uu; q6_vvv <= q5_vvv; q6_su <= q5_su; q6_sv <= q5_sv;
             q7_v <= q6_v; q7_sb <= q6_sb; q7_wu <= pshw(q6_uu, q6_su); q7_wv <= pshw(q6_vvv, q6_sv);
@@ -590,8 +611,11 @@ module aw2d_core #(
     wire [TA-1:0] wa1 = rbuf ? p9_a : fl_a;
     wire [TA-1:0] ra0 = rbuf ? fl_i : p7_a;
     wire [TA-1:0] ra1 = rbuf ? p7_a : fl_i;
-    wire [64:0]   wd0 = rbuf ? 65'd0 : p9_d;
-    wire [64:0]   wd1 = rbuf ? p9_d : 65'd0;
+    // the flush clears an entry's bit 64 (unseen: the background); its other bits are left as they come (every reader
+    // looks at them only with bit 64 set: dst, dst_z, fb_rgb, fb_a), so both buffers take the depth and colour as they
+    // are (2026-12-25, room, the Atomiswave's 948a47d: were zeroed for the flush, 128 gates)
+    wire [64:0]   wd0 = {!rbuf, p9_d[63:0]};
+    wire [64:0]   wd1 = {rbuf, p9_d[63:0]};
     always_ff @(posedge clk) begin
         if (w0) tb0[wa0] <= wd0;
         if (rbuf || ben) tq0 <= tb0[ra0];
@@ -604,8 +628,8 @@ module aw2d_core #(
     wire [31:0]   dst   = dq[64] ? dq[31:0] : bg_argb;
     wire [31:0]   dst_z = dq[64] ? dq[63:32] : bg_depth;
 
-    // the early depth check's copy of the tile's depths (see "pixels"): a row a word, a 16-bit code a pixel (each
-    // pixel's lane is a block memory of its own: 32 of them)
+    // the early depth check's copy of the tile's depths (see "pixels"): a row a word, a 16-bit code a pixel (two
+    // pixels a block memory: u_ezm below)
     function automatic [EZB-1:0] zcode(input [31:0] z);
         zcode = z[31] ? '0 : z[30:31-EZB];
     endfunction
@@ -621,26 +645,25 @@ module aw2d_core #(
     wire [8:0]    ez_ra = st == S_ENT ? s_ys : st == S_SETTLE ? ys :
                           (st != S_WALK || !line_end) ? wy : ez_fsw ? s_ys : wy + LINE_STEP[8:0];
     wire          ez_re = !(st == S_WALK && !fen);
-    reg  [31:0][EZB-1:0] ezm [0:(1 << ROWB) - 1];
-    reg  [31:0][EZB-1:0] ezq;
+    wire [31:0][EZB-1:0] ezq;
     wire          ez_we = ezc_busy || p9_we;
     wire [ROWB-1:0] ez_wa = ezc_busy ? ezc_i : p9_a[TA-1:5];
     wire [EZB-1:0] ez_wd = ezc_busy ? zcode(bg_depth) : zcode(p9_d[63:32]);
     integer       el;
-    always_ff @(posedge clk) begin
-        for (el = 0; el < 32; el = el + 1)
-            if (ez_we && (ezc_busy || p9_a[4:0] == el)) ezm[ez_wa][el] <= ez_wd;
-        if (ez_re) ezq <= ezm[ez_ra[ROWB + LINE_STEP - 2 : LINE_STEP - 1]];
-    end
+    reg  [63:0]   ez_be;                    // a pixel's two bytes: its own, or all of them in the clear
+    always_comb for (el = 0; el < 32; el = el + 1) ez_be[2 * el +: 2] = {2{ezc_busy || p9_a[4:0] == el}};
+    // two pixels a block memory, under their byte enables, the row read only where ez_re is set (the word kept, as
+    // the register it was): 16 blocks (2026-12-25, room, the Atomiswave's f00d8a8: 32 of 16 x 16 bits, a block a
+    // pixel)
+    bram_be #(.W(32 * EZB), .D(1 << ROWB), .LANE(32), .RE(1)) u_ezm (.clk, .we(ez_we), .wa(ez_wa), .be(ez_be),
+        .wd({32{ez_wd}}), .ra(ez_ra[ROWB + LINE_STEP - 2 : LINE_STEP - 1]), .re(ez_re), .rq(ezq));
     reg  [31:0]   ez_f;
     always_comb for (el = 0; el < 32; el = el + 1) ez_f[el] = ez_zm <= {1'b0, ezq[el]};
     wire [EZB:0]  ez_zn = {1'b0, zcode(n_depth)} + 2'd2;      // the next primitive's
     reg  [31:0]   ez_r8, ez_r4;             // the runs from each pixel of the row read
-    always_comb
-        for (el = 0; el < 32; el = el + 1) begin
-            ez_r8[el] = el <= 24 ? &ez_f[(el < 25 ? el : 24) +: 8] : 1'b0;
-            ez_r4[el] = el <= 28 ? &ez_f[(el < 29 ? el : 28) +: 4] : 1'b0;
-        end
+    // four in a row fail; eight are two fours (2026-12-25, room, the Atomiswave's 948a47d: eight had their own AND)
+    always_comb for (el = 0; el < 32; el = el + 1) ez_r4[el] = el <= 28 ? &ez_f[(el < 29 ? el : 28) +: 4] : 1'b0;
+    always_comb for (el = 0; el < 32; el = el + 1) ez_r8[el] = el <= 24 ? ez_r4[el] & ez_r4[(el < 25 ? el : 24) + 4] : 1'b0;
     // where the walker is in the next clock whenever ez_v follows (walking: held, a step of 1, 4 or 8, or the next
     // primitive taken over on the same row): each place's bit read here, the walker's late choice last. Within the
     // tile (a step never passes xe), so the x's low five bits are the row word's pixel, as the shift by wx[4:0] was.
@@ -683,15 +706,19 @@ module aw2d_core #(
     // stage 9: depth test and blend
     reg           zpass;
     wire [31:0]   pz = c_zg ? p8_zf : depth;
+    // one less-than and the equality give every test (2026-12-25, room: "greater" and "less or equal" were a second
+    // comparison, dst_z < pz; the test's choice already waited for the equality)
+    wire          z_lt = pz < dst_z;
+    wire          z_eq = pz == dst_z;
     always_comb begin
         case (c_zmode)
             3'd0:    zpass = 1'b0;
-            3'd1:    zpass = pz <  dst_z;
-            3'd2:    zpass = pz == dst_z;
-            3'd3:    zpass = pz <= dst_z;
-            3'd4:    zpass = pz >  dst_z;
-            3'd5:    zpass = pz != dst_z;
-            3'd6:    zpass = pz >= dst_z;
+            3'd1:    zpass = z_lt;
+            3'd2:    zpass = z_eq;
+            3'd3:    zpass = z_lt || z_eq;
+            3'd4:    zpass = !z_lt && !z_eq;
+            3'd5:    zpass = !z_eq;
+            3'd6:    zpass = !z_lt;
             default: zpass = 1'b1;
         endcase
     end
@@ -723,7 +750,7 @@ module aw2d_core #(
         // (nor does a translucent pixel behind what is there, drawn with the test "always": the chip tests a translucent
         // layer against the opaque depth only; Victory Furlong's flash at 0.02 on the horse at 0.043 let the red veil at
         // 0.025 through the horse, 2026-12-11)
-        p9_z  <= (c_nozw || (c_trl && pz < dst_z)) ? dst_z : pz;
+        p9_z  <= (c_nozw || (c_trl && z_lt)) ? dst_z : pz;
         p9_dz <= dst_z;
         p9_dk <= 1'b1;
         p9_ft <= c_trl;
@@ -780,11 +807,12 @@ module aw2d_core #(
     // clock, which the settle count covers, and down with the state.
     reg          cb_need_q;
     assign       cb_need = cb_need_q;
-    always_comb begin
-        ent_ra  = (m_rd && !msrc) ? m_ra : pf_e;
-        ent2_ra = (m_rd && msrc)  ? m_ra : pf_e;
-    end
+    always_comb ent_ra = m_rd ? m_ra : pf_e;
     wire         pf_sel = sres && pf_e >= n_op;      // the entry being fetched is in the second memory
+    assign       eq_2   = pf_run ? pf_sel : msrc;
+    // synthesis translate_off
+    always_ff @(posedge clk) if (!rst && pf_run && (m_rd || st == S_MRD)) $fatal(1, "aw2d_core: records fetched during the sort");
+    // synthesis translate_on
     // the next primitive takes over: the walker is done with the last one and its pixels are through
     // The next primitive whose settings for the stages after the walker are the current one's (most triangles of a
     // model: same texture, blend and depth modes) needs no wait for them to empty. Its depth exponent and perspective
@@ -837,9 +865,9 @@ module aw2d_core #(
             P_IDLE: if (pf_run && n_buf != 3'd4) pf <= P_ENT;
             P_ENT:  if (!ent_we && !ent2_we) pf <= P_REQ;      // the entry is read at this edge
             P_REQ: begin
-                lm_req <= 1'b1; lm_addr <= pf_sel ? ent2_q[55:32] : ent_q[55:32];
-                lm_len <= {3'd0, pf_sel ? ent2_q[60:56] : ent_q[60:56]};
-                rq_len[pf_b] <= pf_sel ? ent2_q[60:56] : ent_q[60:56];
+                lm_req <= 1'b1; lm_addr <= eq[55:32];
+                lm_len <= {3'd0, eq[60:56]};
+                rq_len[pf_b] <= eq[60:56];
                 pf <= P_RECV;
             end
             P_RECV: if (lm_ack) begin
@@ -942,8 +970,8 @@ module aw2d_core #(
                     if (e + 11'd1 == n_all) begin
                         e    <= 11'd0;
                         mw   <= 11'd1; mi <= n_op; msrc <= 1'b0; sres <= 1'b0;
-                        st <= (n_op + 11'd1 < n_all && (tr_uns || tr_last_uns)) ? S_MS : S_ENT;
-                        if (!(n_op + 11'd1 < n_all && (tr_uns || tr_last_uns))) begin pf_e <= 11'd0; pf_run <= 1'b1; end
+                        st <= (n_op + 11'd1 < n_all && (tr_uns || tr_last_uns) && !presort) ? S_MS : S_ENT;
+                        if (!(n_op + 11'd1 < n_all && (tr_uns || tr_last_uns) && !presort)) begin pf_e <= 11'd0; pf_run <= 1'b1; end
                     end
                 end
             end
@@ -961,8 +989,7 @@ module aw2d_core #(
             end
             // the next entry of the merged run; then the next pair, the next pass, or the drawing
             S_MO: begin
-                if (msrc) begin ent_we <= 1'b1; ent_wa <= mo; ent_wd <= takeA ? ha : hb; end
-                else begin ent2_we <= 1'b1; ent2_wa <= mo; ent2_wd <= takeA ? ha : hb; end
+                ent_we <= msrc; ent2_we <= !msrc; ent_wa <= mo; ent_wd <= takeA ? ha : hb;
                 mo <= mo + 11'd1;
                 if (takeA) begin ma_ <= ma_ + 11'd1; md <= 2'd2; end
                 else begin mb_ <= mb_ + 11'd1; md <= 2'd3; end

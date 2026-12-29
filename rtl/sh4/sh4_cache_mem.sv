@@ -17,13 +17,17 @@
     next fetch): the collision is found after the edge, from the two addresses registered, not before it from the live
     ones, which takes the 10-bit compare off the address's path. The same logic, a clock's registers moved: the
     registered compare is done long before the RAM's own data comes out, which the bypass is muxed over.
+    OLD = 1 (BL = 1 only): no bypass; a read in the clock its word is written gives the word as it was before, the
+    RAM's own OLD_DATA (altsyncram, as for BL > 1). For the store queues' drain copy and the line buffer (sh4_cache.sv),
+    whose drain wants just that or never uses such a read.
 */
 
 module sh4_ram_wt #(
     parameter int AW = 9,           //address bits (2**AW entries)
     parameter int DW = 32,          //data bits
     parameter int BL = 1,           //write lanes (DW/BL bits each)
-    parameter bit LATE_BYP = 1'b0   //the collision from the registered addresses (above)
+    parameter bit LATE_BYP = 1'b0,  //the collision from the registered addresses (above)
+    parameter bit OLD = 1'b0        //no bypass, a colliding read's word the old one (above)
 ) (
     input   wire                i_CLK,
     input   wire                i_EN,
@@ -64,12 +68,45 @@ end
 endgenerate
 
 generate
-if(BL == 1) begin : g_whole
+if(BL == 1 && !OLD) begin : g_whole
     (* ramstyle = "M10K, no_rw_check" *) logic [DW-1:0] ram [0:(1 << AW) - 1];
     always_ff @(posedge i_CLK) if(i_EN) begin
         if(i_WE && i_BWE[0]) ram[i_WADDR] <= i_DI;
         rd_q <= ram[i_RADDR];
     end
+end
+else if(BL == 1) begin : g_old
+`ifdef VERILATOR
+    logic [DW-1:0] ram [0:(1 << AW) - 1];
+    always_ff @(posedge i_CLK) if(i_EN) begin
+        if(i_WE && i_BWE[0]) ram[i_WADDR] <= i_DI;
+        rd_q <= ram[i_RADDR];
+    end
+`else
+    altsyncram #(
+        .operation_mode                     ("DUAL_PORT"),
+        .width_a                            (DW),
+        .widthad_a                          (AW),
+        .numwords_a                         (1 << AW),
+        .width_b                            (DW),
+        .widthad_b                          (AW),
+        .numwords_b                         (1 << AW),
+        .address_reg_b                      ("CLOCK0"),
+        .outdata_reg_b                      ("UNREGISTERED"),
+        .read_during_write_mode_mixed_ports ("OLD_DATA"),
+        .ram_block_type                     ("M10K"),
+        .intended_device_family             ("Cyclone V"),
+        .lpm_type                           ("altsyncram")
+    ) u_ram (
+        .clock0     (i_CLK),
+        .clocken0   (i_EN),
+        .wren_a     (i_WE && i_BWE[0]),
+        .address_a  (i_WADDR),
+        .data_a     (i_DI),
+        .address_b  (i_RADDR),
+        .q_b        (rd_q)
+    );
+`endif
 end
 else begin : g_lanes
 `ifdef VERILATOR
@@ -113,7 +150,7 @@ endgenerate
 genvar g;
 generate
     for(g = 0; g < BL; g = g + 1) begin : g_lane
-        assign o_DO[g*LW +: LW] = byp_q[g] ? di_q[g*LW +: LW] : rd_q[g*LW +: LW];
+        assign o_DO[g*LW +: LW] = (byp_q[g] && !OLD) ? di_q[g*LW +: LW] : rd_q[g*LW +: LW];
     end
 endgenerate
 

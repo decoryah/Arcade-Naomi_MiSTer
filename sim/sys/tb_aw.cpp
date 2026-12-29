@@ -11,6 +11,8 @@
 // -portlate n: the DDR3 port takes the commands of the first n system clocks and loses them (the MiSTer's, until
 // Main_MiSTer opens it after the FPGA's configuration); -memhold n: rst_mem is held for n (Naomi.sv holds it past that);
 // -nomemrst: rst_mem is never up (the PLL locked before the FPGA's registers started: from ~locked alone, no reset).
+// -p480: the 480p mode (aw2d_scanout.sv); then (and with -scan in 480i) the picture the scan-out sends is written too,
+// as <prefix>_s<field>.ppm (480i: the last two fields woven).
 #include "Vtb_aw_top.h"
 #include "verilated.h"
 #include "ddr3port.h"
@@ -47,6 +49,9 @@ static const u32 START_KEY = 0x0008;
 #endif
 static const u8 *img;
 static size_t imgSize;
+static bool scanPic;                    // the scan-out's picture is kept (below)
+static std::vector<u32> scanBuf(640 * 480);
+static int scLine, scX; static bool scInV = true;
 
 static void sysEdge()
 {
@@ -59,6 +64,18 @@ static void sysEdge()
 	t->sd_dq_i = sdm.edge(t->sd_cmd, t->sd_ba, t->sd_a, t->sd_dq_o, t->sd_dq_oe);
 #endif
 	sysClocks++;
+	if (scanPic && t->ce_pix)
+	{
+		// 480p: line n is row n; 480i: field f's line n is row 2n + f (the fields' order normal)
+		if (t->vblank) { scInV = true; scLine = 0; scX = 0; }
+		else if (t->hblank) { if (scX > 0) { scLine++; scX = 0; } }
+		else
+		{
+			const int row = t->p480 ? scLine : 2 * scLine + t->field;
+			if (row < 480 && scX < 640) scanBuf[row * 640 + scX] = t->rgb;
+			scInV = false; scX++;
+		}
+	}
 	const int al = abs((int)(int16_t)t->audio_l), ar = abs((int)(int16_t)t->audio_r);
 	if (al > audioPeak) audioPeak = al;
 	if (ar > audioPeak) audioPeak = ar;
@@ -67,6 +84,14 @@ static void step()
 {
 	if (nextCpu < nextSys) { t->clk_cpu = 0; t->eval(); t->clk_cpu = 1; t->eval(); nextCpu += pCpu; }
 	else { sysEdge(); nextSys += pSys; }
+}
+static void writeScan(const std::string &name)
+{
+	FILE *f = fopen(name.c_str(), "wb");
+	if (!f) return;
+	fprintf(f, "P6\n640 480\n255\n");
+	for (u32 p : scanBuf) { u8 c[3] = { (u8)(p >> 16), (u8)(p >> 8), (u8)p }; fwrite(c, 1, 3, f); }
+	fclose(f);
 }
 static void writePpm(const std::string &name)
 {
@@ -112,8 +137,11 @@ int main(int argc, char **argv)
 	size_t evp = 0;
 	u32 lastIrl = 15;
 	u64 g1At = 0;
+	bool t_p480 = false;
 	for (int i = 2; i < argc; i++)
 	{
+		if (!strcmp(argv[i], "-p480")) { t_p480 = true; scanPic = true; continue; }
+		if (!strcmp(argv[i], "-scan")) { scanPic = true; continue; }
 		if (!strcmp(argv[i], "-fields")) fields = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-ppm")) prefix = argv[++i];
 		else if (!strcmp(argv[i], "-every")) every = atoi(argv[++i]);
@@ -151,6 +179,7 @@ int main(int argc, char **argv)
 		uint64_t v; memcpy(&v, img + (b - IMG), 8); return v;
 	};
 	t = new Vtb_aw_top;
+	t->p480 = t_p480;
 	t->spg_fast = fastboot;   // until the renderer first draws a field: the BIOS's waits on the sync generator pass
 	nextCpu = pCpu; nextSys = pSys;
 	t->rst_mem = !noMemRst; t->rst = 1;
@@ -341,7 +370,11 @@ int main(int argc, char **argv)
 				fclose(df);
 				printf("field %d: VRAM written to %s\n", field, vdumpFile.c_str());
 			}
-			if (every && field % every == 0) writePpm(prefix + "_" + std::to_string(field) + ".ppm");
+			if (every && field % every == 0)
+			{
+				writePpm(prefix + "_" + std::to_string(field) + ".ppm");
+				if (scanPic) writeScan(prefix + "_s" + std::to_string(field) + ".ppm");
+			}
 		}
 		vb = t->vblank;
 	}
@@ -351,6 +384,7 @@ int main(int argc, char **argv)
 		printf("the last %zu events:\n", evr.size());
 		for (size_t k = 0; k < evr.size(); k++) puts(evr[(evp + k) % evr.size()].c_str());
 	}
+	if (scanPic) writeScan(prefix + "_slast.ppm");
 	if (getenv("AW_DBGLOG"))        // a debug build (rtl/dbg_log.sv): the register log's count and first records
 	{
 		const u64 LB = 0x39C00000;

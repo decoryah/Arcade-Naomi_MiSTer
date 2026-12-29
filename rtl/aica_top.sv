@@ -118,7 +118,7 @@ module aica_top
 	logic [14:0] g_a;                   // byte address of the 16-bit register
 	logic [1:0]  g_be;
 	logic [15:0] g_wd;
-	logic [15:0] g_rd;
+	logic [15:0] g_v;                   // the register read (in gph 2)
 	logic        g_busy;
 
 	// voices
@@ -158,6 +158,19 @@ module aica_top
 	assign v_we = g_go && g_we && g_voice;
 	assign i_we = g_go && g_we && g_intc;
 	assign mslc = common8[13:8];
+	always_comb
+	begin
+		if (g_voice) g_v = v_rdata;
+		else if (g_intc) g_v = i_rdata;
+		else if (g_a == 15'h2800) g_v = common0;
+		else if (g_a == 15'h2808) g_v = 16'h0900;              // MIEMP, MOEMP
+		else if (g_a == 15'h280C) g_v = common8;
+		else if (g_a == 15'h2810) g_v = {mon_lp, mon_sgc, mon_eg};
+		else if (g_a == 15'h2814) g_v = mon_ca;
+		else if (g_a == 15'h2C00) g_v = {vreg, 7'd0, armrst};
+		else if (g_a < 15'h3000) g_v = st_q;
+		else g_v = 16'h0000;
+	end
 
 	// the requests: the SH-4's (a strobe, kept until served) and the ARM's (held until acked)
 	logic        sh_p;                  // an SH-4 access waits
@@ -207,18 +220,7 @@ module aica_top
 			2'd1: gph <= 2'd2;                  // the stored register's read (st_q) settles
 			2'd2:
 			begin
-				logic [15:0] v;
-				if (g_voice) v = v_rdata;
-				else if (g_intc) v = i_rdata;
-				else if (g_a == 15'h2800) v = common0;
-				else if (g_a == 15'h2808) v = 16'h0900;              // MIEMP, MOEMP
-				else if (g_a == 15'h280C) v = common8;
-				else if (g_a == 15'h2810) v = {mon_lp, mon_sgc, mon_eg};
-				else if (g_a == 15'h2814) v = mon_ca;
-				else if (g_a == 15'h2C00) v = {vreg, 7'd0, armrst};
-				else if (g_a < 15'h3000) v = st_q;
-				else v = 16'h0000;
-				g_rd <= v;
+				// (an ARM read's value goes into arm_rd, below)
 				if (!g_we && g_a == 15'h2810 && g_be[1]) lp_clr <= 1'b1;   // LP read: cleared
 				if (g_we)
 				begin
@@ -231,7 +233,7 @@ module aica_top
 					end
 				end
 				if (g_arm) a_rack <= 1'b1;
-				else begin r_ack <= 1'b1; r_rdata <= {16'd0, v}; end
+				else begin r_ack <= 1'b1; r_rdata <= {16'd0, g_v}; end
 				gph <= 2'd0;
 			end
 			default: gph <= 2'd0;
@@ -301,15 +303,25 @@ module aica_top
 	mst_t ms;
 	logic [1:0]  fb;                    // fill beats in
 	logic [7:0]  ic_wa;
-	logic [63:0] ic_wd;
 	logic        ic_we;
 	logic [31:0] arm_rd;
 	logic        arm_mack;              // the ARM's memory access answered
+	// A fill beat is written the clock after its answer, from s_ardata itself: aica_sdram's read register, which holds
+	// it for at least five clocks (the next read's data is an access, six clocks, behind). (2026-12-25, room: there was
+	// a 64-bit copy of it for the write.)
 	always_ff @(posedge clk)
 	begin
 		ic_q <= ic_d[ic_we ? ic_wa : a_beat];
-		if (ic_we) ic_d[ic_wa] <= ic_wd;
+		if (ic_we) ic_d[ic_wa] <= s_ardata;
 	end
+	// synthesis translate_off
+	logic [63:0] ic_wk;
+	always_ff @(posedge clk)
+	begin
+		if (ms == M_FILL && s_aack) ic_wk <= s_ardata;
+		if (!rst && ic_we && s_ardata !== ic_wk) $fatal(1, "aica_top: a fill beat's data changed before its write");
+	end
+	// synthesis translate_on
 	always_ff @(posedge clk)
 		if (ms == M_FILL && s_aack && fb == 2'd3) ic_tag[a_line] <= a_addr[SA-1:11];
 	always_comb
@@ -330,6 +342,9 @@ module aica_top
 	begin
 		arm_mack <= 1'b0;
 		ic_we <= 1'b0;
+		// an ARM register read's value as well (gph 2; the engine is idle then): the ARM's read data is arm_rd alone
+		// (2026-12-25, room: there were a register of its own for it and a select in front of the ARM)
+		if (gph == 2'd2 && g_arm) arm_rd <= {16'd0, g_v};
 		case (ms)
 			M_IDLE:
 				if (a_req && !arm_reg && !a_ack && !arm_mack)
@@ -356,7 +371,7 @@ module aica_top
 			M_FILL:
 				if (s_aack)
 				begin
-					ic_we <= 1'b1; ic_wa <= {a_line, fb}; ic_wd <= s_ardata;
+					ic_we <= 1'b1; ic_wa <= {a_line, fb};
 					if (fb == a_addr[4:3]) arm_rd <= a_addr[2] ? s_ardata[63:32] : s_ardata[31:0];
 					fb <= fb + 2'd1;
 					if (fb == 2'd3)
@@ -475,6 +490,9 @@ module aica_top
 	begin
 		arm_mack <= 1'b0;
 		ic_we <= 1'b0;
+		// an ARM register read's value as well (gph 2; the engine is idle then): the ARM's read data is arm_rd alone
+		// (2026-12-25, room: there were a register of its own for it and a select in front of the ARM)
+		if (gph == 2'd2 && g_arm) arm_rd <= {16'd0, g_v};
 		if (snd_wr && (ms == M_ARD || ms == M_ARDW) && snd_wr_word[5:0] == a_addr[8:3]) dc_taint <= 1'b1;
 		case (ms)
 			M_IDLE:
@@ -536,7 +554,7 @@ module aica_top
 	end
 `endif
 	assign a_ack = arm_mack || a_rack;
-	assign a_rdata = a_rack ? {16'd0, g_rd} : arm_rd;
+	assign a_rdata = arm_rd;
 
 	// ---------------------------------------------------------------- the mix (Flycast's AICA_Sample, no DSP)
 	function automatic logic signed [15:0] vol(input logic [3:0] m);

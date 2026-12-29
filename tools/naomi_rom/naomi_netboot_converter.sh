@@ -7,8 +7,9 @@
 #  2. Run this script from the Scripts menu.
 #
 # Each image is checked and stored in games/mame/<set name>.zip, and an .mra for it goes in the folder that holds
-# your NAOMI .mra files (the folder that holds the most of them, else _Arcade/_Naomi/_DV1, the DV1/CRT core's,
-# NaomiDV1_<date>.rbf), for the core its .mras name:
+# your NAOMI .mra files (the folder that holds the most of them, else _Arcade/_Naomi/_DV1 for the DV1/CRT core,
+# NaomiDV1_<date>.rbf, and _Arcade/_Naomi/_HDMI for the HDMI core, NaomiHDMI_<date>.rbf), for each of the two cores
+# that is in _Arcade/cores (the DV1 core if neither is), for the core its .mras name:
 #    _netboot                  tested on MiSTer: runs
 #    _netboot/_preliminary     not tested yet, or tested with a known problem
 # The .mra's name ends in what the game is: (Naomi) a NAOMI game, (Atomiswave) an Atomiswave game converted to the
@@ -21,6 +22,18 @@
 # Atomiswave conversions whose loader looks for its cartridge bank where this BIOS doesn't keep it (the "AWNAOMI"
 # images, game ID ABC0: a black screen after the NAOMI logo) get 4 bytes of it patched so they start; their zips made
 # by an earlier version are made again patched on the next run.
+# Speed patches in the .mras (only the images checked, by CRC): the Atomiswave core's rewrites of hot routines for the
+# core's CPU, the same results bit for bit. Fist of the North Star's, Knights of Valour's, the Rumble Fishes', Guilty
+# Gear X ver. 1.5's, The King of Fighters NeoWave's, Demolish Fist's, Dirty Pigskin Football's, Dolphin Blue's and
+# Sega Bass Fishing Challenge's own; the 3D library that Dolphin Blue and 7 more Atomiswave conversions and 9 native
+# NAOMI games share (WWF Royal Rumble, Gun Survivor 2, Puyo Puyo Da! and others; Chocomarker its lit-vertex routine
+# only); and the sprite and polygon sender of another version of it in 13 more native games (Trigger Heart Exelica,
+# Radirgy Noa, Karous, Shikigami no Shiro II and others). And the netboot images' own RAM scan, run every vblank, in
+# 10 native games (Under Defeat, Ikaruga, Trizeal, Senko no Ronde and others); and the SDK vertex routine's two-vertex
+# path in Virtua Striker 2 Ver. 2000, Virtua Tennis, Virtua NBA and 6 more (Gundam Federation vs. Zeon, Power Stone 2
+# and others); the shooters' lit-vertex transform in Ikaruga and Trigger Heart; Demolish Fist's shape sender (the
+# Atomiswave core's rewrite) in Border Down, Under Defeat and Senko no Ronde; and the two lit paths of Spikers
+# Battle's own vertex routine.
 # The report is games/NAOMI/netboot/converter_report.txt. Run it again after an update of this script: the .mras of
 # the games converted before are made again (a game tested since moves out of _preliminary).
 #
@@ -29,10 +42,12 @@
 # Settings, if you need them: naomi_netboot_converter.ini next to this script, lines KEY=value:
 #    SOURCE=/media/fat/games/NAOMI/netboot     where the images are
 #    ROMS=/media/fat/games/mame                where the zips go
-#    MRA_DIR=/media/fat/_Arcade/_Naomi/_DV1    your NAOMI .mra folder (_netboot goes in it)
-#    TARGET=DV1                                the core the .mras are for (DV1: the DV1/CRT core, the only one yet)
-#    RBF=NaomiDV1                              the core's name in the .mras (else: the name your NAOMI .mras have,
-#                                              NaomiDV1 or the core's earlier name, Naomi)
+#    TARGET=DV1                                the one core the .mras are for: DV1 (the DV1/CRT core) or HDMI (the
+#                                              HDMI core); else each of them that is in _Arcade/cores
+#    MRA_DIR=/media/fat/_Arcade/_Naomi/_DV1    your NAOMI .mra folder (_netboot goes in it), for one core (TARGET's,
+#                                              else the first one in _Arcade/cores)
+#    RBF=NaomiDV1                              the core's name in the .mras, for one core as MRA_DIR (else: the name
+#                                              your NAOMI .mras have: NaomiDV1 or its earlier name Naomi, NaomiHDMI)
 #    DELETE_ORIGINALS=1                        0 keeps the originals
 #    PASSWORD=...                              a password your archives use; one line each, as many as you need
 #
@@ -59,7 +74,7 @@ import zipfile
 import zlib
 from xml.sax.saxutils import escape, unescape
 
-VERSION = '2026-12-23'
+VERSION = '2026-12-27'
 MARK = 'naomi_netboot_converter'
 
 # ------------------------------------------------------------------------------------------------ the core's layout
@@ -936,7 +951,7 @@ LOCKED = 'password'
 # ------------------------------------------------------------------------------------------------------- settings
 def settings(script):
     cfg = {'SOURCE': '/media/fat/games/NAOMI/netboot', 'ROMS': '/media/fat/games/mame', 'MRA_DIR': '',
-           'ARCADE': '/media/fat/_Arcade', 'DELETE_ORIGINALS': '1', 'TARGET': 'DV1', 'RBF': '', 'PASSWORDS': []}
+           'ARCADE': '/media/fat/_Arcade', 'DELETE_ORIGINALS': '1', 'TARGET': '', 'RBF': '', 'PASSWORDS': []}
     ini = os.path.splitext(script)[0] + '.ini'
     if os.path.exists(ini):
         for line in open(ini, encoding='utf-8', errors='replace'):
@@ -1108,6 +1123,637 @@ def crc_patched(crc, size, off, old, new):
     return (crc ^ d ^ zeros(0, size)) & 0xffffffff
 
 
+# ------------------------------------------------------------------------- the Atomiswave core's speed patches
+# Atomiswave games run some of their hottest routines slowly on the core's SH-4, and the Atomiswave core's .mras
+# rewrite them in their places for its CPU, the same results bit for bit (its tools/aw_rom: checked against the games'
+# own code in an SH-4 interpreter, in Flycast's frames and in the core's CPU bench; on its board Fist of the North
+# Star's intro song keeps in step again, Knights of Valour's IGS logo music is on time; Dolphin Blue's and others':
+# the strip library, below). The Rumble Fishes: an entry-flag clear that compared r4 with each of a table's 4,096
+# entries (rf_flag.py: a division by 24 instead, about 90 instructions a call for 24,600; 9% of The Rumble Fish's
+# attract) and a list search (rf_find.py, 13 instructions an entry for 18), both reading their literals in place;
+# here the image's bytes at both checked against the game's RAM in Flycast (work/exp/strip_nm/gen_rf.py) and the
+# Atomiswave's tests run on that RAM (its work/exp/rf/rftest.py, findtest.py). Guilty Gear X ver. 1.5: a library search
+# of a table of 68-byte entries (gg_find.py: 6 instructions an entry for 13; 56% of the work of its heaviest attract
+# stretch; the same 24 words in other games, there 0.5% or less), no literals: the same 48 bytes wherever it is.
+# Demolish Fist: a helper that moves a vertex-buffer pointer on by the mode's size (df_adv.py: the mode the game uses
+# first, 14 instructions for 17 and three taken branches fewer; called some 3,300 times a field), its literals in place;
+# and the strip library's vertex-and-normal routine (strip_vn.py: the division, the multiplies and the second FTRV
+# overlapped, the loads and stores in the FTRVs' shadows; 1.32 times faster a real call; no literals, its RTS / NOP stub
+# after it, which nothing reaches, its room too). Dolphin Blue: the strip library's plain-vertex routine (strip_vs.py:
+# each vertex's division beside the vertex before's multiplies, two vertices a turn; 1.38 times faster a real call),
+# its loop in 156 bytes of the clipper's tail that the library's rewrite (below) leaves unreached, and its sea's wave
+# routine (dolphin_wave.py: FSCA in place of the called sine, each point's division beside the next one's loads; 2.19
+# times faster a call), its literals in place. Demolish Fist's image and Dolphin Blue's two as the Atomiswave core's
+# tools build them (mkmra.py CART_PATCHES, with the strip library's: every byte the same, and the programs' bytes
+# around each place, the literals among them, the cartridges': work/exp/awnew gen_new.py, lit_check.py); its checks:
+# interpreter tests (3,000 random calls each, 0 differ, all mutants caught), Flycast and a board soak; here Flycast
+# from boot with and without them, played, 6300 vblanks at 3,000 MHz (2026-12-28): every frame dump the same (20-21),
+# Dolphin Blue's RAM the same, Demolish Fist's only in stack and timer readings. The same two strip routines are in
+# 11 more conversions and 16 native images, which in play don't call them (Flycast's counts): left as they are.
+# Dirty Pigskin Football: its 3D module's two skinning loops (dp_skin.py: the same instructions, with a PREF of each
+# output line while FTRV works, the NOPs after branches dropped for room; about 10% faster on the core's bench) and its
+# vertex lighting (dp_light.py: the next vertex's square root and record prefetch beside this one's dot products and
+# powers; 142.5 to 127.2 clocks a vertex), in the room of a function nothing calls (0x8C0845F0-0x8C084663, its
+# literals at 0x8C084638 kept) and called through the caller's literal at 0x8C03B914. Its NAOMI conversion's bytes at
+# and around each place, the room's among them, the cartridge's, and none of the conversion's own 44 changed
+# halfwords (its loader's hooks) near them or pointing into the room; the image patched as the Atomiswave core's
+# mkmra.py CART_PATCHES (work/exp/awnew gen_dp.py: every byte the same).
+# Fist of the North Star again: its conversion of hundredths into 128ths, about 1,650 calls a field, each two divisions
+# and a remainder by 100 in the compiler's 32-step library (fotns_div.py: two multiplies by the reciprocal of 100,
+# exact for every 32-bit input; 23 instructions for 248; the multiplier in the literal word only it reads). The King of
+# Fighters NeoWave: a search of a table of 24-byte entries that works each entry's address out again from its index
+# (kofnw_find.py: the same reads in the same order, 13 instructions an entry for 18), its literal read in place; its
+# NAOMI conversion is of the Japanese release (MAME's kofnwj, its program the same but for 167 bytes, none near it),
+# whose table pointer is 0x300 higher, and the rewrite reads it from the same literal as the original. Sega Bass
+# Fishing Challenge: Force Five's strip sender rewrite (ff_send.py), which the Atomiswave core fitted to both Bass
+# Fishing versions and Extreme Hunting (the same sender at 0x8C02F578, only its two totals' addresses its own): 1.18
+# times faster a real call; in its NAOMI conversion (the first version, basschalo) the sender's room the same as the
+# Atomiswave game loads it (its CRC) and a tenth of the work in play; the Atomiswave's test (fstest.py -g basschalo) on
+# this conversion's RAM in play: 2,000 random calls, 0 differ, its 17 mutants all caught; Flycast at 3,000 MHz from
+# boot with and without it, played (2026-12-28): every frame dump (19) and the RAM the same.
+# The NAOMI conversions below hold the same programs, at image offset = RAM address - 0x8C000000 (their
+# loader copies them from 0x10000 to 0x8C010000): each patched place's original words there, and the programs the same
+# but for a few words of the conversion's own, none near a patch (checked 2026-12-27 against the MAME 0.289
+# cartridges). The .mra splits the image's slices around each patch, as the Atomiswave core's .mras do; the zip
+# is not changed. By the image's CRC (as in its zip), so only the images checked get them.
+AW_SPEED_CRC = {0x6B83FC89: 'fotns', 0xE0C849EE: 'kov7sprt', 0xDFC14B7D: 'rumblef', 0x36D0EBE3: 'rumblef2',
+                0x265A542A: 'ggx15', 0x748E42B3: 'demofist', 0xFA4743EB: 'kofnw',
+                0x9D3FADFF: 'basschalo', 0x1BE5028A: 'dolphin', 0x8AD41FB2: 'dolphin', 0xBCBB1D4D: 'dirtypig'}
+AW_SPEED = {
+    # its intro's texture decompressors (fotns_dec.py) and its hundredths-to-128ths conversion (fotns_div.py)
+    'fotns': ("its intro's texture decompressors and its hundredths-to-128ths conversion", [
+        (0x010598, 'E62FD62FC62FB62FA62F962F862F00E00A1661500B601FC9014001700367625364500B601FC9094001700369655800ED11E0036E'
+                  '184E0B2EE3600C300B1600EAAAC7036B71A010471047598901432C8D0143068B6A506B51DA16EB16036D69A0136EDA16EB161049'
+                  '038B63511668131608E983600FC909480948036D084D084D0B2DD8600B2D1049038B63511668131608E983600FC909480948036E'
+                  '084E084E0B2EE8600B2E45A0DA2EDA16138FEB161049038B63511668131608E983600FC9094809480362084208420B2228600B22'
+                  'DA222FA0236ED362EA221049038B63511668131608E983600FC909480948036D084D084D0B2DD8600B2DDA221AA0236E62611663'
+                  '1226A1AF10E79D8B67511562171619A02D6262611663122606A010E763511668131607A008E9F4890143EC8F01434B891049F389'
+                  '83600FC90840BE0209480948E922DA22A36C236A1047778901436F8F01437D891049768983600FC90840BE0209480948E922DA22'
+                  'A36C236A2842CB22222404745234D68F1047017732167360FF7000400B601FC9011685169360FF7008400B601FC90416D3600FC9'
+                  '0816D360EA200FC909166A516B501A200FC90B1613600FC90A164360F668F669F66AF66BF66CF66D0B00F66E10472C890143148D'
+                  '0143B78DC3621049038B63511668131608E983600FC9094809480362084208420B2228600B22A5AF0900A38DA362665114601616'
+                  '0C60A36C01E116309C8BA3622842AB2222240474FE705234018BADAF090048A00900626116631226CEAF10E77A8B675115621716'
+                  '96AF2D6262611663122683AF10E763511668131684AF08E910472B890143158D0143018B84AFC3621049038B63511668131608E9'
+                  '83600FC9094809480362084208420B2228600B2272AF0900018B6FAFA3626651146016160C60A36CA3622842CB2222240474FF70'
+                  '5234018B6AAF090005A00900626116631226CFAF10E7154001895BAF0900A3612841AB212140058912241040FC8F047450AF0900'
+                  '0820018B36AF090012241040FC8F047430AF0900000000000F000000F0000000FF000000000F00000F0F0000F00F0000FF0F0000'
+                  '00F000000FF00000F0F00000FFF0000000FF00000FFF0000F0FF0000FFFF00001047598901432C8D0143068B6A506B51DA16EB16'
+                  '036D09AF136EDA16EB161049038B63511668131608E983600FC909480948036D084D084D0B2DD8600B2D1049038B635116681316'
+                  '08E983600FC909480948036E084E084E0B2EE8600B2EE5AEDA2EDA16138FEB161049038B63511668131608E983600FC909480948'
+                  '0362084208420B2228600B22DA22CFAE236ED362EA221049038B63511668131608E983600FC909480948036D084D084D0B2DD860'
+                  '0B2DDA22BAAE236E626116631226A1AF10E7'),
+        (0x010B98, 'E62FD62FC62FB62FA62F962F862F00E00A1661500B601FC9014001700367625364500B601FC90940017003696558FC7FE22F66DC'
+                  'C3600C300B1600EA00EB64C7036D675E0AA0090034890143378D01437B8BE662B22F236B222404745234F38F10470177E7163216'
+                  '7360FF7000400B601FC9011685169360FF7008400B601FC90416A3600C600816A360CA200C6009166A516B501A200C600B161360'
+                  '0C600A16047F4360F668F669F66AF66BF66CF66D0B00F66E626116631226C6AF10E70F891049088983600FC90840DE0209480948'
+                  'C922BFAFAA22635116681316F2AF08E910472D8901430D8D014309896651146216162C6228600B2229600B22AAAF0900A8AFF262'
+                  'A68DB3626651146016160C60B22F1540008901E00361094103C908200389B2241040FC8F047418210689B224B114B214B3141041'
+                  'F98F10748EAF0900626116631226CDAF10E71047398901431B8D0143068B6A506B51AA16CB16036AAEAF136CAA16CB166651146A'
+                  '146C1616AC6ACC6CAA2CA8600B2AA9600B2AC8600B2CC9600B2C9BAF0900AA160B8FCB166651146016160C6008611B2009611B20'
+                  'AA208DAF036CA362CA226651146016160C6008611B2009611B20036A2A207FAF036C626116631226C1AF10E70101010100000000'
+                  'FF00000000FF0000FFFF00000000FF00FF00FF0000FFFF00FFFFFF00000000FFFF0000FF00FF00FFFFFF00FF0000FFFFFF00FFFF'
+                  '00FFFFFFFFFFFFFF'),
+        (0x15A722, '40D00534FBE20A0164E52D4157011A033B634C33184301430533136008400840084000400A032D4337D20B003C30090009000900'),
+        (0x15A824, '1F85EB51'),
+    ]),
+    # The King of Fighters NeoWave: its table search (kofnw_find.py)
+    'kofnw': ("its table search", [
+        (0x01C310, '50D7E8E00AA000E572660C366353382303896353326240320789017571522335F28F187004770B00FFE004770B0053600900090009000900'),
+    ]),
+    # Sega Bass Fishing Challenge (the first version): its strip sender (ff_send.py patches('basschalo'))
+    'basschalo': ("its strip sender", [
+        (0x02F578, '862F962FA62FB62FC62FD62FE62F44D043620672830263610921F2E22D4603E300E2392600E39DF9004691F591F691F7FDF3CBFF'
+                  'EBFF3BDB05EE45684569ED495C398309114800898B684560456A5A4043602DFA06705A4A83002DFB8C3382FA8C3282FBFF7800ED'
+                  '456C4560456A99FC99FE99F099F2187750F1ABF7EBF760F2CBF7B22770F38307ED4C42F05C3C4077DC342CFE5A4090F20CFC830C'
+                  'EBF790F3CBF72DFAC36990F15A4A2BF72DFB0BF7830782FA207782FB1048D58F636D99FC99FE99F099F2187750F117DCABF7EBF7'
+                  '60F2CBF7C22770F3830742F040772CFE90F20CFC90F3EBF790F1CBF710412BF70BF78307A18F20770CD473600CD5426652672C36'
+                  '3C3762247225F9FEF9FCFDF3F66EF66DF66CF66BF66AF6690B00F668FF3F0000000000E0000000F040D71C8C3CD71C8C09000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900'
+                  ),
+    ]),
+    # Demolish Fist: its vertex-buffer pointer advance (df_adv.py) and its shape sender (df_send.py: a ninth of its CPU
+    # work in its heaviest attract stretch; 1.19 times faster a real call), with the strip library's (below)
+    'demofist': ("its vertex-buffer pointer advance, its shape sender and its vertex-and-normal routine", [
+        (0x0F0F6C, '10D30FD4316042650D600288068B10755224465558250D8B0B00090001880589038805890488F48BF2AF2075F0AF0875EEAF187504D2'
+                  '2B4200E409000900'),
+        (0x11A3B8, '862F962FA62FB62FC62FD62FE62F5BFFCBFFDBFFEBFFFBFF62D002609DF70040008B4DF72077762F5FD06920062F03633C33F3E0'
+                  '0D4606E009265CDD05E1047504E08DF6456845694562456C456A456E4560456B1D495C3983091D4A5A425C3A2DFA830A5A4C1D4B'
+                  '2DFB5C3B5A4E830B2DFC5A4004E02DFD7CF542FA114842FB038DFE7804788B684DF542FC8C3342FD98F896F9A8F2A6F321F800EC'
+                  '31F9A8F0B8F2A6F1B6F321F045625A42456231F16C34456E1D4E5C3E02F9830E12F82DFE5A4291F82DFF52F842FE85F642FF1CF9'
+                  '0CF8308FC82C1E89A452A9F0A9F1A9F2A8F326273BF7DBF7CBF72BF71BF70BF7D6278307407701ECB36AE36BECFC4DF51048CC8F'
+                  'FCFDC82C168BF26210422B8D222F97AFFE74945299F099F199F298F326273BF7BBF7ABF72BF71BF70BF7D6278307D1AF40771389'
+                  'A452A36CC9F0C9F1C9F2C8F326273BF7DBF7CBF72BF71BF70BF717DCC627830740778828D58D00ECA369CCFAC8AFDCFBF1527361'
+                  '2831FBE66D4110D410D5426652621C363C3262242225087FF9FFF9FEF9FDF9FCF9F5F66EF66DF66CF66BF66AF6697360E0700B00'
+                  'F668090038C82B8CFF3F0000000000E0000000F068C82B8C64C82B8C'),
+        (0x11CBCC, 'FBFFEBFFDBFFCBFF1474466146634667466233651C75830549FC49FD49FE49FF136600E09DF31FA01800FDF107899BF28BF29307'
+                  '207783021041208D1C7223FA2AF2C2F09DF34412D2F11C7535F2FDF583050CF81CF90A362072A2F8A2F95BF24BF2F872ABF2E0F8'
+                  '39F039F139F239F439F539F6F0F98DF73664D6AF9DFAF9FCF9FDF9FEF9FFE07336640B006360'),
+    ]),
+    # Dirty Pigskin Football: its two skinning loops (dp_skin.py) and its vertex lighting (dp_light.py), its room and the
+    # caller's literal that calls it
+    'dirtypig': ("its two skinning loops and its vertex lighting", [
+        (0x086500, '2DD09DF7036248E3004337021A025C32FDFB29F029F129F229F329F429F529F629F729F829F929FA29FB8DFC8DFD8DFE9DFFFDFB'
+                  '466115410B8B49F449F549F6FDF546626C32830210416BF25BF24BF2F38B466115410F8B49F449F549F6FDF5466249F06C328302'
+                  '104102F602F502F46BF25BF24BF2EF8B46611541118B49F449F549F6FDF5466249F06C32104129F829F929FA4EF86EFA5EF9ABF2'
+                  '9BF28BF2ED8B01700037AD8B0B000900090009000900090009000900'),
+        (0x08680E, '2DD09DF7036248E3004337021A025C32FDFB29F029F129F229F329F429F529F629F729F829F929FA29FB29FC29FD29FE29FFFDFB'
+                  '466115410B8B49F449F549F6FDF546626C32830210416BF25BF24BF2F38B466115410F8B49F449F549F6FDF5466249F06C328302'
+                  '104102F602F502F46BF25BF24BF2EF8B46611541118B49F449F549F6FDF5466249F06C32104129F829F929FA4EF86EFA5EF9ABF2'
+                  '9BF28BF2ED8B01700037AD8B0B00090009000900090009000900'),
+        (0x0845F0, 'CBFFDBFFEBFFFBFF862F69F069F169F28DF38DF86660666169F969FC69FD69FE69FB66688DFF25A04662'),
+        (0x084664, '5C32266329F429F529F68DF7EDF5184319436DF75A432DFB43662836F8761846194608E77236048B42661146018B5C36830674F3'
+                  '01899DFA73FAA2F4A2F5A2F68DF7EDF400E6036735F7428B7CFA7CF892F83DF88DF7EDF75A0337011A033C3735F7368B72124363'
+                  '2833F47318433823268942661146238B5C3663632833184319430943FD7311431A8B7CF8047669F469F569F68DF7EDF56DF782F8'
+                  '82F882F882F8B2F83DF85A0337081A06631246625C3226630C72184319435A43ACAF2DFB72F772F772F772F7B2F73DF75A033708'
+                  '1A0672126312466211429189F668F9FFF9FEF9FDF9FC0B008DF8'),
+        (0x03B914, 'F045088C'),
+    ]),
+    # Dolphin Blue: the strip library's plain-vertex routine (strip_vs.py: its prologue in its place, its loop in the
+    # clipper's unreached tail, inside the strip library's patch there: spliced) and its wave routine (dolphin_wave.py)
+    'dolphin': ("its plain-vertex routine and its wave routine", [
+        (0x31B558, 'EBFFDBFFCBFF1474466146634667830346623365207549F849F98305207549FA49FB136600E0F07239F439F539F69DF7FDF539F1'
+                  '9DFC63FC9DF775F64CFD0A365CFE39F439F539F682FD47AE92FEF473D075F9FCF9FDF9FE0B006360'),
+        (0x31B1F6, 'FDF5830520752072CCF09DFC1BF20BF2ACF2BCF310412E8963FC9DF775F6DEF20A364CFD39F139F4EEF35CFE39F539F682FD3BF2'
+                  '2BF292FE930720778302FDF52072CCF09DFC1BF20BF2ACF2BCF310411A8963FC9DF775F6DEF20A364CFD39F139F4EEF35CFE39F5'
+                  '39F682FD3BF22BF292FEC5AF0900DEF2EEF33BF22BF293072077830294A11072DEF2EEF33BF22BF210729307830210758AA10800'),
+        (0x037030, '46C708FC46C708FE46C708FF41D2226331511263322F33650475C0FC9DF000F003FF1B915A412DFD65908D0403E9184933D11262'
+                  '35D11C3223670477236B187B5A9AF8E0B6F225FE018D08E0DCF2C3F24D615A4106A0FDF60FA0DCF2E0F7090009000900F0F26CF8'
+                  '36F456F522F8B6F29C3425FE4D615A41EE8BC3F280F4FDF680F547F2104A57F7EC8F1070'),
+    ]),
+    # Guilty Gear X ver. 1.5: its search of a table of 68-byte entries (gg_find.py)
+    'ggx15': ("its table search", [
+        (0x0D9082, '48240D89536753635825098943611262603207891047FA8F4471BC715367FF730B00FFE05360783003670B0003630900'),
+    ]),
+    # its vertex lighting, colour packing and lit strip senders (kov_light.py, kov_send.py)
+    # The Rumble Fish: its entry-flag clear and list search (rf_flag.py, rf_find.py)
+    'rumblef': ("its entry-flag clear and list search", [
+        (0x017C32, '4ED7FFE64CDE00E417A000E040E05D03017377A0350509000900090009000900726203652C355263C033EF89114602896033008B436601744470E2622234EF8B'),
+        (0x245D2C, 'FC7F24D524D3536143663C31522F58360CE745A033657D67028B416279222124136533A01366'),
+        (0x245DB8, '18000B00047F0900'),
+        (0x245DCC, '01455236018F10475836F98B6826B2AFFEE70900'),
+    ]),
+    # The Rumble Fish 2: its entry-flag clear and list search (rf_flag.py, rf_find.py)
+    'rumblef2': ("its entry-flag clear and list search", [
+        (0x01F522, '4ED7FFE64CDE00E417A000E040E05D03017377A0350509000900090009000900726203652C355263C033EF89114602896033008B436601744470E2622234EF8B'),
+        (0x2373AC, 'FC7F24D524D3536143663C31522F58360CE745A033657D67028B416279222124136533A01366'),
+        (0x237438, '18000B00047F0900'),
+        (0x23744C, '01455236018F10475836F98B6826B2AFFEE70900'),
+    ]),
+    'kov7sprt': ("its vertex lighting, colour packing and lit strip senders", [
+        (0x22BEAE, 'B1A1090009000B00090026D1519212534C328DF729F88DFB39F429F939F528FA38F612676472EDF9449029F14E0029F21ED329F3'
+                  '04773263B5F74DFB79F479F5DE8F79F6BCF03EF629F729F83823B2FB29F92EF56BF728FA1DFBB2FB1EF413D2736608765BF7B2FB'
+                  'B2FBC98F4BF7BCF0262FB2F0B2F0462F69F20B8869F3FC7768F40A8F78F1AEF49EF34AF68EF23BF67EF1087F2BF666A11AF70364'
+                  '7BBF0DF4F1AF68F40900CC70468C688F2D8C14C2228C9C00880009000900'),
+        (0x22C1DC, '14D115D3126238F114D328F2F66B20F1F66A3450F669047FF6680820578F1AF20C7F264F0B0009000900090093630C33B3670C37'
+                  '0B4232648828E189FF7883600840AE06BE0234D16826F58B1032ED8B44AE9E04CC70468C302E4B8CD85B478C224F25D1F47F4221'
+                  '5111621123D38DF13150436220721BF21BF21BF20820088FFC721FD009F209F308F44BF23BF203A02BF21BF21BF21BF278270C8D'
+                  '1BF269F1F36069F20C7068F34DF14DF24DF33BF02BF01BF0F211862F13D012D8062F962F8268A62F11D9B62F11DAB5AF11DB1150'
+                  '39F2087008F139F325F138F0A08B15F3028D28F405A08DF421F19DF64DF11EF662F495AF4AF20900CC70468C688F2D8CDC71468C'
+                  '802F4B8CB8C2228CD870468C5871468C708F2D8CB4BE228C09000900090009000900090009000900090009000900090009000900'
+                  '090009000900090009000900090009000900090009000900090009000900090009000900'),
+        (0x2711DC, 'E62FD62FC62FB62FA62F962F862FFBFFEBFFDBFFCBFF224FC07F411F541F722F4363067383036360F2E33D4003E40924004491D2'
+                  '6922251F00E1136A171FF3613071131F461FF151F452156B156E9DFC084E084E084E2C3E830E114B01894DFCBB6B156C00E3321F'
+                  'BC3A084CFE7B084C111F084C2C3C830CF151F452156804E0C6F40848E6F308484CF2084831F22C38830808E086F6C6F5E6F351F6'
+                  '04E05CF186F731F1F65041F70C3162F2111F72F106718DF3830111F2F2532CF4FFE1C2F445F31A6938234189C3632073C3648303'
+                  '0474C36549FEC36669D3107549FD2476936748FFF3640B4320746CD2F361262164D2F3640B42207462D3036E0B43F35403645EC7'
+                  'C36108F4247119F34CF018F23EF40CF3F2612EF320714621E621F25259D0F8710172221FFBF1DBF1EBF1062110E047F114E037F1'
+                  '83012071122F104BC36E4DFC988F836C3BA00900E3632073E36483030474E36549FDE36648D3107549FE2476936748FFF3640B43'
+                  '20744AD2F361262143D2F3640B42207441D3036D0B43F35403643DC7E36108F5247119F35CF018F23EF50CF3F2612EF320714621'
+                  'D62139D0F871FBF1EBF1DBF1062110E057F114E037F183012071122F01E383AF321F83632073836483030474836549FE83662BD3'
+                  '107549FD2476936748FFF3640B4320742ED2F361262126D2F3640B42207424D3036E0B43F35403641FC7836108F5247119F35CF0'
+                  '18F23EF50CF3F2612EF320714621E6211CD0F871FBF1DBF1EBF1062110E057F114E037F183012071122FF253F75101733C31171F'
+                  'F5531043188F351F12D4F75342623C32222411D44263AC333224F260407F264FF9FCF9FDF9FEF9FFF668F669F66AF66BF66CF66D'
+                  '0B00F66EE7AE0900FF3F00000000003F3CC2228C70192B8C000000E0000000F0B45B478CB05B478CE412278C8413278C4414278C'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900'),
+        (0x27EF78, 'E62FD62FC62FB62FA62F962F862FFBFFEBFFDBFFCBFF224FA47F10E0411F551F6B1F722F47FF4363067383036360F2E33D4003E4'
+                  '09240044CDD2692200E92B1F936AF3654C75521F4C1FF151F552156C156E9DF3084E084E084E2C3E830E114C028D20E04DF3CB6C'
+                  '37FF1563CC3A15655A43156D10E0F6F42DFD5A4515632DFE15655A43084D42FD084D2DF3084D5A452C3D42FE830D2DF242F318E0'
+                  '42F2111FFE7C37FF1CE027FF00E8F151F552156B1563084B1565084B5A43084BFC502C3B830B0C3110E0F6F22DF304E05A45D6F5'
+                  'E6F62DF1111FB6FA08E05CF8B6F761F8D6F4E6F941F706714CFB830191FB20E051FAF6F672F8A2FB22F322F1B1F828E062F837FF'
+                  '4DF624E08DF917FF20E085F967FFFFE22A6788283D8D731FD3632073D36483030474D85349FE382349FD658F48FF90D3D365D366'
+                  '10752476F3640B433C7495D2F36126218BD2F3640B423C7489D3036E0B43F254F261F36220711872062129F4E62128F524E05BF1'
+                  'F6F64BF128E0FBF1F6F7DBF181D3EBF1362183012071122F6AF201787BF2D36E104C8C8FB36D7AA00900E3622072E36583020475'
+                  '59FC38E059F3E85337FF3823498F58FF70D3E366E3652476F36410750B433C7473D2F36126216CD2F3640B423C746AD3036E0B43'
+                  'F254F2612071062138E0E621F6F3EBF1DBF1FBF13BF165D2CBF1262183012071122FF35790AF01E833600188028BDC5EA8AFDD50'
+                  '5AD3D365D36610752476F3640B433C7460D2F3612621D36E307EE155F36655D23C760B42E26452D3F3640B433C7450D3036E0B43'
+                  'F2548BAF090033600188028BED50C4AFEC5E49D3E366E3652476F36410750B433C744DD2F3612621E36530755D1FF36652645155'
+                  '42D20B423C7640D3F3640B433C743ED3036E0B43F254A6AF0900B3632073B36483030474F357B85349FD382349FE448F48FF34D3'
+                  'B366B3652476F36410750B433C743BD2F36126212FD2F3640B423C742DD3036E0B43F254F261F36220712472062129F5E62128F4'
+                  '5BF14BF1FBF1EBF128D3DBF1362183012071122F0178FB538C391043028D3B1FA7AE090022D442639C33322421D44262AC322224'
+                  'F2605C7F264FF9FCF9FDF9FEF9FFF668F669F66AF66BF66CF66D0B00F66E33600188028BBC5EC9AFBD500FD3B366B3652476F364'
+                  '10750B433C7417D2F3612621B36E307EE155F36609D23C760B42E26406D3F3640B433C7404D3036E0B43F254ACAF0900FF3F0000'
+                  '3CC2228C70192B8C721A2B8C000000E0000000F0B45B478CB05B478C18F1278C4AF1278CEEF1278C20F2278C02F3278C46F3278C'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900090009000900'
+                  '09000900090009000900090009000900090009000900090009000900090009000900090009000900'),
+        (0x2B1970, '7FC749F408F849F582F449F682F548F73DF482F65A003DF582F75A053DF6036618405A073DF75B265B2018407B267B205A071840'
+                  '7B2619466826018B0B007B206FC7F4748DF908F29DF804E549F445F9008B9CF485F4008B8CF422F418463DF410455A07F28F7B26'
+                  '0B00636009000900090009000900090009000900090009000900'),
+    ]),
+}
+
+# ---------------------------------------------------------- the strip library's sender rewritten (native NAOMI images)
+# Many native NAOMI games send their sprites and polygons through one library routine, the same 276 bytes (its literal
+# pool included) in each: the triangle-strip sender without depth tests that the Atomiswave core rewrote for Dolphin
+# Blue (its tools/aw_rom/dolphin_twin.py), which writes each vertex in register pairs (FSCHG before and after) and
+# stores w - 1.0 right after the subtraction. On the core's CPU it takes about 51 clocks a vertex; the rewrite, the
+# same results bit for bit (the same words sent in the same order, the counters, the stack, the registers it leaves),
+# about 41 (the CPU model on a trace of Trigger Heart Exelica's heaviest attract scene: 9 % less work a frame there).
+# Below, the rewrite (its pool's sent-vertex counter zero at +0x110: each game's own word goes there; the read counter
+# is that word - 4 in every one) and the images it goes into, by CRC, each at the one copy its program runs: each
+# checked 2026-12-27 in Flycast (from boot with and without it, every frame dump the same for 105 s of attract), its
+# callers (none reads an FP register the rewrite changes), and nothing outside reaching into it but at its start.
+# Jingi Storm (checks its program), Toukon Retsuden 4, Tokyo Bus Guide (their frames differ), Chocomarker (its attract
+# drifts two frames) and Usagi (a second program refers into it) are left out; the images that hold the whole library
+# get it with the rest of it (below).
+NM_STRIP_TWIN = bytes.fromhex(
+    'A62F962F862F40D163631923F2E22D4603E22926004600E13CDA1CE09DFB1C7745624568456908485A4908482DF645695C385A49'
+    '89F189F242F689F388F811422DF7456800892B6245698CF9084842F75A49084845695C38B1F983082C318BF7FE727BF76BF73BF7'
+    '2BF72DFA1BF7A62797F75A49830742FA3C772DF7ACF642F789F189F289F388F88CF9B1F94568456908488BF75A4908482DFA4569'
+    '7BF75C3883086BF76C343BF75A492BF742FA1BF7A62797F783072DF73C77ACF6104242F789F189F289F388F88CF9DF8FB1F9A369'
+    '21498BF77BF76BF73BF72BF71BF7962797F7830710439B8F3C77E47708D22363FC73226432651C341C35422252237360F668F669'
+    '0B00F66AFF3F0000000000E000000000')
+NM_STRIP = {     # image CRC: (image offset of the copy its program runs, its sent-vertex counter)
+    0xC503242D: (0x002A6CC, 0x8C1C43D8),     # Trigger Heart Exelica
+    0x5CDBED38: (0x001B118, 0x8C117574),     # Radirgy Noa
+    0x3EBA13B6: (0x00284FC, 0x8C112A5C),     # Karous
+    0x928A4F1D: (0x0027AF4, 0x8C189E38),     # Border Down
+    0x1FB3D83E: (0x0028F6C, 0x8C1492D4),     # Chaos Field
+    0xAFF6DDFE: (0x001FE5C, 0x8C11EB84),     # Ikaruga
+    0x8E52DB7D: (0x00283C8, 0x8C183CF0),     # Illvelo
+    0xB918EB16: (0x001B4E0, 0x8C1BF984),     # Mamoru-kun
+    0xDCE03859: (0x7CFC6EC, 0x8C22F220),     # Psyvariar 2
+    0xE335BAF5: (0x0028510, 0x8C132288),     # Radirgy
+    0x253C7C33: (0x001F1F0, 0x8C19EAF0),     # Shikigami no Shiro II
+    0xCC5DAF99: (0x0020550, 0x8C2A8E78),     # La Keyboardxyu
+    0xF4CDE720: (0x003A2E0, 0x8C170BC8),     # Tetris Kiwamemichi
+}
+
+# The netboot images' RAM scan: 16 native images carry a hook in the header's spare bytes (image offset 0x4C0, RAM
+# 8C0204C0) that the game's BIOS-call gateway runs once a vblank: it looks through 8C000000-8C01FFFF word by word for
+# the DIMM board's old command address (A05F703C), puts A05F7068 in its place, then calls the BIOS function. After
+# boot there is nothing left to fix, and the scan costs the core about 14 % of a vblank. The rewrite does the same
+# with one taken branch a word and no load wait (209 K clocks a vblank instead of 279 K), and ends with a jump to the
+# BIOS function after popping the gateway's frame (the function sees the same registers r4-r7, stack arguments, return
+# address and stack pointer). Only the 44 code bytes change: the BIOS checks the header's bytes from 0x4EC.
+NM_SCAN_OLD = bytes.fromhex('062F02E309D2284309D02B2322611030018F2C71122204722033F78BF6600B4009000C7F264F0B0009000000')
+NM_SCAN_NEW = bytes.fromhex('02E30AD228430AD02B232661203306891030FA8B2C71162204722033F58B1030F889F2500C7F264F2B400900')
+NM_SCAN = {      # image CRC: the games not at full speed on the core (the others with the hook are left as they are)
+    0x23E89D03: 'Under Defeat', 0x928A4F1D: 'Border Down', 0xAFF6DDFE: 'Ikaruga', 0x3EBA13B6: 'Karous',
+    0xE335BAF5: 'Radirgy', 0x4D0EBCFD: 'Trizeal', 0x1FB3D83E: 'Chaos Field', 0xA458A6C8: 'Moeru Casinyo',
+    0x6F5C6978: 'Senko no Ronde', 0x1FAC4C68: 'Senko no Ronde Special',
+}
+
+
+# The SDK vertex routine's two-vertex path rewritten (native NAOMI images): Sega's library routine that takes a model's
+# vertices to the TA (FTRV, 1/w by FDIV, FIPR, a store queue, PREF; 864 bytes) is in many games. Its path for lit
+# vertices without a specular table (two vertices a turn in register pairs, FSCHG between), the same 334 bytes in each,
+# takes about 78 of the core's clocks a vertex; the rewrite, the same results bit for bit (the same words sent in the
+# same order, the RAM and every register it leaves: work/exp/vtx vtxtest.py, 1,000 calls of Virtua Striker 2 Ver. 2000's
+# and 400 each of Virtua Tennis's and Virtua NBA's), about 71 (the core's trace bench, a match of Virtua Striker 2 Ver.
+# 2000: 2.8% fewer clocks a picture). Below, the rewrite (work/exp/vtx/vtx.py b4; the same bytes wherever the routine
+# starts on a 16-byte line) and the images it goes into, by CRC, each at the one copy its load table loads; each checked
+# 2026-12-28 in Flycast from boot with and without it, and the three cartridge sets the same way (mknaomi.py SPEED_VTX),
+# 6300 vblanks: every frame dump the same (19-21 each), the RAM only in timer readings, an interrupt's saved registers
+# and the games' own timing counters. Only the games where that path is a tenth of the work or more (Flycast's counts:
+# Virtua Striker 2 Ver. 2000 22%, Virtua Tennis and Virtua NBA 11%); Sega Tetris (4%), Toy Fighter, The Typing of the
+# Dead, OutTrigger and Jambo! Safari are left as they are.
+NM_VTX_B = bytes.fromhex(
+    '46632076FDF34260436E8DF201C82074028BE15EE8744C3EE9F46362E9F670F29DF78DF3E9F0FDF54660466110431DFF9DF743F7'
+    '658DEDF301C84C31038D0DF243611874F87119F819FA8DF005F3E8F0008B30F28DF3104320752BF621F20BF619F0B0F29DFB2074'
+    '8304E07472F672F56BF6FDF94660466E4BF622266362830640761DFFEDF39DFB258D83FB01C84C3E038D0DF2436E1874F87EE9F4'
+    'E9F68DF005F318F0008B30F28DF320752BF621F20BF6E9F070F29DF720748304E074B2FAB2F9ABF6FDF5466046618BF622266362'
+    '8306ABAF407615400DF20C8FFFE280C8E3630889466001C8466ED68D4C3E436E1874D2AFF87E30748304D0748CF411A0ACF61540'
+    '0DF20C8FFFE280C813630889466001C84661968D4C314361187492AFF871E3618DF005F318FA008B30F28DF372F62BF672F5ABF6'
+    'F8746BF620754BF62226FDF383060B00207609000900')
+# The routine's newer version (Mobile Suit Gundam: Federation vs. Zeon and its DX, Virtua Tennis 2, Power Stone 2, Zero
+# Gunner 2, Sega Strike Fighter: the same 874 bytes in each) has the same path, 340 bytes, but for a strip's last vertex,
+# whose first word is its store-queue address shifted right (SHAR: the strip's end bit set) instead of -1. NM_VTX2_B:
+# the rewrite with that change (vtx.py gb4; the same bytes wherever the routine starts), checked the same way
+# (vtxtest.py, 1,000 calls in each of the six games' RAM in play, 0 differ); the core's trace bench, Sega Strike Fighter
+# in play: 81.8 clocks a vertex down to 73.2, 7.8% fewer clocks in the trace. The path's share of each game's work in
+# play (Flycast, idle loops left out): Sega Strike Fighter 65%, Virtua Tennis 2 24%, Gundam DX 22%, Gundam 19%, Power
+# Stone 2 18%, Zero Gunner 2 13%. Each image checked 2026-12-28 in Flycast from boot with and without it, played (coins,
+# Start and buttons from vblank 1500), and the three cartridge sets the same way (mknaomi.py SPEED_VTX2), 6300 vblanks:
+# every frame dump the same (21 each), the RAM only in timer readings, an interrupt's saved registers, dead stack and
+# the tasks' wait states. Asian Dynamite (14%), Monkey Ball (13%) and Cannon Spike (11%) hold it too but have time to
+# spare in play: left as they are; Spikers Battle's copy doesn't run (its own version does).
+NM_VTX2_B = bytes.fromhex(
+    '46632076FDF34260436E8DF201C82074028BE15EE8744C3EE9F46362E9F670F29DF78DF3E9F0FDF54660466110431DFF9DF743F7'
+    '668DEDF301C84C31038D0DF243611874F87119F819FA8DF005F3E8F0008B30F28DF3104320752BF621F20BF619F0B0F29DFB2074'
+    '8304E07472F672F56BF6FDF94660466E4BF622266362830640761DFFEDF39DFB258D83FB01C84C3E038D0DF2436E1874F87EE9F4'
+    'E9F68DF005F318F0008B30F28DF320752BF621F20BF6E9F070F29DF720748304E074B2FAB2F9ABF6FDF5466046618BF622266362'
+    '8306ABAF407615400DF263620C8F214280C8E3630889466001C8466ED58D4C3E436E1874D1AFF87E30748304D0748CF412A0ACF6'
+    '15400DF263620C8F214280C813630889466001C84661948D4C314361187490AFF871E3618DF005F318FA008B30F28DF372F62BF6'
+    '72F5ABF6F8746BF620754BF62226FDF383060B002076090009000900')
+
+NM_VTX = {       # image CRC: the image offset of the path's copy its program runs
+    0x9E48899F: 0x0011B28,     # Virtua Striker 2 Ver. 2000
+    0xAB243708: 0x008DD88,     # Virtua Tennis
+    0xD8D144F6: 0x00A9708,     # Virtua NBA
+}
+NM_VTX2 = {      # the newer version (NM_VTX2_B): image CRC: the image offset of the path's copy its program runs
+    0x1E2663EE: 0x00ED4F2,     # Mobile Suit Gundam: Federation vs. Zeon
+    0xF122D46E: 0x0147E52,     # Mobile Suit Gundam: Federation vs. Zeon DX
+    0x9D27C387: 0x00C01F2,     # Virtua Tennis 2
+    0x7F8D5390: 0x015DDD2,     # Power Stone 2
+    0x1FBDCB1D: 0x0039F22,     # Zero Gunner 2
+    0x25ED1191: 0x00B65E2,     # Sega Strike Fighter
+}
+# The shooters' lit-vertex transform (190 bytes, the same in a dozen native shooters: per vertex FTRV, the light's FIPR
+# clamped to an ambient floor, 1/(-z) by FDIV, the screen's scale and centre by FMAC, 16 bytes to the store queue, a
+# line written back every two vertices, a count of the vertices past the near plane in r0). The core runs its FTRV
+# and FDIV one after the other per vertex; NM_TFM_B (work/exp/tfm tfmc.py c5) is the routine rescheduled for that:
+# each vertex's stores a turn late, the division into FR7 beside FIPR, the light's preamble in pair moves (the stack's
+# saved FR12-FR15 the same words in the same places). Its one caller in each game is a display-list dispatcher that
+# reads only r0 after it (the other scratch registers, as the ABI has them, are compared loosely). Checked against the
+# game's code in an SH-4 interpreter (tfmtest.py, 1,000 random calls in each game's RAM in play, transfers, line
+# write-backs, r0, the saved registers, FPSCR and RAM: 0 differ; six mutants all caught); the core's trace bench,
+# Ikaruga in play: 76.0 clocks a vertex down to 68.3. Flycast from boot with and without it, played, 6300 vblanks at
+# 3,000 MHz (2026-12-28): every frame dump the same (21 each), the RAM only in timer readings (both games log them),
+# the render queue's flags and dead stack. Only where it is a tenth of the work in play or more: Ikaruga 25%,
+# Trigger Heart Exelica 12%; the others (Mamonoro, Radirgy Noa, Illvelo, Psyvariar 2 and more) are left as they are.
+NM_TFM_B = bytes.fromhex(
+    'FDF3EBFFCBFF49FC49FE8DFF1CF03CF2EDF35CF47CF6EDF79CF8BCFAEDFBFDF33CFC7CFDBCFEFC7449F049FF466102FC466302FD'
+    '466783034660336202FE20D4187249F849F949FA49FB83021070136610E500E49DF739F439F539F63BF0FDF50BF01BF02BF010C8'
+    '028993072077830039F039F139F29DF35C3020E5187283024DF69DF7EDF363F79DF115F682F44A3692F5F5F30089FCF3ACF2BCF1'
+    '7CF04EF21041D78F5EF13BF00BF01BF02BF093078300F9FCF9FDF9FEF9FF0B006360')
+NM_TFM = {       # image CRC: the image offset of the copy its program runs
+    0xAFF6DDFE: 0x00213B0,     # Ikaruga
+    0xC503242D: 0x002AB30,     # Trigger Heart Exelica
+}
+# The shape sender of the library that Demolish Fist (an Atomiswave game) shares with G.rev's shooters: each strip's
+# facing triangles to the store queue, a block a vertex. The Atomiswave core's df_send.py rewrote it for Demolish Fist
+# (its tools/aw_rom: the edge from the triangle before kept, the next index read a triangle early; 1.19 times faster a
+# real call); Border Down, Under Defeat and both Senko no Ronde hold the same 216 code words, only the three data
+# addresses in its pool their own. NM_SHAPE_B: that rewrite with Border Down's three (work/exp/bds bd_send.py), each
+# game's (nm_shape) its own three in their place; checked with the Atomiswave's test on each game's RAM in play
+# (bdtest.py: 1,000 random calls, the store-queue blocks, RAM, r0 and the registers the caller keeps: 0 differ; its 20
+# mutants all caught). The one caller in each (a display-list loop's call through a table) is Demolish Fist's compiled
+# code, its pools and displacements aside, and reads only r0 and the kept registers after it. Flycast from boot with
+# and without it, played, 6300 vblanks at 3,000 MHz (2026-12-28): every frame dump the same (21), the RAM only in dead
+# stack, timer readings and the render queue's done flags. Border Down, where it is 19% of the work in play; Under
+# Defeat (9%) and the three Senko no Ronde images (up to 3%) the owner's choice.
+NM_SHAPE_B = bytes.fromhex(
+    '862F962FA62FB62FC62FD62FE62F5BFFCBFFDBFFEBFFFBFF62D002609DF70040008B4DF72077762F5FD06920062F03633C33F3E0'
+    '0D4606E009265CDD05E1047504E08DF6456845694562456C456A456E4560456B1D495C3983091D4A5A425C3A2DFA830A5A4C1D4B'
+    '2DFB5C3B5A4E830B2DFC5A4004E02DFD7CF542FA114842FB038DFE7804788B684DF542FC8C3342FD98F896F9A8F2A6F321F800EC'
+    '31F9A8F0B8F2A6F1B6F321F045625A42456231F16C34456E1D4E5C3E02F9830E12F82DFE5A4291F82DFF52F842FE85F642FF1CF9'
+    '0CF8308FC82C1E89A452A9F0A9F1A9F2A8F326273BF7DBF7CBF72BF71BF70BF7D6278307407701ECB36AE36BECFC4DF51048CC8F'
+    'FCFDC82C168BF26210422B8D222F97AFFE74945299F099F199F298F326273BF7BBF7ABF72BF71BF70BF7D6278307D1AF40771389'
+    'A452A36CC9F0C9F1C9F2C8F326273BF7DBF7CBF72BF71BF70BF717DCC627830740778828D58D00ECA369CCFAC8AFDCFBF1527361'
+    '2831FBE66D4110D410D5426652621C363C3262242225087FF9FFF9FEF9FDF9FCF9F5F66EF66DF66CF66BF66AF6697360E0700B00'
+    'F6680900209E188CFF3F0000000000E0000000F0389E188C349E188C')
+NM_SHAPE = {     # image CRC: the image offset of the copy its program runs, its three data addresses (flag, sent, listed)
+    0x928A4F1D: (0x0031078, (0x8C189E20, 0x8C189E38, 0x8C189E34)),     # Border Down
+    0x23E89D03: (0x002B084, (0x8C10ED54, 0x8C10ED6C, 0x8C10ED68)),     # Under Defeat
+    0x6F5C6978: (0x002D5E0, (0x8C1963B4, 0x8C1963CC, 0x8C1963C8)),     # Senko no Ronde [senkov3]
+    0xE165E0F3: (0x002D674, (0x8C19EEC0, 0x8C19EED8, 0x8C19EED4)),     # Senko no Ronde [senkonewv6]
+    0x1FAC4C68: (0x002D674, (0x8C1A1CAC, 0x8C1A1CC4, 0x8C1A1CC0)),     # Senko no Ronde Special
+}
+
+
+def nm_shape(addrs):
+    """NM_SHAPE_B with a game's three data addresses in place of Border Down's"""
+    b = NM_SHAPE_B
+    for old, new in zip(NM_SHAPE[0x928A4F1D][1], addrs):
+        b = b.replace(struct.pack('<I', old), struct.pack('<I', new))
+    return b
+
+# Spikers Battle's own version of the SDK vertex routine (in no other image): its two lit paths, one two vertices a turn
+# without a table (18% of the game's work in play, Flycast's counts) and one a vertex with the specular table (16%),
+# the 606 bytes from the routine's 0x132, rescheduled for the core's FPU (work/exp/spk spk.py sby and sc7b): the two
+# vertices' FTRVs, FIPRs and FMULs interleaved and no copies between the halves; a vertex's FIPRs beside its FDIV, its
+# stores and the line's write-back before the next FTRV. The same results bit for bit, every register, FPUL, T, the
+# FPU's banks, FPSCR and RAM after each call (spktest.py: the game's code against the rewrite in an SH-4 interpreter on
+# the game's RAM in play, 4,800 random calls each over four seeds, 0 differ; eight mutants all caught); the core's trace
+# bench at three points in play: about 88.7 clocks a vertex down to 77.5 and 95.8 to 83.8, 12% fewer in the routine.
+NM_SPK_B = bytes.fromhex(
+    '46632076FDF34260436E8DF201C82074028BE15EE8744C3EE9F46362E9F670F29DF78DF3E9F01DFFEDF3466046610CA01043EDF3'
+    'B2FA46604661B2F91043ABF68BF62226636283064076FDF54C8D01C84C31028943611874F8718DF8D8F00DF29DF743F785F319F8'
+    '018F207530F220748304E07420F18DF31EF3E8F019FA2BF68DF222F30BF619F0B0F29DFBEDF372F64660466E72F510436BF64BF6'
+    '2226636283064076FDF9328D01C84C3E0289436E1874F87E8DF4D8F00DF29DFB83FB45F3E9F4018F207530F220748304E07420F1'
+    '8DF31EF318F0E9F62BF68DF222F30BF6E9F070F2A5AF9DF71540088B80C8136305894660466163622142A9AF01C89DF743F70DF2'
+    '3074E361830413A0D0741540088B80C8E36305894660466E63622142C3AF01C89DFB83FB0DF230748304D0748CF4ACF68DF005F3'
+    'D8F0008B30F2114818FA20F18DF3008B1EF372F62BF672F5ABF6636221426BF620754BF6F8742226FDF383060B00207609000900'
+    '09000900090009000900090009007FE24663107642607F72FDF3377201C8436E6367038F2074E15EE8744C3EE9F4D077E9F61DF7'
+    '9DF7FDF58DF38DFBE9F0E3610DF211501DFF01161260EDF302269DF7104343F746602A8D01C82489436E1C748304FC7EB5F3EDF8'
+    'D8F072F60DF2008B30F26BF672F58DF3207520F14BF672266367058F20763DFB5A0027301D8D084038231EF32189E9F4E9F62BF6'
+    '1DF79DF78306C8AF1876466E4C3EDBAF830E407721471540058B80C8038946634660CCAF01C8FC74436ECDAFE07E35F1FDF386F3'
+    '018FFDF31EF3DDAF38232BF6207718F021478306087638230B00FDF3090009000900')
+NM_SPK = {       # image CRC: the image offset of its paths' copy its program runs
+    0x1B249370: 0x0072702,     # Spikers Battle
+}
+
+# ------------------------------------------------------------------------------ the triangle-strip library rewritten
+# Dolphin Blue's 3D library (its triangle-strip routine, the near-plane clipper that calls back into it, a second strip
+# routine without depth tests, a routine that blends weighted vertices into records and one that takes lit vertices to
+# screen space) is in 13 more Atomiswave conversions and native NAOMI images: the same bytes but for 12 literal
+# addresses, one into its code and the others into two data areas, each with a shift of its own. The Atomiswave core
+# rewrote all five for its CPU, the same results bit for bit (its tools/aw_rom: dolphin_vtx.py, dolphin_clip.py,
+# dolphin_twin.py, strip_v2.py, partly in the rewritten clipper's unreached tail, and strip_v3.py; 1.2 to 1.8 times as
+# fast a call; on its board Dolphin Blue draws 3.7% more pictures). STRIP_RUNS: the longs the rewrites change in Dolphin
+# Blue's library, by offset from its start (0x8C31AB58). An image's: each long of the table whose value is an address
+# in Dolphin Blue's code (0x8C31AB58-0x8C31B3B8), area A (0x8C3F2000-0x8C3F3000) or area B (0x8C36BB0C) moved by the
+# image's shift (its library's RAM address - 0x8C31AB58, its area A word - 0x8C3F21D0, its area B word - 0x8C36BB0C), as
+# the Atomiswave core's strip_ports.py does. Each image checked 2026-12-27 (work/exp/strip_nm/gen_lib.py): its library
+# Dolphin Blue's but for those longs, each range moved by one shift; the table so moved the same as the Atomiswave
+# core's own tools write for those places; no caller reading fr0-fr11 after any of the five (the Atomiswave's fpscan.py:
+# the strip routine and the second share one call), nothing outside the library reaching into the bytes they change
+# (the outside hits all literal-pool words), and Flycast from boot with and without them, the image as these .mras
+# build it, 6300 vblanks: every frame dump the same (19-21 each), the RAM only in the stack, timer readings, half-filled
+# buffers and the library's own timing counters. Native images: WWF Royal Rumble, Puyo Puyo Da!, Death Crimson OX,
+# Gun Survivor 2 (two), Lupin the Third: The Shooting and The Typing, Shootout Pool (two), Virtua Athletics, Wave
+# Runner GP; the native images with only its second strip routine (another version of the library): NM_STRIP, above.
+STRIP_WHAT = 'its strip library (triangle strips, near-plane clipper, lit and blended vertices)'
+STRIP_RUNS = [   # (offset from the library's start, the bytes)
+    (0x018, '224F63631923F2E22D4603E22926004600E100E277D878D94CF39DF2456A456B4560084B5A40084B45602DFA5C3B5A40114A'
+            '0089AB6A32FAAC3208E0B6F52DFB456CFE7A4560084C32FB5A40084C45602DFC5C3C5A4008E032FCC6F700EE2DFD32FD0900'
+            '456D4560084D5A4045602DFE084D5A405C3D08E0D6F932FEE82E5689C36009F42DFF09F6047008F808F11C7732FF8BF7DBF7'
+            '05F9CBF721F17BF7718B6BF74BF725F918E017F76F89862783072077017E6C34CCFA4360C36B0670D36C8300DCFBECFCFCFD'
+            '7CF5104ACA8F9CF7E82E1489D36009F409F6047008F808F11C7721F18BF7FBF7EBF79BF76BF74BF718E017F79627EC318307'
+            '0171207710438C8B3ED33ED4326542661C352C36522362247360264FF668F669F66AF66BF66CF66DF66EF9FCF9FDF9FE0B00'
+            'F9FF8DF005F5218B05F71C8B05F91A8B25F5188925F7168925F91489B36009F409F6047008F808F11C7721F18BF7BBF7ABF7'
+            '5BF76BF74BF718E017F786278307207787AF01EE2DFF10A032FF2DFF11A032FF0900090009006BF74BF718E017F796278307'
+            '2077EC31017100EE05F5018B55F2078905F7018B75F2038905F9838B95F2818B'),
+    (0x204, '62AF0367'),
+    (0x234, 'EBFFAD90'),
+    (0x23C, '0C3F56D156D31262'),
+    (0x248, 'B5A1090008E046F39DF253DE33F253D3E8FA53D238F1ACFF28F012FF979DACFDFC3DD36B247B02FDB36C247C0CE0E6FE10E0'
+            'E6FC08E047FD48F167FB87FC04E0E1F157FD9DFA77FBF3FA97FC46F343514252C1F3101D4151231D426258F4141D251DE1F4'
+            '53515252101B56F55151231BC1F55262141B9DFB251BD3FB68F663516252E1F6101C6151231C66F76262141CC1F7251C20E0'
+            '27FD22F108E056F09DF830D322F33263F3680C78A2F1836900EE03F866F0B2F39DF918E017FD1CE037FD03F982F420E087FB'
+            '82F59DF005F22901A2F405F82902B2F502EA3360238892F6290320E097FC92F705F918E047FB29066B2A004AA2F62B2A004A'
+            '1B2AB2F763611CE057FB18E067FC1CE077FCC36BD36C336D014A29021032268B2822078B2361C36BA3600188F48F247CB2A0'
+            '0900C263C154C2553229C3534119C4545219C555331944195519017EE9AF2479F8FE9C00A0213F8C0000010058213F8C8C21'
+            '3F8C90213F8C882E3F8C20E0B6F4C6F14CF09DF34DF041F118E0B6F5C6F61CE030F0B6F7C6F808E0B6F9C6FA13F051F604E0'
+            'B6FBC6F1B26371F8C2643365294591FAD82D1E8FB1F16EF5B8F2C8F38EF7B11FAEF921F31EFBECF4CCF63EF2FCF008E05EF4'
+            'DCF097F97EF604E0B7F99DF10CE017F92AF914E047F910E067F9017E9CAF24796EF54366294619458EF719465A455836AEF9'
+            '336529451EFB5C652DF15A46436629462DF46C665A4558362DF6336519455A465C652DF8436619465A456C662DFA583608E0'
+            '97F95A4604E02DF9B7F93C654C605A4503662DFB58365A462DF25A402DF34EF13AFF08E08EF637FFECF89EFACCF92EFBFCF0'
+            '3DF15EF8DCF05A033DF628437EF918435A053DFA28455B235A053DFB18455B239DF20CE027F95A0514E087F95B2310E097F9'
+            '3229017E44AF24793FD3326228220489B26348E036086CE0360888F49DF54DF53AD54CF350F3815182521517835124178452'
+            '13178551221724E086F61117736620766CF73BF650F74BF65227830783642474207741514252151743512417445213174551'
+            '221748E086F81117736620768CF97BF650F96BF652278307E3600388178D20776CE086FA83646C74ACFB50FB415142521517'
+            '435124174452131745512217111773662076BBF6ABF652278307207783644874415142521517435124174452131745512217'
+            '111710D3736620769BF68BF6322783070ED420774262B366EC3222240D9173601C3FF9FCF9FDF9FEF9FFF668F669F66AF66B'
+            'F66CF66D0B00F66E080109000CBB368C000000E0000000F0D0213F8C9DF739F439F539F63350FDF50F652940084508457C35'
+            '830539F039F139F204738DF35A402DF9336082F91B7092F6830092F50C7592F45364EDF36BF55BF54BF59DF739F439F539F6'
+            '33500F652940084508457C3592F31041FDF5DC8F3AF44365F4755CA3F4739DF739F439F539F68DF3FDF539F039F139F23664'
+            '4F6508450845EDF37C35294483055A4428F7336059F11B702DF072F059F259F74EF159F483006EF75EF23EF44BF57BF52BF5'
+            '1041DA8F1BF534A309003BF7'),
+    (0x74C, '862F40D163631923F2E22D4603E22926004600E13CDA1CE09DFB1C7745624568456908485A4908482DF645695C385A4989F1'
+            '89F242F689F388F811422DF7456800892B6245698CF9084842F75A49084845695C38B1F983082C318BF7FE727BF76BF73BF7'
+            '2BF72DFA1BF7A62797F75A49830742FA3C772DF7ACF642F789F189F289F388F88CF9B1F94568456908488BF75A4908482DFA'
+            '45697BF75C3883086BF76C343BF75A492BF742FA1BF7A62797F783072DF73C77ACF6104242F789F189F289F388F88CF9DF8F'
+            'B1F9A36921498BF77BF76BF73BF72BF71BF7962797F7830710439B8F3C77E47708D22363FC73226432651C341C3542225223'
+            '7360F668F6690B00F66AFF3F0000000000E0D0213F8C'),
+    (0xC7C, '00E6018803890088038BAFAC28F8E0AC09009DF739F439F539F6FDF539F039F139F236648DF34F6508450845EDF37C352944'
+            '83055A4428F7336059F11B702DF072F059F259F76EF79DF665F773F64EF158F48300008901765EF253643EF482F1F0F4F5F4'
+            '92F26BF562F262F1B0F2A0F10089FCF44AF49DF739F439F539F61041FDF52BF5CA8F1BF5F4735A04F9FCF9FDF9FEF9FF0B00'
+            '6360090009000900090009000900090009000900090009000900'),
+    (0xF2C, '49F049F149F28DF3FDF3EBFFCBFF1CF43CF6EDF45CF87CFAEDF89CFCBCFEEDFC49FC466146634667466249F8FDF3C2F7C2FB'
+            'C2FF7CFCBCFE49FA49FB00E000E639F439F539F639F039F239F39DF19DF7FDF533658305EDF39DF0ACF29DF7187583050170'
+            '63F0D5F382F4018D1072DCF315F692F5018D3BF20176BCF34EF20BF239F45EF339F539F639F0FDF53BF22BF239F239F301C8'
+            '038F1041930720778302D98F107201C8018993078302E873F9FC'),
+]
+STRIP_LIB = {    # by CRC: (the library's image offset, its RAM address, area A's word, area B's word)
+    0x1BE5028A: (0x031AB58, 0x8C31AB58, 0x8C3F21D0, 0x8C36BB0C),     # Dolphin Blue
+    0x8AD41FB2: (0x031AB58, 0x8C31AB58, 0x8C3F21D0, 0x8C36BB0C),     # Dolphin Blue
+    0x748E42B3: (0x0105A94, 0x8C105A94, 0x8C2BC868, 0x8C12F230),     # Demolish Fist
+    0xA4C12CCA: (0x013E918, 0x8C13E918, 0x8C244204, 0x8C193BE8),     # Maximum Speed
+    0xDFC14B7D: (0x01E9E38, 0x8C1E9E38, 0x8C4095F4, 0x8C261514),     # The Rumble Fish
+    0x36D0EBE3: (0x01DB4B8, 0x8C1DB4B8, 0x8C3C58F0, 0x8C252C04),     # The Rumble Fish 2
+    0x5CA48EE9: (0x0101E78, 0x8C101E78, 0x8C348924, 0x8C12EF74),     # Faster Than Speed
+    0x6CBF9282: (0x0101E78, 0x8C101E78, 0x8C348924, 0x8C12EF74),     # Faster Than Speed
+    0x7565C72E: (0x0101E78, 0x8C101E78, 0x8C348924, 0x8C12EF74),     # Faster Than Speed
+    0xFBF4D253: (0x0101E78, 0x8C101E78, 0x8C348924, 0x8C12EF74),     # Faster Than Speed
+    0xE0C849EE: (0x025B784, 0x8C25B784, 0x8C475BB4, 0x8C2D96D0),     # Knights of Valour
+    0x5A3CED56: (0x016E0BC, 0x8C16E0BC, 0x8C27B494, 0x8C1E2D88),     # Sports Shooting USA
+    0x825A4295: (0x016E0BC, 0x8C16E0BC, 0x8C27B494, 0x8C1E2D88),     # Sports Shooting USA
+    0x8CAC568F: (0x016E0BC, 0x8C16E0BC, 0x8C27B494, 0x8C1E2D88),     # Sports Shooting USA
+    0x62B02128: (0x01187A4, 0x8C1387A4, 0x8C25EA48, 0x8C166F58),     # WWF Royal Rumble
+    0x3A55075D: (0x00E76D8, 0x8C1076D8, 0x8C7CCC2C, 0x8C17B4C4),     # Puyo Puyo Da!
+    0xFD2DB5C3: (0x00C5468, 0x8C0E5468, 0x8C86A600, 0x8C16A4A4),     # Death Crimson OX
+    0x431E0B09: (0x023CDC0, 0x8C25CDC0, 0x8C457894, 0x8C2A34B8),     # Gun Survivor 2
+    0x7DBE83D3: (0x023CDC0, 0x8C25CDC0, 0x8C457894, 0x8C2A34B8),     # Gun Survivor 2
+    0xDAF1874D: (0x0070C1C, 0x8C090C1C, 0x8CBD6198, 0x8C0FA6FC),     # Lupin the Third: The Shooting
+    0xDF175E4C: (0x007D000, 0x8C09D000, 0x8CC04D38, 0x8C106B3C),     # Lupin the Third: The Typing
+    0x7A202F13: (0x0099248, 0x8C0B9248, 0x8C1967D8, 0x8C0D584C),     # Shootout Pool
+    0xB5F91768: (0x0099248, 0x8C0B9248, 0x8C1967D8, 0x8C0D584C),     # Shootout Pool
+    0x3D57379C: (0x012AD70, 0x8C14AD70, 0x8C25BC78, 0x8C1A2E1C),     # Virtua Athletics
+    0xD6F825FB: (0x0095200, 0x8C0B5200, 0x8DDEC92C, 0x8C114CA8),     # Wave Runner GP
+}
+STRIP_LIT = {    # only the lit-vertex routine (the table's runs from +0xF2C): Chocomarker's attract drifts in Flycast with
+                 # the other rewrites, as with the second strip routine alone; with this one alone every frame the same
+    0x8A2CF0FA: (0x00E64B0, 0x8C1064B0, 0x8CA2FA18, 0x8C18A7EC),     # Chocomarker
+}
+
+
+def strip_lib(crc):
+    """[(image offset, bytes)]: the strip library's rewrites in the image's library (STRIP_LIT: its lit-vertex
+    routine's only)"""
+    off, lib, a, b = STRIP_LIB[crc] if crc in STRIP_LIB else STRIP_LIT[crc]
+    out = []
+    for at, hx in STRIP_RUNS:
+        if crc in STRIP_LIT and at < 0xF2C:
+            continue
+        d = bytearray.fromhex(hx)
+        for i in range(0, len(d), 4):
+            v = struct.unpack_from('<I', d, i)[0]
+            for lo, hi, sh in ((0x8C31AB58, 0x8C31B3B8, lib - 0x8C31AB58), (0x8C3F2000, 0x8C3F3000, a - 0x8C3F21D0),
+                               (0x8C36BB0C, 0x8C36BB10, b - 0x8C36BB0C)):
+                if lo <= v < hi:
+                    struct.pack_into('<I', d, i, (v + sh) & 0xffffffff)
+                    break
+        out.append((off + at, bytes(d)))
+    return out
+
+
+def spliced(ps):
+    """sorted patches, one that starts inside the one before written over it (Dolphin Blue's plain-vertex loop in the
+    clipper's tail, whose first word the strip library's patch, in whole longs, rewrites as it was)"""
+    out = []
+    for o, b in ps:
+        if out and o < out[-1][0] + len(out[-1][1]):
+            po, pb = out[-1]
+            out[-1] = (po, pb[:o - po] + b + pb[o - po + len(b):])
+        else:
+            out.append((o, b))
+    return out
+
+
+def speed_patches(crc):
+    """(what, [(image offset, bytes)]) of an image's speed patches, by its CRC (as in its zip)"""
+    what, ps = [], []
+    aw = crc in AW_SPEED_CRC
+    if crc in AW_SPEED_CRC:
+        w, sp = AW_SPEED[AW_SPEED_CRC[crc]]
+        what.append(w)
+        ps += [(p, bytes.fromhex(hx)) for p, hx in sp]
+    if crc in STRIP_LIB:
+        aw = aw or STRIP_LIB[crc][1] - STRIP_LIB[crc][0] == 0x8C000000      # an Atomiswave conversion's image
+        what.append(STRIP_WHAT)
+        ps += strip_lib(crc)
+    if crc in STRIP_LIT:
+        what.append('its lit-vertex routine')
+        ps += strip_lib(crc)
+    if crc in NM_STRIP:
+        off, sent = NM_STRIP[crc]
+        what.append('its triangle-strip sender')
+        ps.append((off, NM_STRIP_TWIN[:0x110] + struct.pack('<I', sent)))
+    if crc in NM_SCAN:
+        what.append("the netboot hook's RAM scan")
+        ps.append((0x4C0, NM_SCAN_NEW))
+    if crc in NM_VTX or crc in NM_VTX2:
+        what.append("the SDK vertex routine's two-vertex path")
+        ps.append((NM_VTX[crc], NM_VTX_B) if crc in NM_VTX else (NM_VTX2[crc], NM_VTX2_B))
+    if crc in NM_TFM:
+        what.append('its lit-vertex transform')
+        ps.append((NM_TFM[crc], NM_TFM_B))
+    if crc in NM_SHAPE:
+        what.append('its shape sender')
+        ps.append((NM_SHAPE[crc][0], nm_shape(NM_SHAPE[crc][1])))
+    if crc in NM_SPK:
+        what.append("its vertex routine's two lit paths")
+        ps.append((NM_SPK[crc], NM_SPK_B))
+    if not ps:
+        return '', []
+    ps = spliced(sorted(ps))
+    if crc in NM_SPK and len(what) == 1:
+        return "speed patch: its vertex routine's two lit paths", ps
+    if (crc in NM_VTX or crc in NM_VTX2) and len(what) == 1:
+        return "speed patch: the SDK vertex routine's two-vertex path", ps
+    if (crc in NM_SCAN or crc in NM_SHAPE) and len(what) > 1:
+        return 'speed patches: %s' % '; '.join(
+            {'its triangle-strip sender': 'its triangle-strip sender (the library routine the Atomiswave core '
+                                          'rewrote for Dolphin Blue)',
+             'its shape sender': "its shape sender (the Atomiswave core's rewrite for Demolish Fist)"}.get(w, w)
+            for w in what), ps
+    if crc in NM_SCAN:
+        return "speed patch: the netboot hook's RAM scan", ps
+    if crc in NM_SHAPE and len(what) == 1:
+        return "speed patch: its shape sender (the Atomiswave core's rewrite for Demolish Fist)", ps
+    if aw:
+        return "Atomiswave core's speed patch%s: %s" % ('es' if len(what) > 1 or crc in STRIP_LIB else '',
+                                                        '; '.join(what)), ps
+    if crc in STRIP_LIB:
+        return "speed patches: %s; the Atomiswave core's rewrite for Dolphin Blue)" % STRIP_WHAT[:-1], ps
+    if crc in STRIP_LIT:
+        return ("speed patch: its lit-vertex routine (the strip library's, the Atomiswave core's rewrite)", ps)
+    if crc in NM_TFM:
+        return ("speed patches: its triangle-strip sender (the library routine the Atomiswave core rewrote for Dolphin "
+                "Blue); its lit-vertex transform", ps) if crc in NM_STRIP else ('speed patch: its lit-vertex transform', ps)
+    return ("speed patch: its triangle-strip sender (the library routine the Atomiswave core rewrote for Dolphin Blue)", ps)
+
+
+
 class Patched:
     """a file (an opener's context manager) read with data in place of its bytes at off"""
     def __init__(self, cm, off, data):
@@ -1241,7 +1887,17 @@ def mra_text(g):
         L.append('  <rom index="2" zip="%s" md5="none" address="0x%08X">' % (escape(g['zip']), CART + off))
         ln = min(SLICE, n - off)
         if ln > 0:
-            L.append('    <part name="%s" crc="%08x" offset="0x%X" length="0x%X"/>' % (escape(g['member']), crc, off, ln))
+            what, sp = speed_patches(crc)
+            sp = [(p - off, d) for p, d in sp if off <= p < off + ln]     # this slice's (none crosses a slice's end)
+            if sp:
+                L.append("    <!-- the %s, rewritten for the core's CPU -->" % escape(what))
+            at = 0
+            for p, d in sp:         # the image up to each patch, then the patch's bytes
+                assert p + len(d) <= ln
+                L.append('    <part name="%s" crc="%08x" offset="0x%X" length="0x%X"/>' % (escape(g['member']), crc, off + at, p - at))
+                L.append('    <part>%s</part>' % hexbytes(d))
+                at = p + len(d)
+            L.append('    <part name="%s" crc="%08x" offset="0x%X" length="0x%X"/>' % (escape(g['member']), crc, off + at, ln - at))
         fill = min(SLICE, size - off) - max(ln, 0)
         if fill > 0:            # the image's end to the next MB: 0xFF, as a cartridge's empty space
             L.append('    <part repeat="0x%X">FF</part>' % fill)
@@ -1397,12 +2053,28 @@ def games_for(crc, kind, info, h, src=None, prefix=None, unpatched=None):
 
 # --------------------------------------------------------------------------------------------- finding the folders
 # the cores the .mras can be for: the core's name in an .mra (its .rbf's name to the date) and the folder its .mras go in
-# under _Arcade (an HDMI build will be its own core, with its own folder: _Naomi/_HDMI)
+# under _Arcade (the HDMI build is a core of its own, with its own folder)
 # (and the names it had before, whose .mras are found too: a folder of those gets that name, as the core it has is
 # still named so)
 TARGETS = {
     'DV1': ('NaomiDV1', os.path.join('_Naomi', '_DV1'), ['Naomi']),
+    'HDMI': ('NaomiHDMI', os.path.join('_Naomi', '_HDMI'), []),
 }
+
+
+def installed_targets(cfg):
+    """the cores in _Arcade/cores (a core by its name before too: Naomi_<date>.rbf is the DV1 core), in TARGETS' order;
+    the DV1 core if none is"""
+    try:
+        files = os.listdir(os.path.join(cfg['ARCADE'], 'cores'))
+    except OSError:
+        files = []
+    found = []
+    for t, (rbf, sub, before) in TARGETS.items():
+        pat = re.compile(r'(%s)_\d{8}[a-z]{0,2}\.rbf$' % '|'.join(re.escape(n) for n in [rbf] + before), re.I)
+        if any(pat.match(f) for f in files):
+            found.append(t)
+    return found or ['DV1']
 
 
 def mra_counts(top, names):
@@ -1929,6 +2601,8 @@ class Stop(Exception):
 class Run:
     def __init__(self, cfg, check):
         self.cfg, self.check = cfg, check
+        self.also = []                      # the other installed cores' runs: their folders get every game's .mra too
+        self.known = set()                  # (theirs) the set names the first core's folder has
         self.src, self.roms = cfg['SOURCE'], cfg['ROMS']
         self.passwords = cfg['PASSWORDS']
         self.delete = cfg['DELETE_ORIGINALS'].lower() not in ('0', 'no', 'false')
@@ -2245,7 +2919,7 @@ class Run:
             p = os.path.join(self.roms, f)
             try:
                 with zipfile.ZipFile(p) as z:
-                    if not z.comment.startswith(MARK.encode()) and f[:-4] not in self.ours:
+                    if not z.comment.startswith(MARK.encode()) and f[:-4] not in self.ours and f[:-4] not in self.known:
                         continue
                     i = max(z.infolist(), key=lambda i: i.file_size)
                     with z.open(i) as fh:
@@ -2273,6 +2947,23 @@ class Run:
                     continue
                 g.update(zip=f, member=member, crc=crc, size=size, header=h)
                 self.place(g, quiet=True)
+
+    def stale_removed(self):
+        """(another core's folder) this script's .mras whose zip is gone from games/mame (renamed or made again by this
+        run for the first core's folder, whose .mras of it went then, or deleted): removed, before the games' .mras are
+        made again here (an old one would keep its name from the new one)"""
+        for s, paths in list(self.ours.items()):
+            for p in paths:
+                try:
+                    t = open(p, encoding='utf-8', errors='replace').read()
+                except OSError:
+                    continue
+                zips = [z for a in re.findall(r'zip="([^"]*)"', t) for z in a.split('|')
+                        if z.lower() not in ('naomi.zip', 'awbios.zip')]
+                if zips and not any(os.path.exists(os.path.join(self.roms, z)) for z in zips):
+                    os.remove(p)
+                    say('  %s removed: its zip is gone' % os.path.relpath(p, self.mra_dir))
+        self.ours = our_mras(self.mra_dir)
 
     def patch_zip(self, f, i, h, off):
         """a zip made before the loader's bank lookup was patched out: made again patched (as the image would be now),
@@ -2351,6 +3042,12 @@ class Run:
         if not self.check:
             self.refresh()
             old_folders_tidied(self.mra_dir)
+            for r in self.also:     # the other installed cores' folders: every converted game's .mra there too
+                say('\n.mras for %s in %s' % (r.rbf, r.mra_dir))
+                r.stale_removed()
+                r.known = set(self.ours)
+                r.refresh()
+                old_folders_tidied(r.mra_dir)
             shutil.rmtree(self.tmp, ignore_errors=True)
             for d, dirs, files in os.walk(self.src, topdown=False):      # emptied subfolders
                 if d != self.src and not os.listdir(d):
@@ -2366,6 +3063,9 @@ class Run:
         L = ['NAOMI netboot converter %s, %s%s' % (VERSION, time.strftime('%Y-%m-%d %H:%M'),
                                                       ' (check only: nothing written)' if self.check else ''),
              '.mra folder: %s' % self.mra_dir]
+        for r in self.also:
+            L.append('.mra folder for %s too: %s%s' % (r.rbf, r.mra_dir, '' if self.check else
+                                                        ' (%d games)' % len(r.written)))
         for key, title in heads:
             rows = [r for r in self.results if r[0] == key]
             if not rows:
@@ -2390,12 +3090,20 @@ def main():
         for opt, k in (('--source=', 'SOURCE'), ('--mra-dir=', 'MRA_DIR'), ('--target=', 'TARGET'), ('--rbf=', 'RBF')):
             if a.startswith(opt):
                 cfg[k] = a.split('=', 1)[1]
-    cfg['TARGET'] = cfg['TARGET'].upper()
-    if cfg['TARGET'] not in TARGETS:
-        say('unknown target %s: one of %s' % (cfg['TARGET'], ', '.join(sorted(TARGETS))))
-        sys.exit(1)
+    if cfg['TARGET']:
+        cfg['TARGET'] = cfg['TARGET'].upper()
+        if cfg['TARGET'] not in TARGETS:
+            say('unknown target %s: one of %s' % (cfg['TARGET'], ', '.join(sorted(TARGETS))))
+            sys.exit(1)
+        targets = [cfg['TARGET']]
+    else:
+        targets = installed_targets(cfg)
+        if cfg['MRA_DIR'] or cfg['RBF']:
+            targets = targets[:1]           # a folder or a core's name set: for one core
     say('NAOMI netboot converter %s%s' % (VERSION, ' (check only)' if check else ''))
-    Run(cfg, check).go()
+    run = Run(dict(cfg, TARGET=targets[0]), check)
+    run.also = [Run(dict(cfg, TARGET=t), check) for t in targets[1:]]
+    run.go()
 
 
 main()

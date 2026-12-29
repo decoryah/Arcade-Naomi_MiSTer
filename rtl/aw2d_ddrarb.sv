@@ -200,11 +200,12 @@ module aw2d_ddrarb #(
 				s_addr <= m_addr[sel]; s_burst <= m_burst[sel]; s_din <= m_wdata[wown]; s_be <= c_be;
 			end
 		end
-		// read commands (booked as they go into the register: the port gives their data in order, after it takes them)
+		// read commands (booked as they go into the register: the port gives their data in order, after it takes them);
+		// the burst is the command register's (sel is rsel with do_rd; 2026-12-25, room: a choice of its own before)
 		if (do_rd)
 		begin
 			of_own[of_wp[2:0]] <= N'(1) << rsel;
-			of_n[of_wp[2:0]] <= m_burst[rsel];
+			of_n[of_wp[2:0]] <= m_burst[sel];
 			of_wp <= of_wp + 4'd1;
 		end
 		// read data

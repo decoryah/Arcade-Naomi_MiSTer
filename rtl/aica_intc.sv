@@ -25,7 +25,11 @@ module aica_intc (
 );
     logic [7:0]  cnt [0:2];
     logic [2:0]  md  [0:2];
-    logic [7:0]  pre [0:2];             // samples left before the next step
+    // samples left before the next step, less 1: 0 .. 127 (2026-12-25, room: 7 bits, it was 1 .. 128 in 8)
+    logic [6:0]  pre [0:2];
+    function automatic [6:0] pre_n(input logic [2:0] m);   // 2^m - 1: the m low bits set
+        pre_n = ~(7'h7f << m);
+    endfunction
     logic [10:0] scieb, scipd, mcieb, mcipd;
     logic [7:0]  sclv [0:2];
     logic        e68k_out;              // the FIQ, latched until M accepts it
@@ -48,7 +52,7 @@ module aica_intc (
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            for (int t = 0; t < 3; t++) begin cnt[t] <= 8'd0; md[t] <= 3'd0; pre[t] <= 8'd1; end
+            for (int t = 0; t < 3; t++) begin cnt[t] <= 8'd0; md[t] <= 3'd0; pre[t] <= 7'd0; end
             scieb <= 11'd0; scipd <= 11'd0; mcieb <= 11'd0; mcipd <= 11'd0;
             sclv[0] <= 8'd0; sclv[1] <= 8'd0; sclv[2] <= 8'd0;
             e68k_out <= 1'b0; reg_l <= 3'd0; aica_l <= 3'd0; interr <= 1'b0;
@@ -62,11 +66,11 @@ module aica_intc (
             // a sample: the timers step, "sample done" is pending
             if (sample) begin
                 for (int t = 0; t < 3; t++) begin
-                    if (pre[t] == 8'd1) begin
-                        pre[t] <= 8'd1 << md[t];
+                    if (pre[t] == 7'd0) begin
+                        pre[t] <= pre_n(md[t]);
                         cnt[t] <= cnt[t] + 8'd1;
                         if (cnt[t] == 8'hff) begin sp[6 + t] = 1'b1; mp[6 + t] = 1'b1; end
-                    end else pre[t] <= pre[t] - 8'd1;
+                    end else pre[t] <= pre[t] - 7'd1;
                 end
                 sp[10] = 1'b1; mp[10] = 1'b1;
             end
@@ -77,7 +81,7 @@ module aica_intc (
                     int t;
                     t = (a == 16'h2890) ? 0 : (a == 16'h2894) ? 1 : 2;
                     if (wr_lo) cnt[t] <= wdata[7:0];
-                    if (wr_hi && wdata[10:8] != md[t]) begin md[t] <= wdata[10:8]; pre[t] <= 8'd1 << wdata[10:8]; end
+                    if (wr_hi && wdata[10:8] != md[t]) begin md[t] <= wdata[10:8]; pre[t] <= pre_n(wdata[10:8]); end
                 end
                 16'h289c: begin
                     if (wr_lo) se[7:0] = wdata[7:0];

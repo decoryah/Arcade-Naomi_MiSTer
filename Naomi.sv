@@ -76,6 +76,11 @@ wire         forced_scandoubler;
 wire         direct_video;
 wire  [21:0] gamma_bus;
 wire  [1:0] ar = status[122:121];
+wire        p480;                           // Scan rate 31 kHz, switched to and kept: 480p (aw_scanrate.sv)
+wire        sr_pend;                        // 31 kHz chosen, not switched to: the menu's warning and Switch lines
+wire [127:0] sr_status;
+wire        sr_set, sr_info_req;
+wire  [7:0] sr_info;
 reg   [2:0] scale_sel;
 always @* case (status[34:32])
 	3'd1:    scale_sel = 3'd1;
@@ -89,10 +94,24 @@ wire        fs_int = (ar == 2'd1) && (scale_sel != 3'd0) && (HDMI_WIDTH != 12'd0
 `include "build_id.v"
 // No file line: the games come from .mra files only. Service menu (T12) holds the cabinet's Test switch (the BIOS's
 // test menu). The DV1 / CRT build (MISTER_DEBUG_NOHDMI: no HDMI scaler) leaves out what only the scaler uses, as the
-// Atomiswave core's: the HDMI deinterlace, Aspect ratio and Scale lines, video_freak, and the scandoubler (31 kHz VGA).
+// Atomiswave core's: the HDMI deinterlace, Aspect ratio and Scale lines, video_freak. The HDMI build (AW_HDMI_ONLY,
+// sys_top.v: HDMI only) keeps them. Neither build has the scandoubler.
 // Clock is status[9:8], as in the release 20261214. The test cores of 2026-12-16 to 12-18 had it in 21:19 (125 MHz, its
 // fifth choice, out again 2026-12-19): those bits and 13 (the s3/s4 builds' Test clock) are left unused, as those cores'
 // CFGs and the board scripts still set them.
+// Scan rate (bit 1, never used before; 2026-12-25, the Atomiswave core's 9ef8fb3, the owner's design there): 15 kHz,
+// the Video line's 480i or 240p (bit 2 as before), or 31 kHz: 480p, the board's own VGA timing (aw2d_scanout.sv), shown
+// on a second Video line, greyed. 31 kHz is used only after the warning lines and Switch (bit 29), and kept only if the
+// OSD is opened within 15 s (the I line's countdown); a kept switch is bit 30 (aw_scanrate.sv). Bit 31 is the greyed
+// line's (always 0). The Atomiswave's bits 21-23 are taken here (the old clock field, the switch build's two bits).
+// The HDMI build is always 480p into the scaler (the owner, 2026-12-27, the Atomiswave's plan; its layout confirmed by
+// the owner): no Scan rate, Video, 480i, HDMI deinterlace or I lines, Aspect ratio and Scale first. Every line keeps the
+// DV1 build's bit, and its _HDMI MRAs the same set names, so both builds share each game's settings file (and button
+// maps); the DV1 build's scan-rate bits (1-4, 6, 29-31) are not used by the HDMI build. Each build has its own name:
+// NaomiHDMI and NaomiDV1 (the owner, 2026-12-27, as AtomiswaveHDMI and AtomiswaveDV1; "Naomi" is left to the build with
+// both outputs), so a MiSTer.ini section [NaomiHDMI] can set what only the HDMI build wants (direct_video=0 where
+// [MiSTer] has 1), and [Naomi*] still covers both; MRA loads still name the settings file, the button maps and the gun
+// calibration by the set name and the NVRAM by the MRA file name, so those stay shared.
 // the switch build (NAOMI_WOVRSW, below) shows its two bits as a menu line, so that the menu passes them on for certain
 `ifdef NAOMI_WOVRSW
 localparam CONF_NV = "O[10],Autosave NVRAM,On,Off;O[23:22],DDR3 wovr (test),Off,Lists+FIFO,CPU,Both;";
@@ -100,14 +119,40 @@ localparam CONF_NV = "O[10],Autosave NVRAM,On,Off;O[23:22],DDR3 wovr (test),Off,
 localparam CONF_NV = "O[10],Autosave NVRAM,On,Off;";
 `endif
 localparam CONF_STR = {
+`ifdef AW_HDMI_ONLY
+	"NaomiHDMI;;",
+`elsif MISTER_DEBUG_NOHDMI
+	"NaomiDV1;;",
+`else
 	"Naomi;;",
-	"O[2],Video,480i,240p;",
+`endif
+`ifdef AW_HDMI_ONLY
+	"O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
+	"O[34:32],Scale,Normal,V-Integer,HV-Integer,Narrower HV-Integer,HV-Integer+;",
+`else
+	"O[1],Scan rate,15 kHz,31 kHz;",
+	"h6-,31 kHz is for VGA monitors;",
+	"h6-,scalers (RT4K or OSSC) and;",
+	"h6-,31 kHz arcade monitors. A;",
+	"h6-,15 kHz-only CRT shows no;",
+	"h6-,picture: some older ones;",
+	"h6-,can even be damaged.;",
+	"h6-,After the switch press the;",
+	"h6-,OSD button within 15 s to;",
+	"h6-,keep 31 kHz. Otherwise it;",
+	"h6-,returns to 15 kHz by itself.;",
+	"h6R[29],Switch to 31 kHz;",
+	"H5O[2],Video,480i,240p;",
+	"h5D5O[31],Video,480p;",
 	"D1O[3],480i fields,Normal,Swapped;",
 	"D1O[6],480i flicker filter,On,Off;",
+`endif
 	"O[16],Flip screen,Off,On;",
 	"O[25:24],Elastic vblank,Auto,On,Off;",
 `ifndef MISTER_DEBUG_NOHDMI
+`ifndef AW_HDMI_ONLY
 	"O[4],HDMI deinterlace,Weave,Bob;",
+`endif
 `endif
 	"P1,CPU clock (overclock);",
 	"P1O[9:8],Clock,73.6 MHz: No OC (Safe),90 MHz: Min OC,101 MHz: Avg OC,115.7 MHz: Max OC;",
@@ -131,13 +176,21 @@ localparam CONF_STR = {
 	"T[12],Service menu;",
 	"-;",
 `ifndef MISTER_DEBUG_NOHDMI
+`ifndef AW_HDMI_ONLY
 	"O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"O[34:32],Scale,Normal,V-Integer,HV-Integer,Narrower HV-Integer,HV-Integer+;",
 	"-;",
 `endif
+`endif
 	"R0,Reset;",
 	"J1,Button 1,Button 2,Button 3,Button 4,Button 5,Button 6,Start,Coin,Test,Service;",
 	"jn,Y,X,L,B,A,R,Start,Select,L2,R2;",
+`ifndef AW_HDMI_ONLY
+	"I,Keep 31 kHz? Press OSD: 1,Keep 31 kHz? Press OSD: 2,Keep 31 kHz? Press OSD: 3,Keep 31 kHz? Press OSD: 4,",
+	"Keep 31 kHz? Press OSD: 5,Keep 31 kHz? Press OSD: 6,Keep 31 kHz? Press OSD: 7,Keep 31 kHz? Press OSD: 8,",
+	"Keep 31 kHz? Press OSD: 9,Keep 31 kHz? Press OSD: 10,Keep 31 kHz? Press OSD: 11,Keep 31 kHz? Press OSD: 12,",
+	"Keep 31 kHz? Press OSD: 13,Keep 31 kHz? Press OSD: 14,Keep 31 kHz? Press OSD: 15,Back to 15 kHz;",
+`endif
 	"V,v",`BUILD_DATE
 };
 
@@ -184,7 +237,13 @@ hps_io #(.CONF_STR(CONF_STR), .CONF_STR_BRAM(1)) hps_io   // (the menu text in a
 
 	.buttons(buttons),
 	.status(status),
-	.status_menumask({14'd0, status[2], direct_video}),   // 1: 240p chosen, the 480i lines greyed out
+	.status_menumask({9'd0, sr_pend, p480, 3'd0, status[2] | p480, direct_video}),
+	// 1: 240p or 480p, the 480i lines greyed out; 5: 480p, the Video line's 480i/240p hidden and its greyed 480p shown;
+	// 6: 31 kHz chosen, not switched to, the warning and Switch lines shown (bits 2-4 unused: the Atomiswave's gun lines)
+	.status_in(sr_status),
+	.status_set(sr_set),
+	.info_req(sr_info_req),
+	.info(sr_info),
 	.forced_scandoubler(forced_scandoubler),
 	.direct_video(direct_video),
 	.gamma_bus(gamma_bus),
@@ -206,6 +265,29 @@ hps_io #(.CONF_STR(CONF_STR), .CONF_STR_BRAM(1)) hps_io   // (the menu text in a
 	.ioctl_rd(),
 	.ioctl_wait(nv_stall)
 );
+
+`ifdef AW_HDMI_ONLY
+// the HDMI build: always 480p (no scan rate switch; the DV1 build's scan-rate bits in the shared settings file unused)
+assign p480        = 1'b1;
+assign sr_pend     = 1'b0;
+assign sr_status   = 128'd0;
+assign sr_set      = 1'b0;
+assign sr_info_req = 1'b0;
+assign sr_info     = 8'd0;
+wire   v_p240      = 1'b0;
+wire   v_swap      = 1'b0;
+wire   v_filt      = 1'b0;
+`else
+// TRIG: the conf string's other triggers (R0 Reset, T11 Save NVRAM, T12 Service menu), never written back set
+aw_scanrate #(.SEL(1), .SW(29), .OK(30), .TRIG((128'd1 << 0) | (128'd1 << 11) | (128'd1 << 12)), .SEC(27'd81_000_000)) u_scanrate
+(
+	.clk(clk_sys), .status(status), .osd(OSD_STATUS), .out31(p480), .pend(sr_pend),
+	.status_in(sr_status), .status_set(sr_set), .info_req(sr_info_req), .info(sr_info)
+);
+wire   v_p240      = status[2] & ~p480;
+wire   v_swap      = status[3];
+wire   v_filt      = ~status[6];
+`endif
 
 ///////////////////////   LOAD   ///////////////////////
 
@@ -356,7 +438,7 @@ aw_sys #(.PCLK_NUM(275), .PCLK_DEN(405), .PCLK_RT(1), .CLK_HZ(81_000_000)) u_sys
 (
 	.clk_cpu(clk_cpu), .clk(clk_sys), .rst_mem(rst_mem), .rst(hold), .hdr_ok(hdr_ok), .hdr_noel(hdr_noel), .hdr_aud(hdr_aud), .pclk_num(cpu_pclk),
 	.pad(pad), .pad_present(4'b0011), .coin(coin),
-	.p240(status[2]), .swap(status[3]), .filt(~status[6]), .flip(status[16]), .elastic(elastic), .ta_late(1'b0), .ddr_wovr(ddr_wovr), .spg_fast(1'b0), .l2_dis(1'b0),
+	.p240(v_p240), .p480(p480), .swap(v_swap), .filt(v_filt), .flip(status[16]), .elastic(elastic), .ta_late(1'b0), .ddr_wovr(ddr_wovr), .spg_fast(1'b0), .l2_dis(1'b0),
 	.ce_pix, .hblank, .vblank, .hsync, .vsync, .field, .rgb,
 	.audio_l, .audio_r, .audio_att(audio_att),
 	.ld_we(1'b0), .ld_addr(26'd0), .ld_data(64'd0), .ld_be(8'd0), .ld_busy(),
@@ -384,17 +466,17 @@ wire        vga_de_mix;
 assign CLK_VIDEO = clk_sys;
 assign VGA_F1 = field;
 assign VGA_SL = 2'd0;
+`ifdef AW_HDMI_ONLY
+assign HDMI_BOB_DEINT = 1'b0;           // 480p only: nothing to deinterlace (the scaler's INTER is off, sys_top.v)
+`else
 assign HDMI_BOB_DEINT = status[4];
+`endif
 video_mixer #(.LINE_LENGTH(640), .HALF_DEPTH(0), .GAMMA(1)) video_mixer
 (
 	.CLK_VIDEO(clk_sys),
 	.CE_PIXEL(CE_PIXEL),
 	.ce_pix(ce_pix),
-`ifdef MISTER_DEBUG_NOHDMI
-	.scandoubler(1'b0),
-`else
-	.scandoubler(forced_scandoubler),
-`endif
+	.scandoubler(1'b0),         // none in either build: the DV1 build has 480p, the HDMI build has no analogue output
 	.hq2x(1'b0),
 	.gamma_bus(gamma_bus),
 	.R(ovl_rgb[23:16]),

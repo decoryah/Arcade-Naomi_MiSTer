@@ -58,9 +58,7 @@ module sh4_fvec (
 
 	// ---------------------------------------------------------------- the stages' registers
 	logic        v   [1:NS];
-	logic [1:0]  row [1:NS];
 	logic        rzs [1:NS];
-	logic        last[1:NS];            // the operation's last row
 	// S1: the operands
 	logic [31:0] s1_a [0:3], s1_b [0:3];          // a: mul, b: rec
 	// S2
@@ -68,15 +66,13 @@ module sh4_fvec (
 	logic [16:0] s2_e01 [0:3], s2_e23 [0:3], s2_e45 [0:3], s2_e67 [0:3];
 	logic [16:0] s2_neg [0:3];           // a one for each negative row, at its column
 	logic        s2_cp [0:3], s2_cm [0:3];        // the corrections: +2^16 (majority), -2^16 (parity)
-	logic [8:0]  s2_pe [0:3];
 	logic        s2_val [0:3], s2_sg [0:3];
 	logic        s2_nan, s2_sign0;
 	logic [2:0]  s2_pinf, s2_ninf;
 	// S3
 	logic [47:0] s3_P [0:3];
 	logic [18:0] s3_ea [0:3];
-	logic [17:0] s3_eb [0:3];
-	logic        s3_cp [0:3], s3_cm [0:3];
+	logic [19:0] s3_g [0:3];             // 2^19 + 1 + the corrections - E's last two parts (S4 below)
 	logic [8:0]  s3_pe [0:3], s3_emax;
 	logic        s3_val [0:3], s3_sg [0:3];
 	// S4
@@ -91,7 +87,7 @@ module sh4_fvec (
 	logic signed [30:0] s7_S;
 	// S8
 	logic [29:0] s8_M;
-	logic [4:0]  s8_top;
+	logic [4:0]  s8_lz;                 // 29 - the leading one's place
 	logic        s8_sign, s8_zero;
 	// S9
 	logic [23:0] s9_q;
@@ -171,13 +167,15 @@ module sh4_fvec (
 	wire  [8:0]  emax2 = pm01 > pm23 ? pm01 : pm23;
 	// S4: the 28-bit product: P + 2^19 + corrections - E, the low 20 bits dropped; P's low 20 bits with the adjustment
 	// give a carry of -1, 0 or 1 into the high 28
-	// S7: the sum's magnitude and its leading one
+	// S7: the sum's magnitude and its leading one, as 29 - its place (2026-12-25, room: the place, and S8 took it from
+	// 29, a subtracter in front of its shift)
 	logic [30:0] absS;
-	logic [4:0]  topS;
+	logic [4:0]  lzS;
 	always_comb begin
-		absS = s7_S[30] ? 31'(-s7_S) : 31'(s7_S);
-		topS = 5'd0;
-		for (int k = 0; k < 30; k++) if (absS[k]) topS = 5'(k);
+		// (|S| as S ^ s + s, s its sign: one adder, 2026-12-25, room: there were a negation and a choice after it)
+		absS = (31'(s7_S) ^ {31{s7_S[30]}}) + {30'd0, s7_S[30]};
+		lzS = 5'd29;
+		for (int k = 0; k < 30; k++) if (absS[k]) lzS = 5'(29 - k);
 	end
 	// S8: to 24 bits: the sum shifted up until its top bit is bit 29, its top 24 bits; the 6 below them (all 0 where
 	// top <= 23) are the bits shifted off, more than half or half (one shift, 2026-12-19, room: there were a shift down
@@ -186,7 +184,7 @@ module sh4_fvec (
 	logic        gt8, eq8;
 	always_comb begin
 		logic [29:0] n;
-		n   = s8_M << (5'd29 - s8_top);
+		n   = s8_M << s8_lz;
 		q8  = n[29:6];
 		gt8 = n[5] && |n[4:0];
 		eq8 = n[5] && !(|n[4:0]);
@@ -210,9 +208,9 @@ module sh4_fvec (
 
 	always_ff @(posedge clk) begin
 		done <= 1'b0;
-		// the valid bits and the row's place
-		v[1] <= go_row; row[1] <= row_now; rzs[1] <= rz_now; last[1] <= !ftrv_now || row_now == 2'd3;
-		for (int s = 2; s <= NS; s++) begin v[s] <= v[s - 1]; row[s] <= row[s - 1]; rzs[s] <= rzs[s - 1]; last[s] <= last[s - 1]; end
+		// the valid bits
+		v[1] <= go_row; rzs[1] <= rz_now;
+		for (int s = 2; s <= NS; s++) begin v[s] <= v[s - 1]; rzs[s] <= rzs[s - 1]; end
 		// S1
 		for (int j = 0; j < 4; j++) begin s1_a[j] <= i_a[j]; s1_b[j] <= i_b[j]; end
 		// S2
@@ -220,7 +218,7 @@ module sh4_fvec (
 			s2_fa[j] <= l_fa[j]; s2_fb[j] <= l_fb[j];
 			s2_e01[j] <= l_e01[j]; s2_e23[j] <= l_e23[j]; s2_e45[j] <= l_e45[j]; s2_e67[j] <= l_e67[j];
 			s2_neg[j] <= l_ng[j]; s2_cp[j] <= l_cp[j]; s2_cm[j] <= l_cm[j];
-			s2_pe[j] <= l_pe[j]; s2_val[j] <= l_val[j]; s2_sg[j] <= l_neg[j];
+			s2_val[j] <= l_val[j]; s2_sg[j] <= l_neg[j];
 			s2_pem[j] <= l_val[j] ? l_pe[j] : 9'd0;
 		end
 		begin
@@ -235,23 +233,29 @@ module sh4_fvec (
 			s2_sign0 <= s1_a[0][31] ^ s1_b[0][31];
 		end
 		// S3: the products (DSP blocks), E in two parts, the largest exponent
+		// (2026-12-25, room: the second part with S4's constant and the corrections, so that S4 adds three numbers: g =
+		// 2^19 + 1 + 2^16 (cp - cm) - e67 - neg, below 2^20 and above 0, as k + ~e67 + ~neg in 20 bits, k = 2^19 + 3 +
+		// 2^16 (cp - cm); there were e67 + neg, cp and cm. And an exponent of its own no more for a product that does not
+		// count: its S4 values are zero, so its shift is never used, and s2_pem's 0 does for it)
 		for (int j = 0; j < 4; j++) begin
+			logic [19:0] k;
+			k = (s2_cp[j] == s2_cm[j]) ? 20'h8_0003 : s2_cp[j] ? 20'h9_0003 : 20'h7_0003;
 			s3_P[j]  <= s2_fb[j] * s2_fa[j];
 			s3_ea[j] <= {2'd0, s2_e01[j]} + {2'd0, s2_e23[j]} + {2'd0, s2_e45[j]};
-			s3_eb[j] <= {1'b0, s2_e67[j]} + {1'b0, s2_neg[j]};
-			s3_cp[j] <= s2_cp[j]; s3_cm[j] <= s2_cm[j];
-			s3_pe[j] <= s2_pe[j]; s3_val[j] <= s2_val[j]; s3_sg[j] <= s2_sg[j];
+			s3_g[j]  <= k + ~{3'd0, s2_e67[j]} + ~{3'd0, s2_neg[j]};
+			s3_pe[j] <= s2_pem[j]; s3_val[j] <= s2_val[j]; s3_sg[j] <= s2_sg[j];
 		end
 		s3_emax <= emax2;
 		sp_nan[3] <= s2_nan || (s2_pinf != 3'd0 && s2_ninf != 3'd0);
 		sp_inf[3] <= (s2_pinf + s2_ninf >= 3'd2) ? (s2_sign0 ? 2'd2 : 2'd1) : (s2_pinf != 3'd0) ? 2'd1 : (s2_ninf != 3'd0) ? 2'd2 : 2'd0;
-		// S4: P's low 20 bits plus 2^19 + corrections - E: the carry into the high 28; the alignment shifts
+		// S4: P's low 20 bits plus 2^19 + corrections - E: the carry into the high 28 (-1, 0 or 1); the alignment shifts
+		// (2026-12-25, room: as P's low bits + g + ~ea, 22 bits, which is that sum + 2^22: three numbers, one adder; there
+		// were six terms)
 		for (int j = 0; j < 4; j++) begin
-			logic signed [22:0] lo;
-			lo = $signed({3'd0, s3_P[j][19:0]}) + 23'sd524288 + (s3_cp[j] ? 23'sd65536 : 23'sd0) - (s3_cm[j] ? 23'sd65536 : 23'sd0)
-			     - $signed({4'd0, s3_ea[j]}) - $signed({5'd0, s3_eb[j]});
+			logic [21:0] lo;
+			lo = {2'd0, s3_P[j][19:0]} + {2'd0, s3_g[j]} + ~{3'd0, s3_ea[j]};
 			s4_hi[j] <= s3_val[j] ? s3_P[j][47:20] : 28'd0;
-			s4_c[j]  <= s3_val[j] ? 2'(lo >>> 20) : 2'sd0;
+			s4_c[j]  <= s3_val[j] ? lo[21:20] : 2'sd0;
 			s4_d[j]  <= s3_emax - s3_pe[j];
 		end
 		ex_max[4] <= s3_emax;
@@ -268,17 +272,17 @@ module sh4_fvec (
 		        ({3'd0, s6_x[2]} ^ {31{s6_sgq[2]}}) + ({3'd0, s6_x[3]} ^ {31{s6_sgq[3]}}) +
 		        31'({2'd0, s6_sgq[0]} + {2'd0, s6_sgq[1]} + {2'd0, s6_sgq[2]} + {2'd0, s6_sgq[3]});
 		// S8
-		s8_M <= absS[29:0]; s8_top <= topS; s8_sign <= s7_S[30]; s8_zero <= s7_S == 31'sd0;
-		// S9: exponent = top + emax - 280 + 127
+		s8_M <= absS[29:0]; s8_lz <= lzS; s8_sign <= s7_S[30]; s8_zero <= s7_S == 31'sd0;
+		// S9: exponent = top + emax - 280 + 127, top = 29 - lz
 		s9_q <= q8; s9_gt <= gt8; s9_eq <= eq8;
-		s9_e <= $signed({6'd0, s8_top}) + $signed({2'd0, ex_max[NS - 1]}) - 11'sd153;
+		s9_e <= $signed({2'd0, ex_max[NS - 1]}) - $signed({6'd0, s8_lz}) - 11'sd124;
 		s9_sign <= s8_sign; s9_zero <= s8_zero;
 		for (int s = 4; s <= NS; s++) begin sp_nan[s] <= sp_nan[s - 1]; sp_inf[s] <= sp_inf[s - 1]; end
 		for (int s = 5; s <= NS; s++) ex_max[s] <= ex_max[s - 1];
 		// out
 		if (v[NS]) begin
-			if (iftrv_o) res4[32 * row[NS] +: 32] <= r9;
-			if (last[NS]) begin res <= r9; done <= 1'b1; end
+			if (iftrv_o) res4[32 * orow +: 32] <= r9;
+			if (!iftrv_o || orow == 2'd3) begin res <= r9; done <= 1'b1; end
 		end
 		if (rst || cancel) begin
 			for (int s = 1; s <= NS; s++) v[s] <= 1'b0;
@@ -286,18 +290,27 @@ module sh4_fvec (
 		end
 	end
 
-	// the alignment's shifts and the signs, a stage on (S5 uses s4_d's copy)
-	logic [8:0]  s4_dq [0:3];
+	// the signs, a stage on (2026-12-25, room: s4_d's copy and sg5 went, never read)
 	logic        s6_sgq [0:3];
-	logic        sg4 [0:3], sg5 [0:3];
+	logic        sg4 [0:3];
 	always_ff @(posedge clk)
 		for (int j = 0; j < 4; j++) begin
-			s4_dq[j] <= s4_d[j];
 			sg4[j] <= s3_sg[j]; s6_sgq[j] <= sg4[j];
 		end
 	// FTRV's rows land in res4; the operation's kind, held for its rows
 	logic        iftrv_o;
 	always_ff @(posedge clk) if (start) iftrv_o <= ftrv;
+	// the row leaving S9 (2026-12-25, room: the rows of the one operation in the unit leave in order, a clock apart, from
+	// the first; there were its row number and a last-row bit in every stage, 24 registers)
+	logic [1:0]  orow;
+	always_ff @(posedge clk) if (start) orow <= 2'd0; else if (v[NS]) orow <= orow + 2'd1;
+`ifdef VERILATOR
+	// orow's premise: an operation starts with no row of another in the unit (sh4_fpu.sv starts FIPR and FTRV from
+	// S_IDLE only; int_pipe.sv starts the FIPR beside them, vstart, only with no FIPR or FTRV in this unit, and neither
+	// while that FIPR is here: fv_hit, vec_cf)
+	always_ff @(posedge clk)
+		if (!rst && !cancel && start && busy) $fatal(1, "sh4_fvec: start with rows still in the unit");
+`endif
 
 	assign busy = isu || v[1] || v[2] || v[3] || v[4] || v[5] || v[6] || v[7] || v[8];
 endmodule

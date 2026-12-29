@@ -42,7 +42,7 @@ module tb_pvr_top #(
 	logic [6:0][7:0] m_burst, m_be;
 	logic [6:0][63:0] m_wdata;
 	logic [63:0] m_rdata;
-	holly_pvr #(.TAF_LB(TAF_LB)) u_pvr (.clk, .rst, .rst_video(rst), .p240, .swap, .filt, .flip(1'b0), .elastic, .ta_late(TA_LATE), .spg_fast(1'b0), .rd_pclk(9'(RDP)), .r_req, .r_we, .r_addr, .r_wdata, .r_ack, .r_rdata,
+	holly_pvr #(.TAF_LB(TAF_LB)) u_pvr (.clk, .rst, .rst_video(rst), .p240, .p480(1'b0), .swap, .filt, .flip(1'b0), .elastic, .ta_late(TA_LATE), .spg_fast(1'b0), .rd_pclk(9'(RDP)), .r_req, .r_we, .r_addr, .r_wdata, .r_ack, .r_rdata,
 		.tw_valid, .tw_ready, .tw_data, .tw_last, .c2_valid, .c2_ready, .c2_data, .nrm_ev, .snap_flip(), .snap_req(), .snap_busy(1'b0), .snap_merge(1'b0), .snap_hold(), .yuv_base(), .yuv_size(), .yuv_init(), .yuv_cnt(16'd0),
 		.ce_pix(), .hblank(), .vblank, .hsync(), .vsync(), .field, .rgb(),
 		.m_rd, .m_we, .m_addr, .m_burst, .m_wdata, .m_be, .m_busy, .m_rvalid, .m_rdata, .dbg);

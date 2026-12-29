@@ -614,6 +614,35 @@ says which textures and polygons it leaves out and why. What was wrong, in the o
    and taken out. What would fix both is per-pixel order for translucent layers, or not letting translucent depth
    hide translucent layers where the order cannot matter.
 
+The next three came from the Atomiswave core (found there 2026-12-11, ported 2026-12-25); no NAOMI game is known to
+need them yet, but the chip does what they do:
+
+10. **Translucent polygons drawn as sent when the game asks** (the Atomiswave's 5fc737e). A game can tell the chip
+    not to sort its translucent polygons: bit 29 (pre-sort) of the region array's entries with the long entries
+    (FPU_PARAM_CFG bit 21), ISP_FEED_CFG's bit 0 with the short ones. The chip then draws them in the order sent, as
+    a plain depth buffer. The Atomiswave's Dirty Pigskin Football does: its guide panel is sent before the panel's
+    text, both at "always" depth tests, and sorted far to near the panel covered the text. None of the 54 frames of
+    `~/awprof/dumps` has the bit set; all 71 of `~/awprof/dumps_dirtypig` have it. `holly_pvr.sv` keeps REGION_BASE
+    and the two bits, and at STARTRENDER, after the background, reads the region array's first entry over the 32-bit
+    path (and the second entry's first word if the first has no list: games put a dummy there; Flycast's
+    `getRegionTileAddrAndSize`). The bit goes with the picture's buffer to `aw2d_core` (`presort`), which then skips
+    its sort and takes the translucent pixels as plain ones (its rules for translucent depth are for the sorted case).
+    The tile bench reads the bit from the dump (`AW_PRESORT=0/1` overrides it); `tb_pvr` writes the three registers.
+11. **A STARTRENDER for lists already drawn draws nothing** (the Atomiswave's 4e209e8). Dirty Pigskin Football asks
+    for a render every frame for 1.3 s while it loads its demo over the title's textures, without new lists and
+    without flipping the frame buffers. The chip would draw the old lists again into the buffer not shown; Flycast
+    draws nothing (its STARTRENDER takes the TA context away). This core, which shows what was rendered last, drew
+    the title with 47 rows of its new texels and showed it. Now a buffer whose lists one STARTRENDER has drawn
+    (`taken`, cleared when new lists are begun in it) is not drawn again; render done is raised as before.
+12. **A render to texture waits for the last one's both parities** (the Atomiswave's e8854d5). It waited only while a
+    render to texture was being drawn: one taken before the last one's first parity, or between its two, took that
+    one's buffer and target, and the last one's rows were never all written. It now waits while the last one is held
+    (`rtt_held`). Not shown to be the cause of a fault in either core.
+
+With them, the Atomiswave's c9c76b0 (room: the texture coordinates' q7 stage 25 bits wide with a fits test instead of
+59, psat on 26 bits, q5's product from a 17-bit unsigned reciprocal; about 140 ALMs and 4 DSP blocks in the tile core
+alone): the same results, every frame's clocks and pictures.
+
 The fixes keep the ten 2D games' frames exactly as they were (`regress.sh`: the list builder against its model and
 the core against its model on every captured frame, word for word and pixel for pixel; the pictures against the
 floating-point path's the same as before), and the random scenes now include mipmapped VQ textures.

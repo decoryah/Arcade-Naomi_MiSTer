@@ -129,12 +129,34 @@ module holly_sb (
 	wire [31:0] mval = (wdata & wm[63:32]) | wm[31:0];
 
 	// ---------------------------------------------------------------- storage (reads back what was written)
-	(* ramstyle = "M10K, no_rw_check" *) logic [31:0] store [0:2047];
+	// 512 words, not 2,048 (2026-12-25, room: 2 block RAMs, not 7): the stored registers lie in widx 0x000-0x055,
+	// 0x100-0x13A, 0x300-0x32C, 0x400-0x427 and 0x500-0x505, so bits 10:8 and 5:0 tell them apart but for 0x044-0x055
+	// against 0x004-0x015; those go to the words of 0x200-0x2FF (bit 6 as bit 9), where nothing is stored. An address
+	// of no stored register may share a word with one: it is never written and reads 0 (rknown).
+	wire  [8:0]  sidx = {widx[10], widx[9] | widx[6], widx[8], widx[5:0]};
+	(* ramstyle = "M10K, no_rw_check" *) logic [31:0] store [0:511];
 	logic [31:0] store_q;
 	always_ff @(posedge clk) begin
-		if (req && we && known) store[widx] <= mval;
-		store_q <= store[widx];
+		if (req && we && known) store[sidx] <= mval;
+		store_q <= store[sidx];
 	end
+	// synthesis translate_off
+	initial
+		for (int a = 0; a < 2048; a++)
+		begin
+			logic [64:0] ma;
+			ma = wmask(11'(a));
+			if (ma[64])
+				for (int b = a + 1; b < 2048; b++)
+				begin
+					logic [64:0] mb;
+					logic [10:0] ia, ib;
+					mb = wmask(11'(b)); ia = 11'(a); ib = 11'(b);
+					if (mb[64] && {ia[10], ia[9] | ia[6], ia[8], ia[5:0]} == {ib[10], ib[9] | ib[6], ib[8], ib[5:0]})
+						$fatal(1, "holly_sb: stored registers %h and %h share a word", a, b);
+				end
+		end
+	// synthesis translate_on
 
 	// ---------------------------------------------------------------- the interrupt controller
 	logic [21:0] istnrm;

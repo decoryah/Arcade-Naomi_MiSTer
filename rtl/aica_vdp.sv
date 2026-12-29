@@ -61,14 +61,13 @@ module aica_vdp (
     logic [3:0]         e;
     logic [9:0]         m;
     logic [31:0]        f0, a0, fq;
-    logic signed [55:0] qf;
+    // (2026-12-25, room) q * f in 44 bits: |q| <= 4096 and f < 2^30, so the product is within 2^42
+    logic signed [43:0] qf;
     logic signed [33:0] b1;
     logic signed [32:0] b2;
     logic signed [55:0] acc;
     logic signed [54:0] pr;                 // a product, registered
     logic signed [19:0] y;
-    logic [7:0]         il, ir, id;         // attenuation table indices
-    logic [15:0]        lut;
     // (2026-12-17, room) the outputs kept at their width, sign-extended: y (20 bits) times at most 2^15, >> 19 for the
     // left and right (16 bits), >> 15 for the DSP's (20)
     logic signed [15:0] ol_q, or_q;
@@ -97,6 +96,23 @@ module aica_vdp (
         s = {2'b00, ofs} + {1'b0, att};
         idx = (s > 11'd255) ? 8'd255 : s[7:0];
     endfunction
+
+    // The attenuation table in a block RAM, read for the left, right and DSP levels in V_O0, V_O1 and V_O2 (each the
+    // clock before the multiplier takes it), and one index for the three, the level's offset with each attenuation in
+    // turn: the offset's inputs (aeg_val, alfo, voff) and the attenuations hold while the voice runs (2026-12-25, room:
+    // the 256 x 16 table was in logic, and three indices were made at once in V_O0 and moved up through registers)
+    logic [8:0]         ofs;                // min(alfo + level, 255), 0 with VOFF
+    always_comb begin
+        logic signed [31:0] lv;
+        logic signed [31:0] o;
+        lv  = (aeg_val >>> 16) >>> 2;
+        o   = voff ? 32'sd0 : $signed({24'd0, alfo}) + lv;
+        ofs = (o > 32'sd255) ? 9'd255 : 9'(o);
+    end
+    (* ramstyle = "M10K" *) logic [15:0] tl_rom [0:255];
+    initial for (int k = 0; k < 256; k++) tl_rom[k] = tl_lut(8'(k));
+    logic [15:0]        tl_q;
+    always_ff @(posedge clk) tl_q <= tl_rom[idx(ofs, (st == V_O0) ? att_l : (st == V_O1) ? att_r : att_d)];
 
     always_ff @(posedge clk) begin
         done <= 1'b0;
@@ -152,22 +168,24 @@ module aica_vdp (
                     st <= V_F2;
                 end
                 V_F2: begin     // q * f, f being (f >> 10) << 10 plus its low 10 bits
-                    qf <= (56'(mp) <<< 10) + 56'($signed(q) * $signed({1'b0, f0[9:0]}));
+                    qf <= (44'(mp) <<< 10) + 44'($signed(q) * $signed({1'b0, f0[9:0]}));
                     st <= V_F2B;
                 end
-                V_F2B: begin    // f + (q * f) / 4096, the division rounded toward zero as C does
-                    fq <= f0 + 32'((qf + ((qf < 0) ? 56'sd4095 : 56'sd0)) >>> 12);
+                V_F2B: begin    // f + (q * f) / 4096, the division rounded toward zero as C does: a negative product
+                                // with bits below 2^12 one up (2026-12-25, room: the carry in, no add of 4095 first)
+                    fq <= f0 + 32'(qf >>> 12) + {31'd0, qf[43] && qf[11:0] != 12'd0};
                     st <= V_F2C;
                 end
                 V_F2C: begin
                     b1 <= 34'sh0_8000_0000 - $signed({2'b00, fq}) - $signed({2'b00, a0});
                     b2 <= 33'sh0_4000_0000 - $signed({1'b0, fq});
-                    ma <= -$signed({2'b00, a0}); mb <= {x[19], x};
+                    // -a0 * x as a0 * -x (2026-12-25, room: x's 21 bits negated, not a0's 34)
+                    ma <= $signed({2'b00, a0}); mb <= -$signed({x[19], x});
                     st <= V_F3;
                 end
                 // the three products, each registered before it is added (for the clock rate)
                 V_F3: begin
-                    pr <= mp;                                   // -a0 * x
+                    pr <= mp;                                   // a0 * -x
                     acc <= ~((e == 4'd0) ? 56'sd0 : 56'(fsave));
                     ma <= b1; mb <= {prev1[19], prev1};
                     st <= V_F4;
@@ -196,21 +214,11 @@ module aica_vdp (
                     n_prev1 <= (yy > 32'sd524287) ? 20'sd524287 : (yy < -32'sd524288) ? -20'sd524288 : 20'(yy);
                     st <= V_O0;
                 end
-                V_O0: begin
-                    logic signed [31:0] lv;
-                    logic signed [31:0] o;
-                    logic [8:0]         ofs;
-                    lv = (aeg_val >>> 16) >>> 2;
-                    o  = voff ? 32'sd0 : $signed({24'd0, alfo}) + lv;
-                    ofs = (o > 32'sd255) ? 9'd255 : 9'(o);
-                    il <= idx(ofs, att_l); ir <= idx(ofs, att_r); id <= idx(ofs, att_d);
-                    st <= V_O1;
-                end
-                // one attenuation table for the three levels: il, ir, id move up through il (one copy of the 256 x 16
-                // table in logic, not three)
-                V_O1: begin ma <= {{14{y[19]}}, y}; mb <= {5'd0, tl_lut(il)}; il <= ir; ir <= id; st <= V_O2; end
-                V_O2: begin ol_q <= 16'(mp >>> 19); mb <= {5'd0, tl_lut(il)}; il <= ir; st <= V_O3; end
-                V_O3: begin or_q <= 16'(mp >>> 19); mb <= {5'd0, tl_lut(il)}; st <= V_ENV; end
+                V_O0: st <= V_O1;           // (the left level's table read: tl_q, above)
+                // one attenuation table for the three levels, read a level a clock (tl_q, above)
+                V_O1: begin ma <= {{14{y[19]}}, y}; mb <= {5'd0, tl_q}; st <= V_O2; end
+                V_O2: begin ol_q <= 16'(mp >>> 19); mb <= {5'd0, tl_q}; st <= V_O3; end
+                V_O3: begin or_q <= 16'(mp >>> 19); mb <= {5'd0, tl_q}; st <= V_ENV; end
                 V_ENV: if (!div_busy) begin
                     logic signed [31:0] v, av;
                     logic [1:0]         s;
@@ -245,15 +253,19 @@ module aica_vdp (
                         // room: one difference's sign gives the direction, its size is compared with the rate, one add
                         // or subtract steps; four carry chains instead of eight, the same results; at the target the
                         // distance is 0 and the value stays)
-                        logic [28:0] t, dm, fst;
+                        // (2026-12-25, room: the distance less 1 going down, dt's ones' complement, and the 1 in the
+                        // compare's carry: no subtract for the distance)
+                        logic [28:0] t, dmo, fst;
                         logic [29:0] dt;
+                        logic [32:0] lt;
                         logic        down;
                         t = {feg_tgt, 16'd0};
                         dt = {1'b0, t} - {1'b0, feg_val};      // bit 29: above the target, going down
                         down = dt[29];
-                        dm = down ? feg_val - t : dt[28:0];
+                        dmo = dt[28:0] ^ {29{down}};            // the distance, less 1 going down
+                        lt = {1'b0, feg_rate} + ~{4'd0, dmo} + {32'd0, !down};     // bit 32: the rate below the distance
                         fst = feg_val + (feg_rate[28:0] ^ {29{down}}) + 29'(down);
-                        n_feg_val <= (feg_rate < {3'd0, dm}) ? fst : t;
+                        n_feg_val <= lt[32] ? fst : t;
                         if (feg_val == t && feg_state < DECAY2) n_feg_state <= feg_state + 2'd1;
                     end
                     if (!feg_on) begin n_prev1 <= prev1; n_prev2 <= prev2; n_fsave <= fsave; end
@@ -263,5 +275,15 @@ module aica_vdp (
             endcase
         end
     end
+    // synthesis translate_off
+    // (the three table reads take the level's offset and attenuations in V_O0, V_O1 and V_O2: they must hold)
+    logic [8:0] ofs_k;
+    logic [9:0] attr_k, attd_k;
+    always_ff @(posedge clk) begin
+        if (st == V_O0) begin ofs_k <= ofs; attr_k <= att_r; attd_k <= att_d; end
+        if (!rst && ((st == V_O1 && (ofs !== ofs_k || att_r !== attr_k)) || (st == V_O2 && (ofs !== ofs_k || att_d !== attd_k))))
+            $fatal(1, "aica_vdp: the level's offset or an attenuation changed between V_O0 and V_O2");
+    end
+    // synthesis translate_on
 endmodule
 `default_nettype wire

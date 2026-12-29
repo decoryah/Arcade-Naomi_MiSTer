@@ -123,14 +123,23 @@ module aica_sdram #(
 	logic [TL-1:0][1:0] tk_who;
 	logic [15:0]        dq_r;           // the pins' input register
 	logic [47:0]        sh;             // the access's earlier halfwords
+	// The ARM's read and a beat port's beat in one register: never loaded in the same clock, each read only with its
+	// own a_ack or p_rvalid (2026-12-25, room: there were two). A 32-bit read's word is in the low half; the high half
+	// then holds its halfwords again, which nobody reads (it was 0).
+	logic [63:0]        rd_q;
+	assign a_rdata = rd_q;
+	assign p_rdata = rd_q;
 
 	// the voices' last access's two halfwords
 	logic [SW-2:0] k_hw;                  // the first one's place
 	logic [1:0]  k_v;
 	logic [15:0] k_d0, k_d1;
 	logic        k_pend;                // the second is on its way (and nothing was written since its access started)
-	wire         k_h0 = k_v[0] && v_addr[SW-1:1] == k_hw;
-	wire         k_h1 = k_v[1] && v_addr[SW-1:1] == k_hw + (SW-1)'(1);
+	// (the second is kept only where it is in the first's row, so the next column needs no carry into the row and
+	// bank: 2026-12-25, room, a 9-bit step instead of one of SW - 1 bits, and one compare of the row and bank for both)
+	wire         k_row = v_addr[SW-1:10] == k_hw[SW-2:9];
+	wire         k_h0 = k_v[0] && k_row && v_addr[9:1] == k_hw[8:0];
+	wire         k_h1 = k_v[1] && k_row && v_addr[9:1] == k_hw[8:0] + 9'd1;
 	wire         k_hit = v_req && !v_fly && !v_ack && (k_h0 || k_h1);
 	wire [15:0]  k_d = k_h0 ? k_d0 : k_d1;
 
@@ -243,16 +252,18 @@ module aica_sdram #(
 				else begin k_d1 <= dq_r; k_v[1] <= k_pend; k_pend <= 1'b0; end
 			end
 			else if (tk_last[RDCAP])
+			begin
+				rd_q <= {dq_r, sh[47:32], (tk_who[RDCAP] == W_A && !a_4) ? {dq_r, sh[47:32]} : sh[31:0]};
 				case (tk_who[RDCAP])
-					W_A: begin a_rdata <= a_4 ? {dq_r, sh} : {32'd0, dq_r, sh[47:32]}; a_ack <= 1'b1; a_fly <= 1'b0; end
+					W_A: begin a_ack <= 1'b1; a_fly <= 1'b0; end
 					default:
 					begin
-						p_rdata <= {dq_r, sh};
 						p_rvalid[bt_port] <= 1'b1;
 						bt_dl <= bt_dl + 8'd1;
 						if (bt_dl + 8'd1 == bt_n) bt_act <= 1'b0;
 					end
 				endcase
+			end
 		end
 
 		// the beat ports: a burst taken, a write's further beats
@@ -374,5 +385,9 @@ module aica_sdram #(
 			k_v <= 2'b00; k_pend <= 1'b0; x_ba <= 2'd0;
 		end
 	end
+	// synthesis translate_off
+	always_ff @(posedge clk)
+		if (!rst && k_v[1] && &k_hw[8:0]) $fatal(1, "aica_sdram: a kept second halfword past its row's end");
+	// synthesis translate_on
 endmodule
 `default_nettype wire

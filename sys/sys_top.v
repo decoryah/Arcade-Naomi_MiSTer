@@ -288,9 +288,16 @@ cyclonev_hps_interface_mpu_general_purpose h2f_gp
 reg [15:0] cfg;
 reg        cfg_set      = 0;
 
+// AW_HDMI_ONLY (the Atomiswave core's HDMI build, 2026-12-25): the scaler's picture on HDMI only. No direct video and
+// no analogue output (the VGA pins stay idle, without the VGA OSD, sync and output stages): CRT, VGA and direct-video
+// users take the DV1 build, which has 480p for VGA. AW_NO_SHADOWMASK leaves out the shadow mask (the MiSTer greys its
+// menu line: the 'h3E reply is 0).
 `ifdef MISTER_DEBUG_NOHDMI
 	wire    vga_fb       = 0;
 	wire    direct_video = 1;
+`elsif AW_HDMI_ONLY
+	wire    vga_fb       = 0;
+	wire    direct_video = 0;
 `else
 	wire    vga_fb       = cfg[12] | vga_force_scaler;
 	wire    direct_video = cfg[10];
@@ -304,6 +311,8 @@ wire       io_osd_vga   = io_ss1 & ~io_ss2;
 	wire ypbpr_en           = cfg[5];
 	wire sog                = cfg[9];
 	`ifdef MISTER_DEBUG_NOHDMI
+		wire vga_scaler   = 0;
+	`elsif AW_HDMI_ONLY
 		wire vga_scaler   = 0;
 	`else
 		wire vga_scaler   = cfg[2] | vga_force_scaler;
@@ -402,7 +411,9 @@ always@(posedge clk_sys) begin
 			if(io_din[7:0] == 'h2B) io_dout_sys <= {fb_en, sl_r, 4'b0111};
 `endif
 			if(io_din[7:0] == 'h2F) io_dout_sys <= 1;
+`ifndef AW_NO_SHADOWMASK
 			if(io_din[7:0] == 'h3E) io_dout_sys <= 1;
+`endif
 `ifndef MISTER_DEBUG_NOHDMI
 			if(io_din[7:0] == 'h40) io_dout_sys <= fb_crc;
 `endif
@@ -448,6 +459,8 @@ always@(posedge clk_sys) begin
 `endif
 				end
 			end
+`ifndef AW_HDMI_ONLY
+			// (the HDMI build has no Linux frame buffer on the scaler, as the DV1 build has no scaler: LFB_* stay 0)
 			if(cmd == 'h2F) begin
 				case(cnt[3:0])
 					0: {LFB_EN,LFB_FLT,LFB_FMT} <= {io_din[15], io_din[14], io_din[5:0]};
@@ -462,6 +475,7 @@ always@(posedge clk_sys) begin
 					9: LFB_STRIDE      <= io_din[13:0];
 				endcase
 			end
+`endif
 			if(cmd == 'h25) {led_overtake, led_state} <= io_din;
 			if(cmd == 'h26) vol_att <= io_din[4:0];
 			if(cmd == 'h27) VSET <= io_din[11:0];
@@ -731,6 +745,19 @@ wire         bob_deint;
 	`endif
 	`ifdef MISTER_DOWNSCALE_NN
 		.DOWNSCALE_NN("true"),
+	`endif
+	`ifdef AW_HDMI_ONLY
+		// the MiSTer asks only for nearest or polyphase (mode below: |scaler_flt, 0, 0), so the bilinear, sharp
+		// bilinear and bicubic interpolators are left out; the core's lines are 640 pixels, so the input line buffer
+		// is sized for 1024; the core gives it 480p only (Naomi.sv, the owner 2026-12-27, as the Atomiswave's), so no
+		// interlace handling (bob or weave)
+		.MASK(8'h11),
+		.IHRES(1024),
+		.INTER("false"),
+		// the NAOMI (2026-12-26, room): output lines up to 2048 pixels (the default 2304 adds a 256-pixel part to each of
+		// the four line buffers, 4 RAM blocks); every MiSTer video mode but 2560x1440 is at most 2048 wide, and 2304 cannot
+		// show 2560 either
+		.OHRES(2048),
 	`endif
 		.FRAC(8),
 `ifdef MENU_CORE
@@ -1156,6 +1183,12 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 	reg [15:0] shadowmask_data;
 	reg        shadowmask_wr = 0;
 
+`ifdef AW_NO_SHADOWMASK
+	assign hdmi_data_mask = dis_output ? 24'd0 : hdmi_data;
+	assign hdmi_hs_mask   = hdmi_hs;
+	assign hdmi_vs_mask   = hdmi_vs;
+	assign hdmi_de_mask   = hdmi_de;
+`else
 	shadowmask HDMI_shadowmask
 	(
 		.clk(clk_hdmi),
@@ -1176,6 +1209,7 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 		.vs_out(hdmi_vs_mask),
 		.de_out(hdmi_de_mask)
 	);
+`endif
 
 	wire [23:0] hdmi_data_osd;
 	wire        hdmi_de_osd, hdmi_vs_osd, hdmi_hs_osd;
@@ -1187,6 +1221,9 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 		.io_osd(io_osd_hdmi),
 		.io_strobe(io_strobe),
 		.io_din(io_din),
+	`ifdef AW_HDMI_ONLY
+		.osd_status(osd_status),    // the VGA OSD's, which this build leaves out
+	`endif
 
 		.clk_video(clk_hdmi),
 		.din(hdmi_data_mask),
@@ -1400,6 +1437,9 @@ scanlines #(0) VGA_scanlines
 
 wire [23:0] vga_data_osd;
 wire        vga_vs_osd, vga_hs_osd, vga_de_osd;
+`ifdef AW_HDMI_ONLY
+assign {vga_data_osd, vga_vs_osd, vga_hs_osd, vga_de_osd} = 0;
+`else
 osd vga_osd
 (
 	.clk_sys(clk_sys),
@@ -1420,6 +1460,7 @@ osd vga_osd
 	.vs_out(vga_vs_osd),
 	.de_out(vga_de_osd)
 );
+`endif
 
 wire vga_cs_osd;
 csync csync_vga(clk_vid, vga_hs_osd, vga_vs_osd, vga_cs_osd);
@@ -1469,7 +1510,11 @@ reg  [39:0] PhaseInc;
 	wire VGA_DISABLE;
 	wire [23:0] vgas_o;
 	wire vgas_hs, vgas_vs, vgas_cs, vgas_de;
-	`ifndef MISTER_DEBUG_NOHDMI
+	`ifdef AW_HDMI_ONLY
+		assign {vgas_o, vgas_hs, vgas_vs, vgas_cs, vgas_de} = 0;
+	`elsif MISTER_DEBUG_NOHDMI
+		assign {vgas_o, vgas_hs, vgas_vs, vgas_cs, vgas_de} = 0;
+	`else
 		vga_out vga_scaler_out
 		(
 			.clk(clk_hdmi),
@@ -1485,8 +1530,6 @@ reg  [39:0] PhaseInc;
 			.csync_o(vgas_cs),
 			.de_o(vgas_de)
 		);
-	`else
-		assign {vgas_o, vgas_hs, vgas_vs, vgas_cs, vgas_de} = 0;
 	`endif
 
 	wire [23:0] vga_o, vga_o_t;

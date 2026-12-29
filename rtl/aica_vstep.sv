@@ -53,8 +53,7 @@ module aica_vstep (
 
     logic [10:0]  n;                    // whole steps left (up to 291 with the pitch LFO: 9 bits suffice, 11 kept)
     logic [1:0]   aeg;
-    logic [16:0]  c;                    // the address being decoded, and the next one
-    logic [16:0]  nx;
+    logic [16:0]  nx;                   // the next position (the one being decoded is n_ca)
     logic         last;
     logic         second;               // reading the second sample (s1)
     logic [14:0]  q;                    // the predictor's step being used for the next decode
@@ -79,12 +78,22 @@ module aica_vstep (
         dq3 <= 19'(q >> 1) + 19'(q);
     end
     wire  [28:0]  inc = rate * plfo;
-    // the read's address: c's in T_DEC, nx's in T_RD1 (2026-12-17, room, the Atomiswave's 3e24995: one adder for both and
-    // the three formats, not six; the same address; 23 bits here, the NAOMI's 8 MB)
+    // the noise generator's next value, for both of its steps (T_DEC, T_NZ: 2026-12-25, room, one multiply)
+    wire  [31:0]  nz_next = n_noise * 32'h41C64E6D + 32'h3039;
+    // The position being decoded is n_ca itself: there was a copy of it (c), set beside it in T_STEP and to 0 at a
+    // key-on, where n_ca now goes to 0 too (the key-on's caller gives it 0 and takes no position back). One + 1 serves
+    // the step and the next position, and its compares with the loop's ends both; one subtract compares the loop's
+    // ends both ways (2026-12-25, room: an adder and three compares fewer)
+    wire  [16:0]  ca1 = n_ca + 17'd1;
+    wire          ca1_lea = ca1 >= lea_e, ca1_lsa = ca1 >= {1'b0, lsa};
+    wire  [17:0]  le_ls = {1'b0, lea_e} - {2'b00, lsa};    // bit 17: the loop start beyond the loop end
+    wire          ls_gt = le_ls[17], le_gt = !le_ls[17] && le_ls[16:0] != 17'd0;
+    // the read's address: n_ca's in T_DEC, nx's in T_RD1 (2026-12-17, room, the Atomiswave's 3e24995: one adder for both
+    // and the three formats, not six; the same address; 23 bits here, the NAOMI's 8 MB)
     logic [16:0]  ra_p;
     logic [22:0]  ra;
     always_comb begin
-        ra_p = (st == T_RD1) ? nx : c;
+        ra_p = (st == T_RD1) ? nx : n_ca;
         ra = sa + ((fmt == PCM16) ? 23'({ra_p, 1'b0}) : (fmt == PCM8) ? 23'(ra_p) : 23'(ra_p[16:1]));
         if (fmt == PCM16) ra[0] = 1'b0;
     end
@@ -136,7 +145,7 @@ module aica_vstep (
                 st <= T_RATE;
             end
             T_RATE: if (kon) begin
-                n_frac <= frac; c <= 17'd0; last <= 1'b1; n <= 11'd0;
+                n_frac <= frac; n_ca <= 17'd0; last <= 1'b1; n <= 11'd0;
                 st <= T_DEC;
             end else begin
                 logic [28:0] sf;
@@ -147,26 +156,24 @@ module aica_vstep (
             T_STEP: begin          // one whole sample on: the loop and end rules
                 logic [16:0] a;
                 logic        dis;
-                a = n_ca + 17'd1; dis = 1'b0;
-                if (lpslnk && aeg == ATTACK && a >= {1'b0, lsa}) begin aeg <= 2'd1; n_decay1 <= 1'b1; end
-                if (a >= lea_e) begin
-                    if ({1'b0, lsa} > lea_e) begin if (a >= {1'b0, lsa}) begin n_looped <= 1'b1; a = 17'd0; dis = 1'b1; end end
+                a = ca1; dis = 1'b0;
+                if (lpslnk && aeg == ATTACK && ca1_lsa) begin aeg <= 2'd1; n_decay1 <= 1'b1; end
+                if (ca1_lea) begin
+                    if (ls_gt) begin if (ca1_lsa) begin n_looped <= 1'b1; a = 17'd0; dis = 1'b1; end end
                     else begin n_looped <= 1'b1; if (!lpctl) begin a = 17'd0; dis = 1'b1; end else a = {1'b0, lsa}; end
                 end
                 if (dis) begin n_disable <= 1'b1; aeg <= RELEASE; end
-                n_ca <= a; c <= a;
+                n_ca <= a;
                 last <= n == 11'd1;
                 n <= n - 11'd1;
                 st <= T_DEC;
             end
             T_DEC: begin            // what this position needs from memory
                 second <= 1'b0;
-                nx <= ((c + 17'd1) >= lea_e && lea_e > {1'b0, lsa}) ? {1'b0, lsa} : c + 17'd1;   // the next position
+                nx <= (ca1_lea && le_gt) ? {1'b0, lsa} : ca1;      // the next position
                 if (fmt == NOISE) begin     // two steps of the generator, a clock each (no game uses it)
                     if (last) begin
-                        logic [31:0] a1;
-                        a1 = n_noise * 32'h41C64E6D + 32'h3039;
-                        n_noise <= a1; n_s0 <= a1[31:16];
+                        n_noise <= nz_next; n_s0 <= nz_next[31:16];
                         st <= T_NZ;
                     end else st <= (n == 11'd0) ? T_DONE : T_STEP;
                 end else if ((fmt == PCM16 || fmt == PCM8) && !last) st <= T_STEP;
@@ -174,7 +181,7 @@ module aica_vstep (
                     // ADPCM: the predictor at this position (saved at the loop start, or restored there in mode 2)
                     q <= n_quant; prev <= n_s0;
                     if (fmt == ADPCM || fmt == ADPCM_LONG) begin
-                        if (c == {1'b0, lsa}) begin
+                        if (n_ca == {1'b0, lsa}) begin
                             if (!n_in_loop) begin n_in_loop <= 1'b1; n_ls_quant <= n_quant; n_ls_prev <= n_s0; end
                             else if (fmt == ADPCM) begin q <= n_ls_quant; prev <= n_ls_prev; end
                         end
@@ -185,7 +192,7 @@ module aica_vstep (
                     st <= T_RD0;
                 end
             end
-            T_RD0: if (rd_ack) begin    // the sample at c (s0), or at nx (s1)
+            T_RD0: if (rd_ack) begin    // the sample at n_ca (s0), or at nx (s1)
                 rd_req <= 1'b0;
                 if (fmt == PCM16) begin
                     if (!second) n_s0 <= rd_data; else n_s1 <= rd_data;
@@ -193,7 +200,7 @@ module aica_vstep (
                     if (!second) n_s0 <= {rd_data[7:0], 8'd0}; else n_s1 <= {rd_data[7:0], 8'd0};
                 end else begin
                     logic [16:0] at;
-                    at = second ? nx : c;
+                    at = second ? nx : n_ca;
                     nb4_d <= at[0] ? rd_data[7:4] : rd_data[3:0]; sd <= 1'b1;      // the sample: next clock (above)
                     if (!second) begin
                         nb_d <= at[0] ? rd_data[6:4] : rd_data[2:0]; qd <= 1'b1;   // the step: next clock (above)
@@ -225,9 +232,7 @@ module aica_vstep (
                 end else st <= (n == 11'd0) ? T_DONE : T_STEP;
             end
             T_NZ: begin
-                logic [31:0] a2;
-                a2 = n_noise * 32'h41C64E6D + 32'h3039;
-                n_noise <= a2; n_s1 <= a2[31:16];
+                n_noise <= nz_next; n_s1 <= nz_next[31:16];
                 st <= (n == 11'd0) ? T_DONE : T_STEP;
             end
             default: begin done <= 1'b1; st <= T_IDLE; end
@@ -240,6 +245,8 @@ module aica_vstep (
             (dq1 !== 19'(q >> 3) + 19'(q >> 2) || dq3 !== 19'(q >> 1) + 19'(q) ||
              dec_s(nb4_d, prev, q, dq1, dq3) !== 16'(dec(nb4_d, prev, q))))
             $fatal(1, "aica_vstep: the sample's decode from the sums made ahead differs from dec's");
+        if (!rst && st == T_RATE && kon && n_ca != 17'd0)
+            $fatal(1, "aica_vstep: a key-on given a position other than 0");
     end
     // synthesis translate_on
 endmodule

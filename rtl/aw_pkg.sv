@@ -22,7 +22,8 @@ package aw_pkg;
 	localparam logic [25:0] TAF_BASE  = 26'h344_0000;   // byte 0x3A200000: the tile accelerator FIFO's ring, 1 MB (ta_fifo.sv)
 	localparam logic [25:0] LIST_BASE = 26'h348_0000;   // byte 0x3A400000: the tile lists, four pictures (8 MB each)
 	localparam logic [25:0] SNAP_BASE = 26'h388_0000;   // byte 0x3C400000: the renderer's copy of video memory, 16 MB (to 0x3D400000)
-	localparam int MAIN_W = 22;                         // 64-bit words of main RAM: address bits
+	localparam logic [25:0] FB2_BASE  = 26'h3A8_0000;   // byte 0x3D400000: the second frame buffer, 2 MB (480p: holly_pvr.sv)
+	localparam int MAIN_W = 22;                       // 64-bit words of main RAM: address bits
 	localparam int VRAM_W = 21;                         // of video memory
 	localparam int SND_W  = 20;                         // of sound RAM
 `else
@@ -38,6 +39,7 @@ package aw_pkg;
 	localparam logic [25:0] TAF_BASE  = 26'h344_0000;   // byte 0x3A200000: the tile accelerator FIFO's ring, 1 MB (ta_fifo.sv)
 	localparam logic [25:0] LIST_BASE = 26'h348_0000;   // byte 0x3A400000: the tile lists, four pictures (8 MB each)
 	localparam logic [25:0] SNAP_BASE = 26'h388_0000;   // byte 0x3C400000: the renderer's copy of video memory, 8 MB (vram_snap.sv)
+	localparam logic [25:0] FB2_BASE  = 26'h398_0000;   // byte 0x3CC00000: the second frame buffer, 2 MB (480p: holly_pvr.sv)
 	localparam int MAIN_W = 21;
 	localparam int VRAM_W = 20;
 	localparam int SND_W  = 18;
