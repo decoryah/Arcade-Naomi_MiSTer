@@ -2,9 +2,10 @@
 """mknaomi.py: the NAOMI core's game images and .mra files, from your own MAME 0.289 ROM sets (docs/naomi.md).
 
   mknaomi.py image <MAME ROM dir> <game> <out.nao>   one image file (for the simulation, sim/sys/run_naomi.sh)
-  mknaomi.py mra <out dir: mra/_DV1>                  an .mra for each game below (a clone of one in
-                                                     _alternatives/_<the parent's name>/, the preliminary games in
-                                                     _preliminary/, as the Atomiswave core's)
+  mknaomi.py mra <out dir: mra>                       a set of .mra files for each build of the core (SETS: _DV1/ and
+                                                     _HDMI/, the same but for the <rbf> line), one for each game below
+                                                     (a clone of one in _alternatives/_<the parent's name>/, the
+                                                     preliminary games in _preliminary/, as the Atomiswave core's)
   mknaomi.py check <MAME ROM dir> <game> <image.nao>  load the game's .mra as Main_MiSTer would and compare every byte
   mknaomi.py eepinfo <MAME ROM dir> [game...]          EEPROM_INFO's entries (the BIOS settings each header asks for)
 
@@ -382,6 +383,10 @@ GAMES = {
 PRELIM = {'ntvmys'}
 
 
+# each build's set: its folder under <out dir> and its core's name (the rbf's name up to "_<date>")
+SETS = {'_DV1': 'NaomiDV1', '_HDMI': 'NaomiHDMI'}
+
+
 def mra_dir(out, game):
     """where a game's .mra goes under out: _preliminary/ for PRELIM's; a clone of a game here (GAMES' parent) in
     _alternatives/_<the parent's name>/"""
@@ -617,14 +622,14 @@ def hexbytes(b):
     return ' '.join('%02X' % x for x in b)
 
 
-def mra(game):
+def mra(game, core='NaomiDV1'):
     parent, size, key, bios, parts, romid = GAMES[game]
     zl = '|'.join(zips_of(game))
     bn, bs, bc = BIOSES[bios]
     L = ['<misterromdescription>',
          '  <name>%s</name>' % NAMES[game],
          '  <setname>%s</setname>' % game,
-         '  <rbf>NaomiDV1</rbf>',          # the DV1 / CRT core, _Arcade/cores/NaomiDV1_<date>.rbf (mra/_DV1/)
+         '  <rbf>%s</rbf>' % core,         # the build's core, _Arcade/cores/<core>_<date>.rbf (SETS)
          '  <mameversion>0289</mameversion>'] + ([buttons(game)] if game in BUTTONS else []) + [
          '  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the',
          '       EEPROMs, which starts the machine; your own ROM sets in games/mame (%s and naomi.zip) -->' % ', '.join(zips_of(game)),
@@ -755,13 +760,14 @@ def main():
     if len(a) == 4 and a[0] == 'image':
         image(a[1], a[2], a[3])
     elif len(a) == 2 and a[0] == 'mra':
-        for game in sorted(GAMES):
-            d = mra_dir(a[1], game)
-            os.makedirs(d, exist_ok=True)
-            path = os.path.join(d, NAMES[game] + '.mra')
-            with open(path, 'w', newline='\n') as f:
-                f.write(mra(game))
-            print('%s: %d <rom>s' % (path, len(pieces(game)) + 2))
+        for sub, core in SETS.items():
+            for game in sorted(GAMES):
+                d = mra_dir(os.path.join(a[1], sub), game)
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, NAMES[game] + '.mra')
+                with open(path, 'w', newline='\n') as f:
+                    f.write(mra(game, core))
+                print('%s: %d <rom>s' % (path, len(pieces(game)) + 2))
     elif len(a) == 4 and a[0] == 'check':
         check(a[1], a[2], a[3])
     elif len(a) >= 2 and a[0] == 'eepinfo':

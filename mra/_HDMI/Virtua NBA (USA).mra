@@ -1,0 +1,60 @@
+<misterromdescription>
+  <name>Virtua NBA (USA)</name>
+  <setname>virnba</setname>
+  <rbf>NaomiHDMI</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Pass,Shoot,-,-,-,-,Start,Coin,Test,Service" default="B,A,-,-,-,-,Start,Select,-,-" count="2"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (virnba.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x24400000">
+    <part name="epr-23073.ic22" crc="ce5c3d28"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22928.ic1" crc="63245c98"/>
+    <part name="mpr-22929.ic2" crc="eea89d21"/>
+    <part name="mpr-22930.ic3" crc="2fbefa9a"/>
+    <!-- a speed patch: the SDK vertex routine's two-vertex path, rewritten for the core's CPU (tools/naomi_rom/mknaomi.py, SPEED_VTX) -->
+    <patch offset="0xA9708">46 63 20 76 FD F3 42 60 43 6E 8D F2 01 C8 20 74 02 8B E1 5E E8 74 4C 3E E9 F4 63 62 E9 F6 70 F2 9D F7 8D F3 E9 F0 FD F5 46 60 46 61 10 43 1D FF 9D F7 43 F7 65 8D ED F3 01 C8 4C 31 03 8D 0D F2 43 61 18 74 F8 71 19 F8 19 FA 8D F0 05 F3 E8 F0 00 8B 30 F2 8D F3 10 43 20 75 2B F6 21 F2 0B F6 19 F0 B0 F2 9D FB 20 74 83 04 E0 74 72 F6 72 F5 6B F6 FD F9 46 60 46 6E 4B F6 22 26 63 62 83 06 40 76 1D FF ED F3 9D FB 25 8D 83 FB 01 C8 4C 3E 03 8D 0D F2 43 6E 18 74 F8 7E E9 F4 E9 F6 8D F0 05 F3 18 F0 00 8B 30 F2 8D F3 20 75 2B F6 21 F2 0B F6 E9 F0 70 F2 9D F7 20 74 83 04 E0 74 B2 FA B2 F9 AB F6 FD F5 46 60 46 61 8B F6 22 26 63 62 83 06 AB AF 40 76 15 40 0D F2 0C 8F FF E2 80 C8 E3 63 08 89 46 60 01 C8 46 6E D6 8D 4C 3E 43 6E 18 74 D2 AF F8 7E 30 74 83 04 D0 74 8C F4 11 A0 AC F6 15 40 0D F2 0C 8F FF E2 80 C8 13 63 08 89 46 60 01 C8 46 61 96 8D 4C 31 43 61 18 74 92 AF F8 71 E3 61 8D F0 05 F3 18 FA 00 8B 30 F2 8D F3 72 F6 2B F6 72 F5 AB F6 F8 74 6B F6 20 75 4B F6 22 26 FD F3 83 06 0B 00 20 76 09 00 09 00</patch>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x26400000">
+    <part name="mpr-22931.ic4" crc="7332e559"/>
+    <part name="mpr-22932.ic5" crc="ef80e18c"/>
+    <part name="mpr-22933.ic6" crc="6a374076"/>
+    <part name="mpr-22934.ic7" crc="72f3ee15"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x28400000">
+    <part name="mpr-22935.ic8" crc="35fda6e9"/>
+    <part name="mpr-22936.ic9" crc="b26df107"/>
+    <part name="mpr-22937.ic10" crc="477a374b"/>
+    <part name="mpr-22938.ic11" crc="d59431a4"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2A400000">
+    <part name="mpr-22939.ic12s" crc="b31d3e6d"/>
+    <part name="mpr-22940.ic13s" crc="90a81fbf"/>
+    <part name="mpr-22941.ic14s" crc="8a72a77d"/>
+    <part name="mpr-22942.ic15s" crc="710f709f"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2C400000">
+    <part name="mpr-22943.ic16s" crc="c544f593"/>
+    <part name="mpr-22944.ic17s" crc="cb096baa"/>
+    <part name="mpr-22945.ic18s" crc="f2f914e8"/>
+    <part name="mpr-22946.ic19s" crc="c79696c5"/>
+  </rom>
+  <rom index="2" zip="virnba.zip" md5="none" address="0x2E400000">
+    <part name="mpr-22947.ic20s" crc="5e5eb595"/>
+    <part name="mpr-22948.ic21s" crc="1b0de917"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|virnba.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 0B 00 00 00 00 76 69 72 6E 62 61 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>8A 01 10 42 42 46 30 09 10 00 01 01 01 00 11 11 11 11 8A 01 10 42 42 46 30 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

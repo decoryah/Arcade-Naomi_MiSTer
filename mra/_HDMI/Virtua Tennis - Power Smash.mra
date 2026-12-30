@@ -1,0 +1,44 @@
+<misterromdescription>
+  <name>Virtua Tennis - Power Smash</name>
+  <setname>vtennis</setname>
+  <rbf>NaomiHDMI</rbf>
+  <mameversion>0289</mameversion>
+  <buttons names="Shot,Lob,-,-,-,-,Start,Coin,Test,Service" default="B,A,-,-,-,-,Start,Select,-,-" count="2"/>
+  <!-- made by tools/naomi_rom/mknaomi.py: the BIOS and the cartridge into DDR3, then the header page with the
+       EEPROMs, which starts the machine; your own ROM sets in games/mame (vtennis.zip and naomi.zip) -->
+  <rom index="2" zip="naomi.zip" md5="none" address="0x24100000">
+    <part name="epr-21577h.ic27" crc="fdf17452"/>
+  </rom>
+  <rom index="2" zip="vtennis.zip" md5="none" address="0x24400000">
+    <part name="epr-22927.ic22" crc="89781723"/>
+    <part repeat="0x4000">FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part name="mpr-22916.ic1" crc="903873e5"/>
+    <part name="mpr-22917.ic2" crc="5f020fa6"/>
+    <part name="mpr-22918.ic3" crc="3c3bf533"/>
+    <!-- a speed patch: the SDK vertex routine's two-vertex path, rewritten for the core's CPU (tools/naomi_rom/mknaomi.py, SPEED_VTX) -->
+    <patch offset="0x8DEE8">46 63 20 76 FD F3 42 60 43 6E 8D F2 01 C8 20 74 02 8B E1 5E E8 74 4C 3E E9 F4 63 62 E9 F6 70 F2 9D F7 8D F3 E9 F0 FD F5 46 60 46 61 10 43 1D FF 9D F7 43 F7 65 8D ED F3 01 C8 4C 31 03 8D 0D F2 43 61 18 74 F8 71 19 F8 19 FA 8D F0 05 F3 E8 F0 00 8B 30 F2 8D F3 10 43 20 75 2B F6 21 F2 0B F6 19 F0 B0 F2 9D FB 20 74 83 04 E0 74 72 F6 72 F5 6B F6 FD F9 46 60 46 6E 4B F6 22 26 63 62 83 06 40 76 1D FF ED F3 9D FB 25 8D 83 FB 01 C8 4C 3E 03 8D 0D F2 43 6E 18 74 F8 7E E9 F4 E9 F6 8D F0 05 F3 18 F0 00 8B 30 F2 8D F3 20 75 2B F6 21 F2 0B F6 E9 F0 70 F2 9D F7 20 74 83 04 E0 74 B2 FA B2 F9 AB F6 FD F5 46 60 46 61 8B F6 22 26 63 62 83 06 AB AF 40 76 15 40 0D F2 0C 8F FF E2 80 C8 E3 63 08 89 46 60 01 C8 46 6E D6 8D 4C 3E 43 6E 18 74 D2 AF F8 7E 30 74 83 04 D0 74 8C F4 11 A0 AC F6 15 40 0D F2 0C 8F FF E2 80 C8 13 63 08 89 46 60 01 C8 46 61 96 8D 4C 31 43 61 18 74 92 AF F8 71 E3 61 8D F0 05 F3 18 FA 00 8B 30 F2 8D F3 72 F6 2B F6 72 F5 AB F6 F8 74 6B F6 20 75 4B F6 22 26 FD F3 83 06 0B 00 20 76 09 00 09 00</patch>
+  </rom>
+  <rom index="2" zip="vtennis.zip" md5="none" address="0x26400000">
+    <part name="mpr-22919.ic4" crc="3d8dd003"/>
+    <part name="mpr-22920.ic5" crc="efd781d4"/>
+    <part name="mpr-22921.ic6" crc="79e75be1"/>
+    <part name="mpr-22922.ic7" crc="44bd3883"/>
+  </rom>
+  <rom index="2" zip="vtennis.zip" md5="none" address="0x28400000">
+    <part name="mpr-22923.ic8" crc="9ebdf0f8"/>
+    <part name="mpr-22924.ic9" crc="ecde9d57"/>
+    <part name="mpr-22925.ic10" crc="81057e42"/>
+    <part name="mpr-22926.ic11" crc="57eec89d"/>
+  </rom>
+  <!-- the backup SRAM (scores and records) from and to config/nvram/<this file name>.nvm,
+       before the header (the core clears the SRAM when a load begins, then takes the file if there is one) -->
+  <nvram index="4" size="32768"/>
+  <rom index="1" zip="naomi.zip|vtennis.zip" md5="none" address="0x24000000">
+    <part>4E 41 4F 31 00 00 00 00 00 00 00 06 15 EB 03 28 76 74 65 6E 6E 69 73 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>4B 73 10 42 41 59 30 09 10 00 01 01 01 00 11 11 11 11 4B 73 10 42 41 59 30 09 10 00 01 01 01 00 11 11 11 11 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF</part>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part name="x76f100_eeprom.bin" crc="3ea24b6a"/>
+    <part>00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+    <part>19 00 AA 55 00 00 00 00 00 00 00 00 69 79 68 6B 74 6D 68 6D A1 09 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00</part>
+  </rom>
+</misterromdescription>

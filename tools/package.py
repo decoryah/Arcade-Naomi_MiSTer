@@ -8,8 +8,8 @@ zip per build, so that a CRT user never gets the HDMI build by accident (the own
     Scripts/naomi_netboot_converter.sh        the optional netboot converter (tools/naomi_rom/), run from MiSTer's
                                               Scripts menu; its MRAs go to _netboot/ in each installed build's folder
   Naomi_MiSTer_HDMI_<YYYYMMDDx>.zip    the HDMI build (480p through the scaler, to HDMI only), if releases/ has one
-    _Arcade/_Naomi/_HDMI/<title>.mra          the same MRAs, asking for NaomiHDMI (made here from mra/_DV1/: one set
-                                              of games, the core's name the only difference)
+    _Arcade/_Naomi/_HDMI/<title>.mra          its MRAs (mra/_HDMI/): as the DV1 build's, only their <rbf> line asks
+                                              for NaomiHDMI
     _Arcade/cores/NaomiHDMI_<YYYYMMDDx>.rbf   its core (releases/NaomiHDMI_*.rbf, the newest)
     Scripts/naomi_netboot_converter.sh        the same converter
 
@@ -17,8 +17,10 @@ zip per build, so that a CRT user never gets the HDMI build by accident (the own
 
 Writes the zips to dist/ (each named after its own core's date; dist/ is not in the repository: attach the zips to the
 GitHub release) and prints the SHA-256 of the zips and the RBFs for the release notes (dist/RELEASE_NOTES_<DV1 YYYYMMDDx>.md,
-written by hand). dist/ keeps only the latest release: the zips and notes of other dates are removed. Unzip one zip over the
-root of the SD card. No ROMs are in them: the MAME 0.289 romsets (naomi.zip and the games' zips) go to /media/fat/games/mame/.
+written by hand). dist/ keeps only the latest release: the zips and notes of other dates are removed. Both sets of MRAs are
+written by tools/naomi_rom/mknaomi.py (the same file names and set names, so both builds share each game's settings and
+NVRAM); it stops if they differ in more than the <rbf> line. Unzip one zip over the root of the SD card. No ROMs are in
+them: the MAME 0.289 romsets (naomi.zip and the games' zips) go to /media/fat/games/mame/.
 """
 import glob
 import hashlib
@@ -30,8 +32,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 DIST = os.path.join(REPO, 'dist')
-MRAS = os.path.join(REPO, 'mra', '_DV1')            # the MRAs of both builds (they ask for NaomiDV1)
-SETS = [('DV1', '_DV1', 'NaomiDV1'), ('HDMI', '_HDMI', 'NaomiHDMI')]    # zip name, folder under _Arcade/_Naomi/, core
+SETS = [('DV1', '_DV1', 'NaomiDV1'), ('HDMI', '_HDMI', 'NaomiHDMI')]    # zip name, MRA folder (mra/ and the zip), core
 SCRIPT = os.path.join(REPO, 'tools', 'naomi_rom', 'naomi_netboot_converter.sh')
 ZIP = 'Naomi_MiSTer_%s_%s.zip'                                       # zip name, the core's date
 DATE = r'_(\d{8}[a-z]{0,2})\.rbf$'
@@ -53,7 +54,39 @@ def newest(core, date=None):
     return rbfs[-1] if rbfs else None
 
 
+def rbf_line(core):
+    return ('<rbf>%s</rbf>' % core).encode()
+
+
+def mra_set(sub, core):
+    """mra/<sub>/'s files, {path in it: (full path, bytes)}; each must ask for its own build's core, once"""
+    top = os.path.join(REPO, 'mra', sub)
+    files = {}
+    for full in glob.glob(os.path.join(top, '**', '*.mra'), recursive=True):
+        with open(full, 'rb') as f:
+            data = f.read()
+        if data.count(b'<rbf>') != 1 or data.count(rbf_line(core)) != 1:
+            sys.exit('%s does not ask for %s (once)' % (os.path.relpath(full, REPO), core))
+        files[os.path.relpath(full, top).replace(os.sep, '/')] = (full, data)
+    if not files:
+        sys.exit('no MRAs in mra/%s (run tools/naomi_rom/mknaomi.py mra mra)' % sub)
+    return files
+
+
+def same_sets(mras):
+    """stops unless every build's set has the first one's files, the same but for the <rbf> line"""
+    name0, sub0, core0 = SETS[0]
+    for name, sub, core in SETS[1:]:
+        for n in sorted(set(mras[name0]) | set(mras[name])):
+            if n not in mras[name0] or n not in mras[name]:
+                sys.exit('%s is only in mra/%s (run tools/naomi_rom/mknaomi.py mra mra)' % (n, sub0 if n in mras[name0] else sub))
+            if mras[name0][n][1].replace(rbf_line(core0), rbf_line(core)) != mras[name][n][1]:
+                sys.exit('%s differs between mra/%s and mra/%s (run tools/naomi_rom/mknaomi.py mra mra)' % (n, sub0, sub))
+
+
 def main(argv):
+    mras = {name: mra_set(sub, core) for name, sub, core in SETS}
+    same_sets(mras)
     rbfs = {}
     for i, (name, sub, core) in enumerate(SETS):
         rbfs[name] = newest(core, argv[i] if len(argv) > i else None)
@@ -64,15 +97,6 @@ def main(argv):
         print('no releases/NaomiDV1_YYYYMMDDx.rbf')
         return 1
     date = re.search(DATE, rbfs['DV1']).group(1)              # the release's date (its notes)
-    mras = sorted(glob.glob(os.path.join(MRAS, '**', '*.mra'), recursive=True),
-                  key=lambda p: (os.path.dirname(p).lower(), os.path.basename(p).lower()))
-    texts = {}
-    for full in mras:       # each MRA asks for the DV1 core once: the HDMI set is made by changing that name alone
-        with open(full, 'rb') as f:
-            texts[full] = f.read()
-        if texts[full].count(b'<rbf>') != 1 or texts[full].count(b'<rbf>NaomiDV1</rbf>') != 1:
-            print('%s does not ask for NaomiDV1 (once)' % os.path.relpath(full, REPO))
-            return 1
     os.makedirs(DIST, exist_ok=True)
     outs = []
     for name, sub, core in SETS:
@@ -82,23 +106,22 @@ def main(argv):
             continue
         out = os.path.join(DIST, ZIP % (name, re.search(DATE, rbf).group(1)))
         with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-            for full in mras:
-                dest = '_Arcade/_Naomi/%s/%s' % (sub, os.path.relpath(full, MRAS).replace(os.sep, '/'))
-                text = texts[full].replace(b'<rbf>NaomiDV1</rbf>', ('<rbf>%s</rbf>' % core).encode())
-                info = zipfile.ZipInfo(dest, date_time=zipfile.ZipInfo.from_file(full).date_time)
+            for n in sorted(mras[name], key=lambda n: (os.path.dirname(n).lower(), os.path.basename(n).lower())):
+                full, data = mras[name][n]
+                info = zipfile.ZipInfo('_Arcade/_Naomi/%s/%s' % (sub, n), date_time=zipfile.ZipInfo.from_file(full).date_time)
                 info.compress_type = zipfile.ZIP_DEFLATED
-                z.writestr(info, text)
+                z.writestr(info, data)
             z.write(rbf, '_Arcade/cores/' + os.path.basename(rbf))
             if os.path.exists(SCRIPT):
                 z.write(SCRIPT, 'Scripts/' + os.path.basename(SCRIPT))
         with zipfile.ZipFile(out) as z:             # the zip's own check: its MRAs all ask for its own core
             names = z.namelist()
-            wrong = [n for n in names if n.endswith('.mra') and ('<rbf>%s</rbf>' % core).encode() not in z.read(n)]
+            wrong = [n for n in names if n.endswith('.mra') and rbf_line(core) not in z.read(n)]
         if wrong:
             print('%s: %d MRAs do not ask for %s' % (os.path.basename(out), len(wrong), core))
             return 1
         outs.append(out)
-        print('%s: %s, %d MRAs + %s%s' % (name, os.path.basename(out), len(mras), os.path.basename(rbf),
+        print('%s: %s, %d MRAs + %s%s' % (name, os.path.basename(out), len(mras[name]), os.path.basename(rbf),
                                           ' + the netboot converter' if os.path.exists(SCRIPT) else ''))
         for n in names:
             print('  ' + n)

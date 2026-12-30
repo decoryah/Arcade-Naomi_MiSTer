@@ -557,13 +557,13 @@ Files (not game material; your own zips stay in `games/mame`):
 | File | Where |
 |---|---|
 | `NaomiDV1_<date>.rbf` (until the first release `Naomi_<date>_DV1.rbf`; direct video and analogue only. The NAOMI core's build is DV1/CRT, without the HDMI scaler, to save room: the owner, 2026-12-06; the scaler is about 1,700 ALMs. An HDMI version may come later as a separate rbf. The first release: s30c, as `NaomiDV1_<date>.rbf`) | `/media/fat/_Arcade/cores/` |
-| `mra/_DV1/` (with its `_alternatives/` and `_preliminary/`; `<rbf>NaomiDV1</rbf>`) | `/media/fat/_Arcade/_Naomi/_DV1/` (the release's layout, as the Atomiswave core's `_Arcade/_Atomiswave/_DV1/`; an HDMI core would get `_Arcade/_Naomi/_HDMI/`. The owner's own board kept `_Arcade/_Manual/_Decoryah/_Naomi/` until then) |
+| `mra/_DV1/` (with its `_alternatives/` and `_preliminary/`; `<rbf>NaomiDV1</rbf>`) | `/media/fat/_Arcade/_Naomi/_DV1/` (the release's layout, as the Atomiswave core's `_Arcade/_Atomiswave/_DV1/`; the HDMI build's, `mra/_HDMI/`, the same files but for `<rbf>NaomiHDMI</rbf>`, go to `_Arcade/_Naomi/_HDMI/`. The owner's own board kept `_Arcade/_Manual/_Decoryah/_Naomi/` until then) |
 | MAME 0.289 `naomi.zip`, `capsnk.zip`, `ggx.zip`, `mvsc2.zip`, `puyoda.zip` (merged sets; split sets: also `capsnka.zip`, `capsnkb.zip`, `mvsc2u.zip`) | `/media/fat/games/mame/` |
 
 The MRAs are laid out as the Atomiswave core's (2026-12-05, the owner's word): Capcom vs. SNK's two older revisions
 (Rev A, and the unrevised set) in `_alternatives/_Capcom Vs. SNK - Millennium Fight 2000 (Rev C)/`; Toukon Retsuden 4 and
 WWF Royal Rumble in `_preliminary/`, work in progress: their MPEG (Sofdec) movies need the YUV and stride textures
-the renderer does not draw yet, planned after the first public release. `mknaomi.py mra` writes this layout (`PRELIM`).
+the renderer does not draw yet, planned after the first public release. `mknaomi.py mra mra` writes this layout (`PRELIM`), a set for each build (`SETS`).
 The file names are MAME 0.289's descriptions (2026-12-05, the owner: the same standard as the netboot .mras, without
 their "(Naomi)"), ":" and "/" written " - ": "Cannon Spike - Gun Spike", "Capcom Vs. SNK - Millennium Fight 2000 (Rev
 C)". A renamed .mra's backup memory is a new file: config/nvram takes the .mra's name, so the scores and settings saved

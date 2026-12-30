@@ -4,5 +4,7 @@
 *.sh  text eol=lf
 *.py  text eol=lf
 *.vlt text eol=lf
+# The release zips take the .mra files as they are checked out: the same bytes everywhere.
+*.mra text eol=lf
 # Binary
 *.rbf binary

@@ -194,10 +194,9 @@ HDMI build), and the two share each game's settings, button maps and high scores
 ### From the repository instead
 
 The DV1 build: `releases/NaomiDV1_<date>.rbf` to `/media/fat/_Arcade/cores/`, and the folder `mra/_DV1/` to
-`/media/fat/_Arcade/_Naomi/_DV1/` (any folder of `_Arcade` whose name starts with `_` works). The HDMI build:
-`releases/NaomiHDMI_<date>.rbf`, and the same MRAs with `<rbf>NaomiDV1</rbf>` changed to `<rbf>NaomiHDMI</rbf>` (the
-repository has only the one set; `tools/package.py` makes the HDMI zip's that way). Keep the RBF's name and date:
-MiSTer finds the core by the MRA's `<rbf>` name plus the date. The netboot converter is
+`/media/fat/_Arcade/_Naomi/_DV1/` (any folder of `_Arcade` whose name starts with `_` works). The HDMI build: the same
+with `releases/NaomiHDMI_<date>.rbf` and the folder `mra/_HDMI/`, to `/media/fat/_Arcade/_Naomi/_HDMI/`. Keep the RBF's
+name and date: MiSTer finds the core by the MRA's `<rbf>` name plus the date. The netboot converter is
 `tools/naomi_rom/naomi_netboot_converter.sh`.
 
 ### Netboot images (optional)
@@ -321,8 +320,9 @@ set there too). The HDMI build, `NaomiHDMI`: `MISTER_DEBUG_NOHDMI` off and `AW_H
 release was placed with seed 3, the fitter told the clocks are tighter than they are (setup uncertainties it alone adds:
 0.7 and 1.2 ns on the CPU clock, 0.3 and 0.5 ns on the system clock; the timing analysis then signs off against the real
 clocks), and every new placement is first tried on all games at 115.7 MHz
-on a MiSTer (`tools/board/`) before it is released. Naomi.qsf and Naomi.sdc carry these settings. The cartridge MRAs (`mra/_DV1/`) are written by
-`python tools/naomi_rom/mknaomi.py mra mra/_DV1` from MAME 0.289's `naomi.cpp` sets and Flycast's keys and layouts.
+on a MiSTer (`tools/board/`) before it is released. Naomi.qsf and Naomi.sdc carry these settings. The cartridge MRAs
+of both builds (`mra/_DV1/`, `mra/_HDMI/`) are written by `python tools/naomi_rom/mknaomi.py mra mra` from MAME 0.289's
+`naomi.cpp` sets and Flycast's keys and layouts.
 
 ## Simulation (Verilator 5 in WSL)
 
@@ -339,6 +339,9 @@ writes one zip per build in the SD card structure (no ROMs): `dist/Naomi_MiSTer_
 `_Arcade/cores/NaomiDV1_<date>.rbf`, `Scripts/`) and, when `releases/` has an HDMI build, `dist/Naomi_MiSTer_HDMI_<date>.zip`
 (`_Arcade/_Naomi/_HDMI/` with the same MRAs asking for `NaomiHDMI`, `_Arcade/cores/NaomiHDMI_<date>.rbf`, `Scripts/`), each
 named after its own core's date, and their checksums. Two zips, so that a CRT user never gets the HDMI build by accident.
+Each zip's MRAs come from its own folder, `mra/_DV1/` or `mra/_HDMI/`; the two sets differ only in the `<rbf>` line, so
+the file and set names (and with them each game's settings and NVRAM) are the same in both. `package.py` stops if an MRA
+does not ask for its own build's core exactly once or if the sets differ in anything else.
 `dist/` keeps only the latest release and is not in the repository: attach the zips to the GitHub release.
 
 ## Credits

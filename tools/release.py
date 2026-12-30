@@ -20,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 REL = os.path.join(REPO, 'releases')
 CORE = 'NaomiDV1'       # the MRAs' <rbf> (mra/_DV1/); the file is NaomiDV1_<date>.rbf (the DV1 / CRT build, MISTER_DEBUG_NOHDMI)
-HDMI = 'NaomiHDMI'      # --hdmi: the HDMI build, NaomiHDMI_<date>.rbf (its MRAs made from mra/_DV1/ by tools/package.py)
+HDMI = 'NaomiHDMI'      # --hdmi: the HDMI build, NaomiHDMI_<date>.rbf (its MRAs: mra/_HDMI/)
 
 
 def kv(path):
